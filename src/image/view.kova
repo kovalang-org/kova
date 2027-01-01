@@ -94,7 +94,39 @@ fn stored_storage(head: u32) Storage {
     return Storage.Ordinary
 }
 
-fn (r: mut Reader)->stored_symbol(data: []u8, names: []Name) Symbol!WireError {
+// Names already copied into one image. The same image can load packets from files with different
+// name counts, so check the current limit even on a cache hit.
+pub struct NameCache {
+    pub limit: usize = 0,
+    pub seen: Map<u32, Name> = Map<u32, Name>.new(),
+}
+
+pub interface StoredNames {
+    fn (s: Self).stored_name(id: u32, p: mut Packet<Image>, cache: mut NameCache) Name!WireError
+}
+
+// A shared launch has already copied the names into its packet.
+pub struct LoadedNames implements StoredNames {
+    pub names: List<Name> = List<Name>.new(),
+}
+
+pub fn (s: LoadedNames).stored_name(
+    id: u32,
+    _: mut Packet<Image>,
+    _: mut NameCache,
+) Name!WireError {
+    if usize(id) >= s.names.len() {
+        return WireError.BadWire
+    }
+    return s.names[usize(id)]
+}
+
+fn (r: mut Reader)->stored_symbol(
+    data: []u8,
+    names: StoredNames,
+    p: mut Packet<Image>,
+    cache: mut NameCache,
+) Symbol!WireError {
     let head: u32 = try r->dword(data)
     let tag: u32 = head & 3
     let wide: bool = (head & 8) != 0
@@ -119,10 +151,7 @@ fn (r: mut Reader)->stored_symbol(data: []u8, names: []Name) Symbol!WireError {
     if tag != 3 || wide {
         id = try r->dword(data)
     }
-    if usize(id) >= names.len() {
-        return WireError.BadWire
-    }
-    let name: Name = names[usize(id)]
+    let name: Name = try names.stored_name(id, mut p, mut cache)
     let linkage: Linkage
     if tag == 3 {
         linkage = Linkage.Imported{ name: name }
@@ -154,7 +183,12 @@ fn (r: mut Reader)->stored_fixup(data: []u8) Fixup!WireError {
 
 // Borrow the file for this read only. Spans stay valid after the input goes away, and only checked
 // runs become reachable through the fragment table.
-pub fn read_stored(p: mut Packet<Image>, data: []u8, names: []Name) usize!WireError {
+pub fn read_stored(
+    p: mut Packet<Image>,
+    data: []u8,
+    names: StoredNames,
+    cache: mut NameCache,
+) usize!WireError {
     var r = Reader{ .. }
     let ns = usize(try r->dword(data))
     let ny = usize(try r->dword(data))
@@ -205,7 +239,8 @@ pub fn read_stored(p: mut Packet<Image>, data: []u8, names: []Name) usize!WireEr
     let bytes: Span = try r->take(data, size)
     p.data->append(bytes.view(data))
     for _ in 0..<ny {
-        p.rows.symbols_->push(try r->stored_symbol(data, names))
+        let symbol: Symbol = try r->stored_symbol(data, names, mut p, mut cache)
+        p.rows.symbols_->push(symbol)
     }
     for _ in 0..<nf {
         p.rows.fixups_->push(try r->stored_fixup(data))

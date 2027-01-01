@@ -90,12 +90,16 @@ struct Definition {
     item: u32,
     from: u32,
     end: u32,
-    // Where its links end, and its types.
-    links: u32,
+    // Whole-file links stay in place even when a small file skips a definition.
+    link_start: u32,
+    link_end: u32,
+    // Where its types end.
     types: u32,
 }
 
-pub struct Store {
+pub struct Store implements image::StoredNames {
+    // Linking may add names that no saved packet can refer to.
+    saved_names: usize = 0,
     lazy: bool = false,
     room: [4]usize = [0, 0, 0, 0],
     keys: bool = false,
@@ -115,6 +119,7 @@ struct Below {
     file: reuse::File,
     // How many items of code it has.
     items: usize,
+    names: usize,
     // All that it has, by their numbers there.
     all: List<Definition>,
 }
@@ -135,6 +140,7 @@ fn (s: mut Store)->read_file(file: reuse::File, sizes: mut List<usize>) !image::
         return image::WireError.BadWire
     }
     try stored_code::read_names(spelled, mut s.names)
+    s.saved_names = s.names.len()
     for s.by_name.len() < s.names.len() {
         s.by_name->push(null)
     }
@@ -164,9 +170,8 @@ fn (s: mut Store)->take(whole: own reuse::File, items: usize, taken: []u8) !imag
         return image::WireError.BadWire
     }
     let all: List<Definition> = mem::replace(mut s.definitions, List<Definition>.new())
-    let links: List<u32> = mem::replace(mut s.links, List<u32>.new())
+    s.definitions->reserve(all.len())
     let types: List<u32> = mem::replace(mut s.types, List<u32>.new())
-    var from: usize = 0
     var type_from: usize = 0
     for i, d in all {
         let has: bool = ((bits[i / 8] >> u8(i % 8)) & 1) != 0
@@ -178,7 +183,6 @@ fn (s: mut Store)->take(whole: own reuse::File, items: usize, taken: []u8) !imag
                     return image::WireError.BadWire
                 }
             }
-            s.links->append(links[from..<usize(d.links)])
             for type in types[type_from..<usize(d.types)] {
                 let row: u32 = rows[usize(type)]
                 if row == index::NONE {
@@ -186,16 +190,14 @@ fn (s: mut Store)->take(whole: own reuse::File, items: usize, taken: []u8) !imag
                 }
                 s.types->push(row)
             }
-            now.links = u32(s.links.len())
             now.types = u32(s.types.len())
             s->define(now)
         } else {
             s.by_name[usize(d.name)] = null
         }
-        from = usize(d.links)
         type_from = usize(d.types)
     }
-    s.below = Below{ file: own whole, items: items, all: own all }
+    s.below = Below{ file: own whole, items: items, names: s.saved_names, all: own all }
 }
 
 fn (s: mut Store)->define(d: Definition) {
@@ -292,7 +294,12 @@ fn (s: mut Store)->read_table(table: []u8, sizes: []usize, first: usize) !image:
                 s.types->push(u32(type))
             }
         }
-        for _ in 0..<try stored_code::number_from(table, mut at) {
+        let link_start = u32(s.links.len())
+        let count: u64 = try stored_code::number_from(table, mut at)
+        if count > u64(u32.MAX - link_start) {
+            return image::WireError.BadWire
+        }
+        for _ in 0..<count {
             s.links->push(try s.name_from(table, mut at))
         }
         var d = Definition{
@@ -301,7 +308,8 @@ fn (s: mut Store)->read_table(table: []u8, sizes: []usize, first: usize) !image:
             item: u32(item),
             from: u32(from),
             end: u32(from + usize(own_size)),
-            links: u32(s.links.len()),
+            link_start: link_start,
+            link_end: u32(s.links.len()),
             types: u32(s.types.len()),
             ..
         }
@@ -454,13 +462,8 @@ pub fn (s: Store).types_of(at: u32) []u32 in s {
 
 // The names that a definition's code has or is made with, by their numbers.
 pub fn (s: Store).links_of(at: u32) []u32 in s {
-    let from: usize
-    if at == 0 {
-        from = 0
-    } else {
-        from = usize(s.definitions[usize(at) - 1].links)
-    }
-    return s.links[from..<usize(s.definitions[usize(at)].links)]
+    let d: Definition = s.definitions[usize(at)]
+    return s.links[usize(d.link_start)..<usize(d.link_end)]
 }
 
 pub fn (s: Store).scope(name: u32) []u8 in s {
@@ -640,17 +643,12 @@ fn (w: mut Walk)->add(s: Store, good: []bool, at: u32, work: mut List<u32>) {
 // Puts code from the file into one image.
 pub struct Loader {
     verified: Set<u32> = Set<u32>.new(),
-    reader: stored_code::Reader,
+    cache: image::NameCache = image::NameCache{ .. },
     // The code that a patch gave last.
     patched: List<u8> = List<u8>.new(),
 }
 
-pub fn Loader.new(
-    s: Store,
-    file: reuse::File,
-    out: mut image::Packet<image::Image>,
-) Loader!image::WireError {
-    var reader = stored_code::Reader.new()
+pub fn Loader.new(s: Store, file: reuse::File, out: mut image::Packet<image::Image>) Loader {
     image::reserve_stored(mut out, s.room)
     // A replacement before pinning, an overlay or a large file just means sending ordinary
     // fragments. The saved digest still applies.
@@ -665,11 +663,25 @@ pub fn Loader.new(
             }
         }
     }
-    if s.below != null {
-        try reader->add_names(s.below.file.checked_item(s.first + NAMES, 0), mut out)
+    return Loader{ .. }
+}
+
+// The file numbers names in the order read into the store. Only their spans in this image are new.
+pub fn (s: Store).stored_name(
+    id: u32,
+    p: mut image::Packet<image::Image>,
+    cache: mut image::NameCache,
+) image::Name!image::WireError {
+    if usize(id) >= cache.limit || usize(id) >= s.saved_names {
+        return image::WireError.BadWire
     }
-    try reader->add_names(file.checked_item(s.first + NAMES, 0), mut out)
-    return Loader{ reader: own reader, .. }
+    let found: ?image::Name = cache.seen.get(id)
+    if found != null {
+        return found
+    }
+    let name: image::Name = try p->name(s.scope(id), s.spelling(id))
+    cache.seen->put(id, name)
+    return name
 }
 
 pub fn (l: mut Loader)->append(
@@ -682,6 +694,7 @@ pub fn (l: mut Loader)->append(
     if d.from == d.end {
         return image::WireError.BadWire
     }
+    l.cache.limit = s.saved_names
     let item: []u8
     if s.below == null {
         if s.lazy && !l.verified.contains(d.item) {
@@ -692,6 +705,7 @@ pub fn (l: mut Loader)->append(
         }
         item = file.checked_item(s.first + CODE, usize(d.item))
     } else if usize(d.item) < s.below.items {
+        l.cache.limit = s.below.names
         item = s.below.file.checked_item(s.first + CODE, usize(d.item))
     } else {
         item = file.checked_item(s.first + CODE, usize(d.item) - s.below.items)
@@ -703,34 +717,35 @@ pub fn (l: mut Loader)->append(
         l.patched->clear()
         l.patched->append(there[usize(was.from)..<usize(was.end)])
         try patch(mut l.patched, bytes)
-        try l.read_code(l.patched, s.keys, 0, mut out)
+        try read_code(l.patched, s, mut l.cache, 0, mut out)
     } else {
         var start: usize = 0
         if out.rows.view_file() != null {
             start = file.item_span(s.first + CODE, usize(d.item))[0] + usize(d.from)
         }
-        try l.read_code(bytes, s.keys, start, mut out)
+        try read_code(bytes, s, mut l.cache, start, mut out)
     }
 }
 
-fn (l: Loader).read_code(
+fn read_code(
     bytes: []u8,
-    keys: bool,
+    s: Store,
+    cache: mut image::NameCache,
     start: usize,
     out: mut image::Packet<image::Image>,
 ) !image::WireError {
     var at: usize = 0
-    if keys {
+    if s.keys {
         if bytes.len() < 36 {
             return image::WireError.BadWire
         }
         at = 36
     }
-    try l.reader.definition(bytes, mut at, mut out)
+    at += try image::read_stored(mut out, bytes[at..], s, mut cache)
     if at != bytes.len() {
         return image::WireError.BadWire
     }
-    if keys {
+    if s.keys {
         var key = [32]u8.filled(0)
         key[..] = bytes[..<32]
         let size: u32 = u32.from_little_endian(bytes[32..<36])
