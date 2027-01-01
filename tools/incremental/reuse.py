@@ -2710,6 +2710,10 @@ def shell_receipt(kova, root):
         pair(extra, 17)
         pair(text, 10, 'kept C shell')
         pair(text + '\nexport c fn other_entry() u8 {\n    return 2\n}\n', 10)
+        # A reused export's adapter still names the parameter in its null-pointer panic.
+        named = text.replace('import c', 'import c\nimport std::ptr') + '\nexport c fn read_entry(item: Ptr<u8>) u8 {\n    return ptr::read(item)\n}\n'
+        pair(named, 10)
+        pair(named.replace(' + 1', ' + 2'), 11)
         pair(text, 10)
         # The compact walk succeeds, then the library's lookup evidence fails. Loading omitted
         # packets must also restore block ends (without them the text and data holes shrink).
@@ -2724,6 +2728,17 @@ def shell_receipt(kova, root):
             if packs:
                 assert 'reuse: C shell:' in changed and 'new C shell' in changed, changed
         if packs:
+            # Above 2 MiB, two successive 64 KiB data increases cross just one class.
+            env['XDG_CACHE_HOME'] = str(root / 'large')
+            large = root / 'src/large.kova'
+            large.write_text('fn data() String {\n    return "' + 'b' * (33 * 65536) + '"\n}\n')
+            reports = []
+            for blocks in range(1, 4):
+                literal = 'a' * (blocks * 65536)
+                body = f'let s: String = "{literal}"\n    return s.bytes()[usize(c::first())] +% data().bytes()[0]'
+                reports.append(pair(text.replace('return c::first() + 1', body), 195))
+            large.unlink()
+            assert sum('kept C shell' in r for r in reports) == 1, reports
             # Replace the image without replacing the whole index. The next walk must
             # restore a reverted body even though its name and size never changed.
             env['XDG_CACHE_HOME'] = str(root / 'mixed')

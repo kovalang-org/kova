@@ -3,6 +3,7 @@
 //! what is called for them unseen, all the way down, and where its text begins, which its messages
 //! tell.
 
+import kova_compiler::code_store
 import kova_compiler::diag
 import kova_compiler::index
 
@@ -46,7 +47,6 @@ pub struct StaleCode {
     pub types: List<bool>,
     // Whether it is gone, or is in another file now.
     pub gone: List<bool>,
-    pub moved: List<u32>,
 }
 
 // `places` has, by the index's rows, where each began, for those that code was made of.
@@ -55,6 +55,7 @@ pub fn (p: Program).stale_code(
     texts: []diag::Source,
     places: []?u64,
     fixed: []bool,
+    store: mut code_store::Store,
 ) StaleCode {
     let count = usize(p.old)
     var bodies = List<bool>.filled(count, false)
@@ -71,6 +72,7 @@ pub fn (p: Program).stale_code(
         }
     }
     var moved = List<u32>.new()
+    var uncertain = List<bool>.new()
     var gone = List<bool>.filled(count, false)
     // Only edited or removed files can lose rows or have different code positions.
     for i, same in p.today {
@@ -100,18 +102,28 @@ pub fn (p: Program).stale_code(
                     continue
                 }
                 // Changes.of already made every changed head or body a root.
-                if fixed[usize(old)] || !fits_lines(src, d.end, place, start) {
+                if fixed[usize(old)] || u32.wrap(place) != u32.wrap(start) {
                     bodies[usize(old)] = true
                 } else {
                     if moved.len() == 0 {
                         moved = List<u32>.filled(count, 0)
+                    }
+                    if !fits_lines(src, d.end, place, start) {
+                        if uncertain.len() == 0 {
+                            uncertain = List<bool>.filled(count, false)
+                        }
+                        uncertain[usize(old)] = true
                     }
                     moved[usize(old)] = u32(start >> 32)
                 }
             }
         }
     }
-    var out = StaleCode{ bodies: own bodies, types: own types, gone: own gone, moved: own moved }
+    store.moved = own moved
+    if uncertain.len() != 0 {
+        store.check_moves(p.index, uncertain, mut bodies)
+    }
+    var out = StaleCode{ bodies: own bodies, types: own types, gone: own gone }
     if out.types.contains(true) {
         p.spread_types(mut out)
     }
@@ -121,9 +133,6 @@ pub fn (p: Program).stale_code(
 // The same bytes starting in the same column preserve every column. A single decimal width across
 // both ranges lets the loader change the digits without moving any data.
 fn fits_lines(src: diag::Source, end: u32, before: u64, now: u64) bool {
-    if u32.wrap(before) != u32.wrap(now) {
-        return false
-    }
     let first: u64 = before >> 32
     let today: u64 = now >> 32
     let extra = u64(src.line_col(end).line) - today

@@ -47,7 +47,18 @@ fn read(x: Value) u8 {
 
 def sources(rng, count):
     # Keep both imports reachable from main even when a caller drops its last use of one.
-    main = 'import demo::calls\nimport demo::left\nimport demo::right\n\nfn main() u8 {\n    return calls::run(left::step_0(right::step_0(7)))\n}\n'
+    main = """import demo::calls
+import demo::left
+import demo::right
+import std
+
+fn main(io: std::Io) u8 {
+    if count(io) == 0 {
+        return 0
+    }
+    return calls::run(left::step_0(right::step_0(7)))
+}
+"""
     # Cross the default code reuse threshold without a test-only environment switch.
     files = {'main.kova': main + '// ' + 'a' * 70000 + '\n'}
     for side in ('left', 'right'):
@@ -106,11 +117,22 @@ def sources(rng, count):
             lines.append(f'    y = apply(y, {name})' if indirect else f'    y = {name}(y)')
         lines += [f'    return y ^ {after}', '}', '']
         files['calls/run.kova'] = '\n'.join(lines)
+        # The caller can silence a warning in another file. Move that parameter independently.
+        call = ('return workers(io)', 'let f: fn(std::Io) usize = workers\n    return f(io)',
+                'return 1')[j // 3 % 3]
+        files['count.kova'] = f'import std\n\nfn count(io: std::Io) usize {{\n    {call}\n}}\n'
+        files['workers.kova'] = ('import std\n\n' + '// move\n' * (j // 5 % 3)
+                                 + 'fn workers(io: std::Io) usize {\n    let cpu = io.cpu()\n    return cpu.parallelism()\n}\n')
+        # Rename the parameter of a retained C entry, then drop the entry altogether.
+        param = ('', 'item', 'value', '')[j // 8 % 4]
+        files['entry.kova'] = (f'import std::ptr\n\nexport c fn read_entry({param}: Ptr<u8>) u8 {{\n'
+                               f'    return ptr::read({param})\n}}\n' if param else '// No export.\n')
         yield files.copy()
         if j % 32 == 7:
             # Undo repeated moves without changing calls, then swap the declarations, move
             # one to another file and change its body as it comes back.
-            for n in (12, 13, 14, 13, 12):
+            # Move across a power of ten first at the brace, then at a checked addition.
+            for n in (12, 13, 14, 13, 12, 996, 997, 998, 997, 996):
                 files['left/pair.kova'] = '// move\n' * n + '\n'.join(pair)
                 yield files.copy()
             files['left/pair.kova'] = '// move\n' * 12 + '\n'.join(reversed(pair))
@@ -222,7 +244,7 @@ def compare(root, compiler, seed, edits, writes=False, outgrows=False):
     """`writes`: each step that builds must leave a new index, or the next one does the same work again.
     `outgrows`: a later step must write a whole one."""
     cache = root / 'cache'
-    env = dict(HOME=str(root), PATH='/usr/bin:/bin', XDG_CACHE_HOME=str(cache))
+    env = dict(HOME=str(root), PATH='/usr/bin:/bin', XDG_CACHE_HOME=str(cache), KOVA_INTERNAL_REUSE_REPORT='1')
     (root / 'kova.toml').write_text('name = "demo"\nversion = "0.1.0"\n')
     product = root / 'kova-out/dev/demo'
     previous = {}
@@ -240,7 +262,9 @@ def compare(root, compiler, seed, edits, writes=False, outgrows=False):
         for flags in ([], ['--no-cache']):
             result = subprocess.run([compiler, 'build', *flags, '.'], cwd=root, env=env, capture_output=True)
             assert (result.returncode != 0) == wrong, (seed, j, result.stderr)
-            said.append((result.returncode, result.stdout, result.stderr))
+            assert b'reuse: fault:' not in result.stderr, (seed, j, result.stderr)
+            errors = re.sub(rb'^reuse: .*\n', b'', result.stderr, flags=re.M)
+            said.append((result.returncode, result.stdout, errors))
             if not wrong:
                 images.append(product.read_bytes())
             if writes and not flags and not wrong:

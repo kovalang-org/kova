@@ -1248,6 +1248,13 @@ def seldom():
     yield trap('authority', 'import std\n\nfn work(io: std::Io) usize {\n    return outer(io)\n}\n',
                'import std\n\nfn outer(io: std::Io) usize {\n    return inner(io)\n}\n\nfn inner(io: std::Io) usize {\n' + more + '    let cpu = io.cpu()\n    return cpu.parallelism()\n}\n',
                ('it needs less', [(more, '')], 'least-authority'))
+    # Taking a function value suppresses a warning at the parameter, not in the caller.
+    by_value = '    let f: fn(std::Io) usize = inner\n    return f(io)'
+    yield trap('a saved authority candidate', 'import std\n\nfn work(io: std::Io) usize {\n' + by_value + '\n}\n',
+               'import std\n\nfn inner(io: std::Io) usize {\n    let cpu = io.cpu()\n    return cpu.parallelism()\n}\n',
+               ('still taken after a move', [('pub fn inner', '// moved\npub fn inner')], ()),
+               ('no longer taken after a move', [('pub fn inner', '// moved\npub fn inner'),
+                                                (USE, by_value, '    return inner(io)')], 'least-authority'))
     made = trap('C arrives', 'fn go() i32 {\n    return other()\n}\n', 'fn other() i32 {\n    return 1\n}\n',
                 ('its first import, and another header', [(DECL, None, 'import c\n\n#c(never_blocks)\npub fn other() i32 {\n    return c::app_one()\n}\n'), ('c.h', 'return 1', 'return 2')], ()))
     made.files |= {'c.h': 'static inline int app_one(void) { return 1; }\n'}
