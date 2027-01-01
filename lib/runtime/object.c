@@ -687,6 +687,27 @@ KOVA_RT void kova_native_group_close(struct kova_group *g) {
     free(g);
 }
 
+// The mask is the entire shared state. Concurrent first calls may race to compute it;
+// publish just one answer, including for a library entered before any Kova startup.
+KOVA_RT bool kova_native_has_popcnt(void) {
+#if defined(__x86_64__)
+    static unsigned mask;
+    unsigned seen = __atomic_load_n(&mask, __ATOMIC_RELAXED);
+    if (!seen) {
+        unsigned regs[4];
+        kova_find_cpuid(1, regs);
+        const char *baseline = getenv("KOVA_CPU_BASELINE");
+        unsigned found = baseline && baseline[0] == '1' && !baseline[1] ? 0 : regs[2] & (1u << 23);
+        found |= 1; // initialized
+        if (__atomic_compare_exchange_n(&mask, &seen, found, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            seen = found;
+    }
+    return (seen & (1u << 23)) != 0;
+#else
+    return false;
+#endif
+}
+
 // The entries once more, as generated code calls them, by the compiler's table: C refuses a
 // definition that differs. Kova's own builds and checks of the runtime give this; a user's has none.
 #ifdef KOVA_ENTRIES

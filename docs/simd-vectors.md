@@ -3,7 +3,7 @@ id: simd-vectors
 title: SIMD Vectors
 section: language
 summary: Fixed-width SIMD lanes and masks, wrapping and saturating arithmetic, widening, loads and stores, and reductions
-aliases: [simd, vector, lane, mask, load, store, saturating, widening, reduction, packed arithmetic]
+aliases: [simd, vector, lane, mask, load, store, saturating, widening, reduction, packed arithmetic, popcnt, CPU instructions]
 ---
 
 # SIMD Vectors
@@ -14,6 +14,7 @@ aliases: [simd, vector, lane, mask, load, store, saturating, widening, reduction
 - [Loads and Stores](#loads-and-stores): Load and store lanes through slices.
 - [Reductions](#reductions): Reduce lanes to a single value.
 - [Speeding Up a Loop](#speeding-up-a-loop): Rewrite a hot scalar loop with vectors.
+- [CPU Instructions](#cpu-instructions): Check once before a loop.
 
 ## Lanes and Arithmetic
 
@@ -106,3 +107,36 @@ test "a vector loop with a tail" {
     testing::expect(vector(xs) == 15.0)
 }
 ```
+
+## CPU Instructions
+
+`math::count_ones` counts the set bits of an integer on every target. To use the x86-64 POPCNT instruction, check once before the loop and put the loop in a marked function:
+
+```kova
+import std::cpu::x86_64
+import std::math
+
+pub fn count(words: []u64) usize {
+    if x86_64::has_popcnt() {
+        return fast(words)
+    }
+    var total: usize = 0
+    for word in words {
+        total += math::count_ones(word)
+    }
+    return total
+}
+
+#cpu(x86_64::popcnt)
+fn fast(words: []u64) usize {
+    var total: usize = 0
+    for word in words {
+        total += math::count_ones(word)
+    }
+    return total
+}
+```
+
+Only the positive arm of that direct test, or a function with the same mark, may call `fast`. A saved boolean, a combined condition and a test in the caller of `count` don't count. Pass, export or spawn `count`, not `fast`. An anonymous function needs its own test.
+
+`has_popcnt()` returns false on other processors and on the web. Run `KOVA_CPU_BASELINE=1 kova test` to exercise the fallback even on a capable machine. The same setting works when starting a built program, or a program that loads a Kova library. Only the value `1` counts. It is read at the first test and can only turn features off.

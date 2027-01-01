@@ -1,0 +1,109 @@
+//! A CPU test grants direct calls in one arm. It never changes a function type.
+
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::tables
+import kova_compiler::target
+
+fn feature_signature(
+    src: diag::Source,
+    f: ast::Fn,
+    scope: tables::FileScope,
+    types: tables::TypeStore,
+    diags: mut diag::DiagnosticList,
+) u8 {
+    var required: u8 = 0
+    for mark in f.marks {
+        if mark.name.text(src) != "cpu" {
+            continue
+        }
+        let feature: target::Feature = target::popcnt()
+        for arg in mark.args {
+            let prefix: String = arg.name.text(src)
+            let module: ?u32 = scope.type_module(types, prefix)
+            if (
+                module == null
+                || !scope.imported(module)
+                || module != types.find_module(feature.module)
+            ) {
+                diags->add(
+                    src,
+                    arg.name.start,
+                    "cpu-feature",
+                    "`${prefix}` must name an imported CPU module",
+                    "import `std::cpu::x86_64` and write `#cpu(x86_64::popcnt)`",
+                )
+            } else if arg.text != feature.name {
+                diags->add(
+                    src,
+                    arg.name.start,
+                    "cpu-feature",
+                    "unknown CPU feature `${prefix}::${arg.text ?? ""}`",
+                    "the only one is `popcnt`: write `#cpu(${prefix}::popcnt)` and test `${prefix}::has_popcnt()`",
+                )
+            } else if (required & feature.bit) != 0 {
+                diags->add(
+                    src,
+                    arg.name.start,
+                    "cpu-feature",
+                    "`${prefix}::popcnt` is already listed",
+                    "list each feature only once",
+                )
+            } else {
+                required |= feature.bit
+            }
+        }
+    }
+    return required
+}
+
+// For an editor, a mark's module is a use of this file's import, like any other qualifier.
+fn (s: mut NameSink)->feature_names(src: diag::Source, f: ast::Fn) {
+    for mark in f.marks {
+        if mark.name.text(src) != "cpu" {
+            continue
+        }
+        for arg in mark.args {
+            let feature: ?String = arg.text
+            if feature == null {
+                continue
+            }
+            s->note(src, arg.name, NameRole.Use, NameTarget.Prefix, checked::ERR)
+            // Only `::` and spaces stand between the two names.
+            let after: usize = usize(arg.name.spelling.end)
+            let skip: ?usize = src.text[after..].index_of(feature)
+            if skip != null {
+                let at = u32(after + skip)
+                s->put(at, feature.len(), NameRole.Use, NameTarget.Builtin, checked::ERR)
+            }
+        }
+    }
+}
+
+fn (s: mut Walk)->feature_error(
+    src: diag::Source,
+    at: u32,
+    f: tables::Callee,
+    direct: bool,
+) checked::Type {
+    if direct {
+        s.reports->add(
+            src,
+            at,
+            "cpu-call",
+            "`${f.short}` needs `x86_64::popcnt`",
+            "call it inside `if x86_64::has_popcnt() { ... }`, with nothing else in the test, or mark the caller `#cpu(x86_64::popcnt)`; a saved result or an earlier `return` does not count",
+        )
+    } else {
+        s.reports->add(
+            src,
+            at,
+            "cpu-call",
+            "`${f.short}` needs `x86_64::popcnt`, so it can only be called directly, not passed, stored or spawned",
+            "use an unmarked function that tests `x86_64::has_popcnt()` and calls `${f.short}` instead",
+        )
+    }
+    s->reported()
+    return checked::ERR
+}
