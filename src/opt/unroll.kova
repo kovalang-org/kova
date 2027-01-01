@@ -1,9 +1,8 @@
 //! unroll: a small counted loop that checks runs `UNROLL_FACTOR` iterations a pass behind one test
-//! of the trip count, then the loop as written for the rest. Each copy keeps the iteration's
-//! checks, effects and order, so the first panic and what runs before it are the loop's own; only
-//! the trip tests between copies go, as `i < n - (factor - 1)` before them proves each of them
-//! holds. Runs as a body is emitted, after its variant is kept: a caller splices the loop as
-//! written and unrolls it once, in its own body.
+//! of the trip count and any other lengths the counter must fit, then the loop as written for the
+//! rest. Only tests proved by that bound go. Each copy keeps the iteration's effects and order, so
+//! the first panic and what runs before it are the loop's own. Runs as a body is emitted, after its
+//! variant is kept: a caller splices the loop as written and unrolls it once, in its own body.
 //!
 //! An `Unroll` is a pass owner: its columns are reset for each body and keep their capacity.
 
@@ -240,6 +239,8 @@ struct UnrollLoop {
     // The loop's blocks in reverse postorder, the header first, then the blocks only one of them
     // enters that end the body (a check's panic): a run of `Unroll.loop_blocks`.
     blocks: core::Run<BlockId>,
+    // Bit k: the fast bound proves the index check in blocks[k]. At most UNROLL_MAX_BLOCKS bits.
+    proved: u32,
     // Output IDs.
     main: BlockId = core::ENTRY,
     rest: BlockId = core::ENTRY,
@@ -289,6 +290,7 @@ struct CopyEdges {
 // advances from the counter that was tested. A load can take the constant in its address instead of
 // waiting for the previous copy's add.
 struct Ahead {
+    proved: u32,
     counter: ValueId,
     next: ValueId,
     by: u64,
@@ -327,7 +329,7 @@ fn (c: mut UnrollCopy)->write(
     ahead: ?Ahead,
 ) List<ValueId> {
     var carried = List<ValueId>.new()
-    for b in blocks {
+    for pos, b in blocks {
         let basic: Basic = g.basic(b)
         let into: BlockId = c.blocks[usize(b.index)]
         w.g->begin(into)
@@ -395,6 +397,13 @@ fn (c: mut UnrollCopy)->write(
                 args = core::Run<ValueId>{ .. }
             }
             w.g->end(Term.Jump{ to: edges.to, args: args })
+        } else if ahead != null && proved_index(ahead.proved, pos) {
+            match term {
+                Term.Check => {
+                    w.g->end(Term.Jump{ to: c.block(term.success), args: core::Run<ValueId>{ .. } })
+                }
+                _ => panic("not an index check")
+            }
         } else {
             w.g->end(p->map_term(term, c))
         }
@@ -520,10 +529,10 @@ pub fn (u: mut Unroll)->run(
             continue
         }
         let l: UnrollLoop = u.loops[pre]
-        let bound: ValueId = w.m.value(l.bound)
+        var bound: ValueId = w.m.value(l.bound)
         let lane: Lane = g.lane(l.bound)
         let known: ?u64 = ix.constant(g, l.bound)
-        if known != null {
+        if known != null && l.proved == 0 {
             let masked: u64 = known & lane.mask()
             let left: u64
             if masked > u64(UNROLL_FACTOR - 1) {
@@ -533,6 +542,17 @@ pub fn (u: mut Unroll)->run(
             }
             u.loops[pre].limit = w.g->emit(lane, Op.Iconst{ bits: left })
         } else {
+            for pos, guard in u.loop_blocks[usize(l.blocks.start)..<l.blocks.end()] {
+                if !proved_index(l.proved, pos) {
+                    continue
+                }
+                let other: ValueId = w.m.value(index_pair(g, p, guard)[1])
+                let less: ValueId = w.g->emit(
+                    Lane.Bool,
+                    Op.Compare{ kind: Comparison.Lt, pair: [bound, other] },
+                )
+                bound = w.g->emit(lane, Op.Select{ cond: less, yes: bound, no: other })
+            }
             u.loops[pre].limit = unroll_limit(mut w.g, bound, lane)
         }
         let term: Term = g.term_at(b)
@@ -640,6 +660,36 @@ fn among(blocks: []BlockId, b: BlockId) bool {
         }
     }
     return false
+}
+
+fn proved_index(mask: u32, pos: usize) bool {
+    return (mask & (u32(1) << u32(pos))) != 0
+}
+
+fn entry_index(
+    p: Payloads,
+    ix: Index,
+    term: Term,
+    exit: BlockId,
+    counter: ValueId,
+    pre: BlockId,
+) bool {
+    match term {
+        Term.Check => {
+            if !term.fatal || term.failure != exit {
+                return false
+            }
+            let pred: Predicate = p.check(term.pred)
+            match pred {
+                Predicate.Index => {
+                    let def: ?Def = ix.definition(pred.pair[1])
+                    return pred.pair[0] == counter && (def == null || ix.dominates(def.block, pre))
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
 }
 
 // The loop whose back edge is `latch` → `header`, if it is one to unroll: innermost, entered by one
@@ -762,6 +812,7 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
     let first = u32(u.loop_blocks.len())
     u.loop_blocks->append(u.members[0..<u.members.len()])
     var insts: u32 = 0
+    var proved: u32 = 0
     // If a completed iteration can take a path with no overflow check, most trips may be cheap
     // already (as counting the primes in a sieve).
     var checks = false
@@ -825,6 +876,11 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
                 u.loop_blocks->keep_first(usize(first))
                 return
             }
+            // Omit the private panic block only where the fast test proves the check.
+            if entry_index(p, ix, term, s, counter, pre) {
+                proved |= u32(1) << u32(k)
+                continue
+            }
             if u.loop_blocks.len() - usize(first) == 2 * UNROLL_MAX_BLOCKS {
                 u.loop_blocks->keep_first(usize(first))
                 return
@@ -855,6 +911,7 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
         cond: cond,
         taken: inside == yes,
         blocks: core::Run<BlockId>{ start: first, count: u32(total) },
+        proved: proved,
         ..
     }
     // A receipt is copied with its check and address, so both are inside or neither is.
@@ -977,7 +1034,7 @@ fn (u: mut Unroll)->write_unrolled(
             mut w,
             u.loop_blocks[usize(l.blocks.start)..<l.blocks.end()],
             CopyEdges{ header: l.header, inside: l.inside, latch: l.latch, to: to, pass: last },
-            Ahead{ counter: counter, next: l.next, by: u64(k) + 1, cond: l.cond },
+            Ahead{ proved: l.proved, counter: counter, next: l.next, by: u64(k) + 1, cond: l.cond },
         )
         if k == 0 {
             u->share_indices(g, ix, l, ValueId{ index: head.start + l.counter })
@@ -988,13 +1045,15 @@ fn (u: mut Unroll)->write_unrolled(
             }
         }
     }
-    // Each copy's receipts, with its check and address.
+    // Only checks that remain in the copies need their item receipts.
     for item in g.item_rows() {
-        if !u.loop_has(l, item.guard) {
-            continue
-        }
-        for k in 0..<u.copies.len() {
-            w.g->add_item(item.mapped(u.copies[k]))
+        for pos, b in u.loop_blocks[usize(l.blocks.start)..<l.blocks.end()] {
+            if b == item.guard && !proved_index(l.proved, pos) {
+                for k in 0..<u.copies.len() {
+                    w.g->add_item(item.mapped(u.copies[k]))
+                }
+                break
+            }
         }
     }
     w.g->begin(l.rest)
