@@ -75,6 +75,26 @@ struct WalkLoan {
     unsure: bool = false,
 }
 
+// Indices of loans with an item, in loan order. Ordinary arguments never add one. A loop header can
+// name more than one loan, and tasks can move loans, so replace the changed suffix.
+fn (s: mut Walk)->index_items(start: usize) {
+    var keep: usize = s.item_loans.len()
+    for keep != 0 && s.item_loans[keep - 1] >= start {
+        keep -= 1
+    }
+    s.item_loans->keep_first(keep)
+    for i in start..<s.loans.len() {
+        if s.loans[i].item_slot != 0 {
+            s.item_loans->push(i)
+        }
+    }
+}
+
+fn (s: mut Walk)->set_item(i: usize, slot: usize) {
+    s.loans[i].item_slot = slot
+    s->index_items(i)
+}
+
 // A writable path is a place, never a joined view. The read may be rooted at a divergent let or at
 // another view borrowing from it.
 fn (s: Walk).overlap(write: Place, read: Place) bool {
@@ -103,8 +123,21 @@ fn (s: Walk).argument_overlap(write: Place, read: Place) bool {
     if s.overlap(write, read) {
         return true
     }
+    if s.item_loans.len() == 0 && write != NO_PLACE {
+        return false
+    }
     var slot: usize = s.root(write)
-    for i in (0..<s.loans.len()).reversed() {
+    // During recovery a missing place has slot zero, which matches a loan without an item. Keep the
+    // full search in that case.
+    var count: usize = s.item_loans.len()
+    if write == NO_PLACE {
+        count = s.loans.len()
+    }
+    for j in (0..<count).reversed() {
+        var i: usize = j
+        if write != NO_PLACE {
+            i = s.item_loans[j]
+        }
         let loan: WalkLoan = s.loans[i]
         if loan.item_slot == slot {
             if s.overlap(loan.path, read) {
@@ -167,7 +200,7 @@ fn (s: Walk).moves_item(path: Place, held: Place) bool {
 // An item also lies in whatever holds its list since its own loop began, as an inner loop over the
 // same list does. Its own loop, and those around it, let items be written.
 fn (s: mut Walk)->item_overlap(write: Place, held: usize) bool {
-    return s->named_overlap(write, held) || s->item_meets(write, held)
+    return s->named_overlap(write, held) || (s.item_loans.len() != 0 && s->item_meets(write, held))
 }
 
 // Follows `write` through the names made before the loop, writable `let`s and `mut` items, to the
@@ -224,7 +257,11 @@ fn (s: mut Walk)->named_overlap(write: Place, held: usize) bool {
 fn (s: mut Walk)->item_meets(write: Place, held: usize) bool {
     let loan: WalkLoan = s.loans[held]
     var path: Place = write
-    for i in (0..<held).reversed() {
+    for j in (0..<s.item_loans.len()).reversed() {
+        let i: usize = s.item_loans[j]
+        if i >= held {
+            continue
+        }
         let outer: WalkLoan = s.loans[i]
         if outer.item_slot == s.root(path) {
             path = s->in_source(path, outer, loan)
@@ -252,8 +289,9 @@ fn (s: mut Walk)->in_source(path: Place, outer: WalkLoan, inner: WalkLoan) Place
 // Whether a loop that reads a value of type `t` reads no part of an item of a loop around it over
 // what a call hands out, nor what holds one.
 fn (s: mut Walk)->beside_items(b: BodyInput, t: checked::Type) bool {
-    for loan in s.loans {
-        if !loan.vague || !loan.write || loan.item_slot == 0 || loan.item_slot > s.locals.len() {
+    for i in s.item_loans {
+        let loan: WalkLoan = s.loans[i]
+        if !loan.vague || !loan.write || loan.item_slot > s.locals.len() {
             continue
         }
         let item: checked::Type = s.locals[loan.item_slot - 1].type

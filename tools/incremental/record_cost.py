@@ -12,7 +12,7 @@ the limits, and a line says to.
 
 The check with both off is what every other check costs, and CHECK is its limit. It is a number in this file, not what
 main costs today, so that small losses add up until they fail. Only a change that says why raises it.
-A file with eight times as many independent loops may take at most 9.5 times as many instructions.
+Also bound the cost of eight times as many loops, tasks in one group or mutable arguments in one call.
 
 The limits are for the compiler that `fast` builds, which has the seed's runtime. While that hashes without the
 processor's SHA-256 instructions, recording costs it more than twice what it costs a released compiler.
@@ -53,10 +53,8 @@ def program(name, where):
         shutil.copytree(ROOT / name / 'kova', where)
 
 
-def loop_program(where, n):
+def loop_program(n):
     """One file, so searching all its expressions for each loop would cost quadratic work."""
-    (where / 'src').mkdir(parents=True)
-    (where / 'kova.toml').write_text('name = "loops"\nversion = "0.1.0"\n')
     functions = ''.join(f'''fn step_{i}(n: u8) u8 {{
     var j: u8 = 0
     for j < n {{
@@ -67,7 +65,28 @@ def loop_program(where, n):
 
 ''' for i in range(n))
     calls = ''.join(f'    x = step_{i}(x)\n' for i in range(n))
-    (where / 'src/main.kova').write_text(functions + 'fn main() u8 {\n    var x: u8 = 1\n' + calls + '    return x\n}\n')
+    return functions + 'fn main() u8 {\n    var x: u8 = 1\n' + calls + '    return x\n}\n'
+
+
+def task_program(n):
+    """The group keeps each borrow while the next result is added to x."""
+    values = ''.join(f'    let v{i} = "number {i}"\n' for i in range(n))
+    tasks = ''.join(f'        x += spawn size(v{i})\n' for i in range(n))
+    return ('import std\n\nfn size(s: String) u64 {\n    return u64(s.len())\n}\n\n'
+            'fn main(io: std::Io) {\n    let cpu = io.cpu()\n    var x: u64 = 0\n' + values +
+            '    taskgroup (cpu) {\n' + tasks + '    }\n    if x == 0 {\n        panic("empty")\n    }\n}\n')
+
+
+def argument_program(n):
+    """Every argument writes to a different local, with all earlier arguments still borrowed."""
+    params = ''.join(f'    v{i}: mut u64,\n' for i in range(n))
+    writes = ''.join(f'    v{i}.* += 1\n' for i in range(n))
+    values = ''.join(f'    var v{i}: u64 = {i}\n' for i in range(n))
+    args = ''.join(f'        mut v{i},\n' for i in range(n))
+    reads = ''.join(f'    x = x ^ v{i}\n' for i in range(n))
+    return ('fn bump(\n' + params + ') {\n' + writes + '}\n\nfn main() {\n' + values +
+            '    bump(\n' + args + '    )\n    var x: u64 = 0\n' + reads +
+            '    if x == 1 {\n        panic("one")\n    }\n}\n')
 
 
 def countable():
@@ -147,16 +166,20 @@ def main(argv=None):
                     line, over = judge(f'{name}, {what}', off, on, limits[name])
                 print(line)
                 failed += over
-        costs = []
-        for n in (200, 1600):
-            package = Path(work) / f'loops-{n}'
-            loop_program(package, n)
-            costs.append(check(args.kova.resolve(), package))
-        small, large = costs
-        over = large > 9.5 * small
-        print(f'record-cost: 8x loops: {small:.1f} -> {large:.1f} million instructions, {large / small:.2f}x; '
-              'limit 9.5x' + (': FAILED' if over else ''))
-        failed += over
+        for name, source, base, limit in [('loops', loop_program, 200, 9.5), ('tasks', task_program, 128, 24),
+                                          ('mutable arguments', argument_program, 64, 12)]:
+            costs = []
+            for n in (base, 8 * base):
+                package = Path(work) / f'{name}-{n}'
+                (package / 'src').mkdir(parents=True)
+                (package / 'kova.toml').write_text('name = "scale"\nversion = "0.1.0"\n')
+                (package / 'src/main.kova').write_text(source(n))
+                costs.append(check(args.kova.resolve(), package))
+            small, large = costs
+            over = large > limit * small
+            print(f'record-cost: 8x {name}: {small:.1f} -> {large:.1f} million instructions, {large / small:.2f}x; '
+                  f'limit {limit}x' + (': FAILED' if over else ''))
+            failed += over
     print(f'record-cost: {failed} failed' if failed else 'record-cost: passed')
     return failed != 0
 
