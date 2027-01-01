@@ -2412,14 +2412,23 @@ def git_packages(kova, project, env, files, compare, target):
     compare('selected Git repeat', target=target, fail=True, slice_required=True)
 
 
+SHELL_HOST = sys.platform == 'linux' and os.uname().machine == 'x86_64'
+
+
+def receipt_env(root):
+    # A private release must use its own runtime, not the development launcher's pins.
+    omit = ('KOVA_INTERNAL_', 'KOVA_SELFHOST_') if SHELL_HOST else ('KOVA_INTERNAL_',)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(omit) and k != 'CC'}
+    return dict(env, PATH='/usr/bin:/bin', XDG_CACHE_HOME=str(root / 'cache'))
+
+
 def final_text(kova, root):
     """A rewrite leaves the same program and receipt as writing the checked text directly."""
     import fcntl
     import time
 
     cache = root / 'cache'
-    env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')}
-    env.update(XDG_CACHE_HOME=str(cache), KOVA_INTERNAL_REUSE_REPORT='1')
+    env = dict(receipt_env(root), KOVA_INTERNAL_REUSE_REPORT='1')
     src = root / 'src'
     main = src / 'main.kova'
     product = root / 'kova-out/dev/app'
@@ -2515,11 +2524,7 @@ def final_text(kova, root):
         assert build(base) == expected
         break
     else:
-        # Only a published compiler can save an executable. A development install's
-        # seal names local files rather than their contents, so it saves just the index.
-        seal = kova.parent / 'kova-runtime/snapshot/seal'
-        if os.uname().machine == 'x86_64' and seal.read_bytes().startswith(b'sha256:'):
-            raise AssertionError('no saved executable')
+        assert not SHELL_HOST, 'no saved executable'
 
     # The first spelling must miss even when it returns after a successful rewrite.
     for _ in range(2):
@@ -2575,10 +2580,11 @@ def final_text(kova, root):
 
 def shell_receipt(kova, root):
     """Exercise the C boundary, not just replay of a complete executable."""
-    if not sys.platform.startswith('linux') or os.uname().machine != 'x86_64' or not shutil.which('clang'):
+    env = dict(receipt_env(root), KOVA_INTERNAL_REUSE_REPORT='1', LIBRARY_PATH=str(root))
+    clang = shutil.which('clang', path=env['PATH'])
+    if not SHELL_HOST or not clang:
+        print('C shell: not run: needs Linux x86-64 and system Clang')
         return
-    env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_') and k != 'CC'}
-    env.update(XDG_CACHE_HOME=str(root / 'cache'), KOVA_INTERNAL_REUSE_REPORT='1', LIBRARY_PATH=str(root))
     main = root / 'src/main.kova'
     exe = root / 'kova-out/dev/app'
     put(root, {'kova.toml': holes.TOML.format('app') + '\n[c]\nlibs = ["members"]\nsources = ["side.c"]\n',
@@ -2596,7 +2602,7 @@ def shell_receipt(kova, root):
 
     def archive(*members):
         for member in members:
-            subprocess.run(['clang', '-ffunction-sections', '-fPIC', '-c', member + '.c'], cwd=root, check=True)
+            subprocess.run([clang, '-ffunction-sections', '-fPIC', '-c', member + '.c'], cwd=root, check=True)
         subprocess.run(['ar', 'rcs', 'libmembers.a', 'first.o', 'second.o'], cwd=root, check=True)
 
     archive('first', 'second')
@@ -2608,7 +2614,7 @@ def shell_receipt(kova, root):
         assert not code, err
         return (out, REPORT.sub('', err), exe.read_bytes(), bounded([exe], cwd=root, env=env)), err
 
-    def pair(source, result):
+    def pair(source, result, shell=None):
         main.write_text(source)
         if len(source) > 70000:
             # Format the long expression before comparing diagnostics.
@@ -2617,14 +2623,19 @@ def shell_receipt(kova, root):
         actual, report = build()
         assert actual == expected, (report, actual[:2], expected[:2])
         assert actual[-1] == (result, '', ''), actual[-1]
+        if shell and packs:
+            assert shell in report, (shell, report)
         return report
 
     for packs in (True, False):
         if not packs:
+            # This internal override disables executable receipts, so compare only the products.
             env.update(KOVA_INTERNAL_NO_STD_PACK='1', XDG_CACHE_HOME=str(root / 'without'))
-        initial = pair(text, 10)
-        edited = pair(text.replace('return 4', 'return 6'), 12)
-        again = pair(text.replace('return 4', 'return 7'), 13)
+        initial = pair(text, 10, 'new C shell')
+        if packs:
+            assert list((root / 'cache/kova/programs').glob('shell-*')), initial
+        pair(text.replace('return 4', 'return 6'), 12, 'kept C shell')
+        pair(text.replace('return 4', 'return 7'), 13, 'kept C shell')
         pair(text, 10)
         # A reference to an alias retains another section of an already linked member.
         for source, value, live in ((text.replace('+ 1', '+ c::extra_alias()'), 11, True), (text, 10, False)):
@@ -2638,20 +2649,17 @@ def shell_receipt(kova, root):
         extra = text.replace('+ 1', '+ more()') + '\nfn more() u8 {\n    return 8\n}\n'
         line = text.replace('    return c::first() + 1',
                             '    let n: u8 = c::first()\n    return n + 2')
-        patches = [pair(line, 11), pair(text, 10), pair(line, 11), pair(extra, 17)]
+        for source, value in ((line, 11), (text, 10), (line, 11), (extra, 17)):
+            pair(source, value, 'kept C shell')
         # Change the C boundary, then patch the replacement image before reverting.
         boundary = extra.replace('+ more()', '+ more() + c::second()')
-        placed = pair(boundary, 28)
-        patches.append(pair(boundary.replace('return 8', 'return 7'), 27))
-        pair(extra.replace('return 8', 'return 7'), 16)
-        patches.append(pair(text, 10))
-        anchors = list((root / 'cache/kova/programs').glob('shell-*'))
-        if packs and 'new C shell' in initial and anchors:
-            assert 'kept C shell' in edited, edited
-            assert 'kept C shell' in again, again
-            assert 'new C shell' in placed, placed
-            for patch in patches:
-                assert 'kept C shell' in patch, patch
+        pair(boundary, 28, 'new C shell')
+        pair(boundary.replace('return 8', 'return 7'), 27, 'kept C shell')
+        pair(extra.replace('return 8', 'return 7'), 16, 'new C shell')
+        # Removing second linked a new image against a new whole index. Reverting to
+        # text selects the original index, which cannot use that image's slot map.
+        pair(text, 10, 'new C shell')
+        if packs:
             # Explicit system Clang is still eligible, but changing its command invalidates the link.
             env.update(CC='clang', XDG_CACHE_HOME=str(root / 'explicit'))
             assert 'new C shell' in pair(text, 10)
@@ -2660,13 +2668,13 @@ def shell_receipt(kova, root):
             pair(text, 10)
             other = root / 'other'
             other.mkdir()
-            env['CC'] = f'{shutil.which("clang")} -L{other} -L{root}'
+            env['CC'] = f'{clang} -L{other} -L{root}'
             changed = pair(text.replace('return 4', 'return 7'), 13)
             assert 'new C shell' in changed and 'kept C shell' not in changed, changed
             assert 'kept C shell' in pair(text.replace('return 4', 'return 8'), 14)
             # Same command, but the first -L now supplies the archive.
             (root / 'replacement.c').write_text('unsigned char first(void) { return 20; }\n')
-            subprocess.run(['clang', '-fPIC', '-c', 'replacement.c'], cwd=root, check=True)
+            subprocess.run([clang, '-fPIC', '-c', 'replacement.c'], cwd=root, check=True)
             subprocess.run(['ar', 'rcs', other / 'libmembers.a', 'replacement.o'], cwd=root, check=True)
             changed = pair(text.replace('return 4', 'return 9'), 21)
             assert 'new C shell' in changed and 'kept C shell' not in changed, changed
@@ -2699,9 +2707,7 @@ def shell_receipt(kova, root):
         # Remove a symbol present in the original whole, not just in a replacement image.
         env['XDG_CACHE_HOME'] = str(root / ('remove' if packs else 'remove-no-pack'))
         pair(extra, 17)
-        removed = pair(text, 10)
-        if 'kept C shell' in edited:
-            assert 'kept C shell' in removed, removed
+        pair(text, 10, 'kept C shell')
         pair(text + '\nexport c fn other_entry() u8 {\n    return 2\n}\n', 10)
         pair(text, 10)
         # The compact walk succeeds, then the library's lookup evidence fails. Loading omitted
@@ -2714,9 +2720,9 @@ def shell_receipt(kova, root):
             first.write_text(version)
             archive('first')
             changed = pair(text.replace('return 4', 'return 6'), value)
-            if 'kept C shell' in edited:
+            if packs:
                 assert 'reuse: C shell:' in changed and 'new C shell' in changed, changed
-        if 'kept C shell' in edited:
+        if packs:
             # Replace the image without replacing the whole index. The next walk must
             # restore a reverted body even though its name and size never changed.
             env['XDG_CACHE_HOME'] = str(root / 'mixed')
@@ -2800,13 +2806,12 @@ def shell_receipt(kova, root):
         lookup = text.replace('import c', 'import c\n\n' + table).replace(
             'return c::first() + 1', 'let i = usize(c::first() % 2)\n    return NAMES[i][0] + 1')
         pair(lookup, 99)
-        unchanged = pair(lookup.replace('+ 1', '+ 2'), 100)
+        pair(lookup.replace('+ 1', '+ 2'), 100, 'kept C shell')
         changed = pair(lookup.replace('bravo', 'cello'), 100)
         swapped = pair(lookup.replace('"alpha", "bravo"', '"bravo", "alpha"'), 98)
         grown = pair(lookup.replace('[2]String', '[3]String').replace('"bravo"]', '"bravo", "cello"]'), 99)
         removed = pair(text, 10)
-        if 'kept C shell' in edited:
-            assert 'kept C shell' in unchanged, unchanged
+        if packs:
             for report in (changed, swapped, grown, removed):
                 assert 'kept C shell' not in report, report
         # Cross a data size class, then shrink; old padding must not leak into the product.
@@ -2834,8 +2839,7 @@ def shell_receipt(kova, root):
 
 def package_sources(kova, root):
     """Enough bodies for workers, with both package sources and a generated C wrapper."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_') and k != 'CC'}
-    env.update(PATH='/usr/bin:/bin', XDG_CACHE_HOME=str(root / 'cache'))
+    env = receipt_env(root)
     steps = ''.join(f'\nfn step{i}(n: u8) u8 {{\n    return step{i - 1}(n) +% 1\n}}\n' for i in range(1, 401))
     files = {'kova.toml': holes.TOML.format('app') + '\n[c]\nsources = ["first.c", "second.c"]\n',
              'c.h': 'unsigned char answer(void);\n',
@@ -2857,8 +2861,7 @@ def package_sources(kova, root):
 
 def library_receipt(kova, root):
     """One selection, three products: never reuse a subset, even after same-size damage."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')}
-    env.update(XDG_CACHE_HOME=str(root / 'cache'), CC='cc', PATH='/usr/bin:/bin')
+    env = dict(receipt_env(root), CC='cc')
     put(root, {'kova.toml': holes.TOML.format('app') + '\n[c]\nsources = ["answer.c"]\n',
                'c.h': 'unsigned char answer(void);\n',
                'answer.c': 'unsigned char answer(void) { return 11; }\n',
@@ -3307,9 +3310,14 @@ def main(argv=None):
                 failed += lanes.failed
                 continue
             if name == 'receipts':
-                for proof in (final_text, library_receipt, shell_receipt, package_sources):
-                    with tempfile.TemporaryDirectory(dir=lanes.work) as folder:
-                        proof(lanes.kova, Path(folder))
+                with tempfile.TemporaryDirectory(dir=lanes.work) as folder:
+                    root = Path(folder)
+                    compiler = lanes.kova
+                    if SHELL_HOST:
+                        import verify_switch
+                        compiler = verify_switch.private_release(compiler, compiler.with_name('kova-runtime'), root / 'release')
+                    for proof in (final_text, library_receipt, shell_receipt, package_sources):
+                        proof(compiler, root / proof.__name__)
                 receipts(lanes)
                 failed += lanes.failed
                 continue
