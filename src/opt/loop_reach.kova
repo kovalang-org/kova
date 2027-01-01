@@ -1,0 +1,861 @@
+//! How far a counted loop can go before one of its checks fails, worked out before the loop. A
+//! value that follows the counter, `base + i` or `i - back`, grows by one a trip, so the checks on
+//! it pass until the counter reaches one limit. Below the least of these limits no such check can
+//! fail, and the loop needs none of them.
+//!
+//! The limits hold for every base, length and count: they are subtractions that stop at 0 and
+//! additions that stop at the type's largest value, and a limit that is too low only hands the
+//! items to the loop as written.
+
+import kova_compiler::core
+
+const REACH_MAX_STEPS: usize = 16
+const REACH_MAX_BOUNDS: usize = 24
+const REACH_MAX_FIXED: usize = 24
+const REACH_NONE: u32 = u32.MAX
+
+// A value that is the counter plus an amount fixed for the loop: `from`'s value plus or minus `by`.
+// The first step of a loop is the counter itself.
+struct ReachStep {
+    // Null where only an overflow check names the sum.
+    value: ?ValueId,
+    from: u32,
+    add: bool,
+    by: ValueId,
+}
+
+// What a check asks of a step: to stay below `count`, or without one, not to wrap.
+struct ReachBound {
+    step: u32,
+    count: ?ValueId,
+}
+
+enum FixedKind {
+    // A word in a slot or input home, which nothing in the loop writes.
+    Word {
+        address: HoistAddress,
+    },
+    // The operation as it stands. `guard`'s overflow check runs before the loop.
+    Same {
+        guard: ?BlockId,
+    },
+}
+
+// A value the loop computes anew on each trip, though it is always the same one.
+struct Fixed {
+    value: ValueId,
+    kind: FixedKind,
+}
+
+// A loop's runs of the lists in `Reach`.
+struct LoopReach {
+    steps: core::Run<ReachStep> = core::Run<ReachStep>{ .. },
+    bounds: core::Run<ReachBound> = core::Run<ReachBound>{ .. },
+    fixed: core::Run<Fixed> = core::Run<Fixed>{ .. },
+    // The counter on entry.
+    first: ValueId = ValueId{ index: UNROLL_UNSET },
+}
+
+// Where a loop is while its checks are read.
+struct ReachLoop {
+    pre: BlockId,
+    latch: BlockId,
+}
+
+struct Reach {
+    steps: List<ReachStep> = List<ReachStep>.new(),
+    bounds: List<ReachBound> = List<ReachBound>.new(),
+    fixed: List<Fixed> = List<Fixed>.new(),
+    // Per fixed value: its output value, once written before its loop.
+    made: List<ValueId> = List<ValueId>.new(),
+    members: List<BlockId> = List<BlockId>.new(),
+    // Per input home, once asked: its words hold for the whole call.
+    read_only: List<bool> = List<bool>.new(),
+    inputs: u32 = 0,
+    at: LoopReach = LoopReach{ .. },
+}
+
+fn (r: mut Reach)->reset(inputs: u32) {
+    r.steps->clear()
+    r.bounds->clear()
+    r.fixed->clear()
+    r.read_only->clear()
+    r.inputs = inputs
+}
+
+fn (r: mut Reach)->start(members: []BlockId, counter: ValueId, first: ValueId) {
+    r.members->clear()
+    r.members->append(members)
+    r.at = LoopReach{
+        steps: core::Run<ReachStep>{ start: u32(r.steps.len()), .. },
+        bounds: core::Run<ReachBound>{ start: u32(r.bounds.len()), .. },
+        fixed: core::Run<Fixed>{ start: u32(r.fixed.len()), .. },
+        first: first,
+    }
+    r.steps->push(ReachStep{ value: counter, from: REACH_NONE, add: true, by: first })
+}
+
+fn (r: Reach).done() LoopReach {
+    var l: LoopReach = r.at
+    l.steps.count = u32(r.steps.len()) - l.steps.start
+    l.bounds.count = u32(r.bounds.len()) - l.bounds.start
+    l.fixed.count = u32(r.fixed.len()) - l.fixed.start
+    return l
+}
+
+fn (r: mut Reach)->forget() {
+    r.steps->keep_first(usize(r.at.steps.start))
+    r.bounds->keep_first(usize(r.at.bounds.start))
+    r.fixed->keep_first(usize(r.at.fixed.start))
+}
+
+// The step whose value `v` is: `v` is then the counter plus an amount that is the same on each
+// trip.
+fn (r: Reach).step_of(v: ValueId) ?u32 {
+    for k in usize(r.at.steps.start)..<r.steps.len() {
+        if r.steps[k].value == v {
+            return u32(k)
+        }
+    }
+    return null
+}
+
+// Whether each check that `l` proves is one on the counter itself.
+fn (r: Reach).of_counter(l: LoopReach) bool {
+    for b in r.bounds[usize(l.bounds.start)..<l.bounds.end()] {
+        if b.step != l.steps.start {
+            return false
+        }
+    }
+    return l.fixed.count == 0
+}
+
+// Whether `v` is a step of `l`, a loop already read.
+fn (r: Reach).follows(l: LoopReach, v: ValueId) bool {
+    for s in r.steps[usize(l.steps.start)..<l.steps.end()] {
+        if s.value == v {
+            return true
+        }
+    }
+    return false
+}
+
+// Note `row` of a block on every trip, if it follows the counter.
+fn (r: mut Reach)->follow(g: Graph, p: Payloads, ix: Index, l: ReachLoop, row: Inst) {
+    let op: Op = row.op
+    match op {
+        Op.Arithmetic => {
+            let add: bool = op.kind == Arithmetic.Add
+            if (
+                row.result == null
+                || (!add && op.kind != Arithmetic.Sub)
+                || r.steps.len() - usize(r.at.steps.start) >= REACH_MAX_STEPS
+            ) {
+                return
+            }
+            var from: ?u32 = r.step_of(op.pair[0])
+            var by: ValueId = op.pair[1]
+            if from == null && add {
+                from = r.step_of(op.pair[1])
+                by = op.pair[0]
+            }
+            if from == null || !r->keep(g, p, ix, l, by) {
+                return
+            }
+            // The sum a check was for takes the check's step.
+            for k in usize(r.at.steps.start)..<r.steps.len() {
+                let s: ReachStep = r.steps[k]
+                if s.value == null && s.from == from && s.add == add && s.by == by {
+                    r.steps[k].value = row.result
+                    return
+                }
+            }
+            r.steps->push(ReachStep{ value: row.result, from: from, add: add, by: by })
+        }
+        _ => {}
+    }
+}
+
+// Whether the limit makes the fatal check `pred`, on every trip, pass. Noted if so.
+fn (r: mut Reach)->covers(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    l: ReachLoop,
+    guard: BlockId,
+    pred: Predicate,
+) bool {
+    if r.bounds.len() - usize(r.at.bounds.start) >= REACH_MAX_BOUNDS {
+        return false
+    }
+    match pred {
+        Predicate.Index => {
+            let step: ?u32 = r.step_of(pred.pair[0])
+            if step == null || !r->keep(g, p, ix, l, pred.pair[1]) {
+                return false
+            }
+            return r->bound(g, ix, step, pred.pair[1])
+        }
+        Predicate.Fits => {
+            let add: bool = pred.kind == Arithmetic.Add
+            var from: ?u32 = r.step_of(pred.pair[0])
+            var by: ValueId = pred.pair[1]
+            if from == null && add {
+                from = r.step_of(pred.pair[1])
+                by = pred.pair[0]
+            }
+            if from == null {
+                return r->keep_guard(g, p, ix, l, guard, pred)
+            }
+            if (
+                (!add && pred.kind != Arithmetic.Sub)
+                || r.steps.len() - usize(r.at.steps.start) >= REACH_MAX_STEPS
+                || !r->keep(g, p, ix, l, by)
+            ) {
+                return false
+            }
+            // The sum itself follows its check (`follow`).
+            r.steps->push(ReachStep{ value: null, from: from, add: add, by: by })
+            return r->bound(g, ix, u32(r.steps.len() - 1), null)
+        }
+        _ => return false
+    }
+}
+
+// Ask `count` of `step`, unless the loop's first trip would already fail it: `i - 1` from 0.
+fn (r: mut Reach)->bound(g: Graph, ix: Index, step: u32, count: ?ValueId) bool {
+    let s: ReachStep = r.steps[usize(step)]
+    if !s.add && r.steps[usize(s.from)].from == REACH_NONE {
+        let first: ?u64 = ix.constant(g, r.at.first)
+        let back: ?u64 = ix.constant(g, s.by)
+        if first != null && back != null && first < back {
+            return false
+        }
+    }
+    r.bounds->push(ReachBound{ step: step, count: count })
+    return true
+}
+
+// Whether `v` has one value for the whole loop that can be had before it: a value from before the
+// loop, a literal, a descriptor's word that nothing in the loop writes, or arithmetic on those.
+fn (r: mut Reach)->keep(g: Graph, p: Payloads, ix: Index, l: ReachLoop, v: ValueId) bool {
+    if available_before(ix, v, l.pre) || ix.constant(g, v) != null || r.held(v) != null {
+        return true
+    }
+    let def: ?Def = ix.definition(v)
+    let op: ?Op = ix.op(g, v)
+    if (
+        def == null
+        || op == null
+        || !ix.dominates(def.block, l.latch)
+        || r.fixed.len() - usize(r.at.fixed.start) >= REACH_MAX_FIXED
+    ) {
+        return false
+    }
+    match op {
+        Op.Load => {
+            let lane: Lane = g.lane(v)
+            if lane != Lane.Ptr && !g.is_word(lane) {
+                return false
+            }
+            let word: ?FixedKind = r->word(g, p, ix, l, op.pointer, op.disp)
+            if word == null {
+                return false
+            }
+            r.fixed->push(Fixed{ value: v, kind: word })
+            return true
+        }
+        Op.Arithmetic => {
+            match op.kind {
+                Arithmetic.Add, Arithmetic.Sub, Arithmetic.Mul => {}
+                _ => return false
+            }
+            let guard: ?BlockId = op.checked_at
+            if guard != null {
+                // Its check comes first, and was refused or not seen.
+                if !r.runs_before(guard) {
+                    return false
+                }
+            }
+            if !r->keep(g, p, ix, l, op.pair[0]) || !r->keep(g, p, ix, l, op.pair[1]) {
+                return false
+            }
+            r.fixed->push(Fixed{ value: v, kind: FixedKind.Same{ guard: null } })
+            return true
+        }
+        _ => return false
+    }
+}
+
+fn (r: Reach).held(v: ValueId) ?usize {
+    for k in usize(r.at.fixed.start)..<r.fixed.len() {
+        if r.fixed[k].value == v && !r.is_guard(k) {
+            return k
+        }
+    }
+    return null
+}
+
+fn (r: Reach).is_guard(k: usize) bool {
+    let kind: FixedKind = r.fixed[k].kind
+    match kind {
+        FixedKind.Same => return kind.guard != null
+        _ => return false
+    }
+}
+
+fn (r: Reach).runs_before(guard: BlockId) bool {
+    for f in r.fixed[usize(r.at.fixed.start)..<r.fixed.len()] {
+        let kind: FixedKind = f.kind
+        match kind {
+            FixedKind.Same => {
+                if kind.guard == guard {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// An overflow check of two fixed values, as of `row * width` in the loop over the columns: one
+// check before the loop does for all trips.
+fn (r: mut Reach)->keep_guard(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    l: ReachLoop,
+    guard: BlockId,
+    pred: Predicate,
+) bool {
+    match pred {
+        Predicate.Fits => {
+            match pred.kind {
+                Arithmetic.Add, Arithmetic.Sub, Arithmetic.Mul => {}
+                _ => return false
+            }
+            if (
+                r.fixed.len() - usize(r.at.fixed.start) >= REACH_MAX_FIXED
+                || !r->keep(g, p, ix, l, pred.pair[0])
+                || !r->keep(g, p, ix, l, pred.pair[1])
+            ) {
+                return false
+            }
+            r.fixed->push(Fixed{ value: pred.pair[0], kind: FixedKind.Same{ guard: guard } })
+            return true
+        }
+        _ => return false
+    }
+}
+
+// The word `disp` bytes past `pointer`, read on every trip, if no store of the loop can write it
+// and it can be read before the loop.
+fn (r: mut Reach)->word(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    l: ReachLoop,
+    pointer: ValueId,
+    disp: u32,
+) ?FixedKind {
+    let at: ?HoistAddress = fixed_address(g, ix, pointer, disp, g.word_bytes())
+    if at == null {
+        return null
+    }
+    let kind = FixedKind.Word{ address: at }
+    if !at.slot {
+        for k, home in g.home_rows() {
+            if home.address.index == at.id && (home.fixed() || home.slice) {
+                if r.read_only.len() == 0 {
+                    r.read_only = ix.read_only_counted(g, p, r.inputs)
+                }
+                if r.read_only[k] {
+                    return kind
+                }
+            }
+        }
+    }
+    let part: bool = r.in_descriptor(g, ix, l, at)
+    for m in r.members {
+        let run: core::Run<Inst> = g.basic(m).insts
+        for row in g.inst_rows()[usize(run.start)..<run.end()] {
+            if !leaves_word(g, p, ix, row.op, at, part) {
+                return null
+            }
+        }
+    }
+    return kind
+}
+
+// Whether each trip indexes a list or slice whose descriptor the word at `word` is a part of. An
+// index elsewhere doesn't say: the same bytes may hold another variant of an enum there.
+fn (r: Reach).in_descriptor(g: Graph, ix: Index, l: ReachLoop, word: HoistAddress) bool {
+    for item in g.item_rows() {
+        if !among(r.members[0..], item.guard) || !ix.dominates(item.guard, l.latch) {
+            continue
+        }
+        let backing: core::Backing = item.backing
+        match backing {
+            core::Backing.Descriptor => {
+                for at in [backing.count, backing.items] {
+                    if fixed_address(g, ix, backing.base, at, g.word_bytes()) == word {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Whether `op`, in a loop without calls, leaves the word at `word` as it is; `part` if each trip
+// reads the word as one of a list's or slice's descriptor.
+fn leaves_word(g: Graph, p: Payloads, ix: Index, op: Op, word: HoistAddress, part: bool) bool {
+    let dest: ValueId
+    let size: u32
+    match op {
+        Op.Store => {
+            dest = op.pointer
+            size = g.lane_bytes(op.value)
+        }
+        Op.MemFill => {
+            dest = op.dest
+            size = op.bytes
+        }
+        Op.MemCopy => {
+            dest = op.dest
+            size = op.bytes
+        }
+        _ => {
+            match p.effect_of(op) {
+                core::Effect.Pure, core::Effect.Read => return true
+                _ => return false
+            }
+        }
+    }
+    let to: ?HoistAddress = fixed_address(g, ix, dest, op.displacement(), size)
+    if to != null && to.slot == word.slot && to.id == word.id {
+        // Both ranges fit in the same home.
+        return to.offset + size <= word.offset || word.offset + g.word_bytes() <= to.offset
+    }
+    // A slot whose address stays in the body is apart from everything else.
+    let into: ?u32 = ix.slot_root(dest)
+    if !word.slot || into != word.id {
+        if into != null && ix.slot_use(into) != core::SlotUse.Escaping {
+            return true
+        }
+        if word.slot && ix.slot_use(word.id) != core::SlotUse.Escaping {
+            return true
+        }
+    }
+    for item in g.item_rows() {
+        if item.pointer != dest {
+            continue
+        }
+        if u64(op.displacement()) + u64(size) > u64(item.stride) {
+            return false
+        }
+        // An item smaller than a count and a pointer is no part of a descriptor.
+        if part && item.stride < 2 * g.word_bytes() {
+            return true
+        }
+        // The items of a list or slice never lie in the place that holds its descriptor.
+        let backing: core::Backing = item.backing
+        match backing {
+            core::Backing.Descriptor => {
+                let holder: ?HoistAddress = fixed_address(g, ix, backing.base, 0, 1)
+                return holder != null && holder.slot == word.slot && holder.id == word.id
+            }
+            _ => return false
+        }
+    }
+    return false
+}
+
+// Write before the loop what `l` needs there, and give the counter's limit: the least of `count`
+// and each step's. The current block may end in checks that fail into `misses`, which the caller
+// ends.
+fn (r: mut Reach)->write(
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    w: mut core::Rewriter,
+    l: LoopReach,
+    count: ValueId,
+    from: BlockId,
+    few: u64,
+    misses: mut List<BlockId>,
+) ValueId {
+    let lane: Lane = g.lane(count)
+    let most: ValueId = w.m.value(count)
+    let first: ValueId = w.m.value(l.first)
+    var current: BlockId = from
+    let worth: ?ValueId = r.worth_it(g, ix, mut w, l, lane, most, first, few)
+    if worth != null {
+        let on: BlockId = w.g->block([])
+        let off: BlockId = w.g->block([])
+        w.g->end(Term.Branch{ cond: worth, yes: on, no: off })
+        w.g->begin(on)
+        current = on
+        misses->push(off)
+    }
+    for r.made.len() < r.fixed.len() {
+        r.made->push(ValueId{ index: UNROLL_UNSET })
+    }
+    for k in usize(l.fixed.start)..<l.fixed.end() {
+        let f: Fixed = r.fixed[k]
+        let kind: FixedKind = f.kind
+        match kind {
+            FixedKind.Word => {
+                var found: ?ValueId = null
+                for q in usize(l.fixed.start)..<k {
+                    let other: FixedKind = r.fixed[q].kind
+                    match other {
+                        FixedKind.Word => {
+                            if (
+                                other.address == kind.address
+                                && g.lane(r.fixed[q].value) == g.lane(f.value)
+                            ) {
+                                found = r.made[q]
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if found == null {
+                    found = kind.address.read(mut w, g.lane(f.value))
+                }
+                r.made[k] = found
+            }
+            FixedKind.Same => {
+                if kind.guard != null {
+                    let on: BlockId = w.g->block([])
+                    let off: BlockId = w.g->block([])
+                    let pred: Predicate = r.guard_of(g, p, kind.guard)
+                    match pred {
+                        Predicate.Fits => {
+                            let pair: [2]ValueId = [
+                                r.before(g, ix, mut w, l, pred.pair[0]),
+                                r.before(g, ix, mut w, l, pred.pair[1]),
+                            ]
+                            w.g->end(
+                                Term.Check{
+                                    pred: p->add_check(
+                                        Predicate.Fits{ kind: pred.kind, pair: pair },
+                                    ),
+                                    success: on,
+                                    failure: off,
+                                    fatal: false,
+                                },
+                            )
+                            w.g->begin(on)
+                            // Right behind its check, the operation needn't run twice.
+                            for q in (k + 1)..<l.fixed.end() {
+                                let of: ?Op = ix.op(g, r.fixed[q].value)
+                                match of {
+                                    Op.Arithmetic => {
+                                        if of.checked_at == kind.guard && !r.is_guard(q) {
+                                            r.made[q] = w.g->emit(
+                                                g.lane(r.fixed[q].value),
+                                                Op.Arithmetic{
+                                                    kind: pred.kind,
+                                                    pair: pair,
+                                                    checked_at: current,
+                                                    overflow_at: null,
+                                                },
+                                            )
+                                            break
+                                        }
+                                    }
+                                    null, _ => {}
+                                }
+                            }
+                        }
+                        _ => panic("not an overflow check")
+                    }
+                    current = on
+                    misses->push(off)
+                    continue
+                }
+                if r.made[k].index != UNROLL_UNSET {
+                    continue
+                }
+                let op: ?Op = ix.op(g, f.value)
+                match op {
+                    Op.Arithmetic => {
+                        let pair: [2]ValueId = [
+                            r.before(g, ix, mut w, l, op.pair[0]),
+                            r.before(g, ix, mut w, l, op.pair[1]),
+                        ]
+                        r.made[k] = plain_arithmetic(mut w.g, g.lane(f.value), op.kind, pair)
+                    }
+                    null, _ => panic("a fixed value of another operation")
+                }
+            }
+        }
+    }
+    return r.limit(g, ix, mut w, l, lane, most, first)
+}
+
+// Whether the loop makes more than `few` trips, when that is worth asking: fewer don't repay what
+// is written before the loop. Null if it needn't be asked.
+fn (r: Reach).worth_it(
+    g: Graph,
+    ix: Index,
+    w: mut core::Rewriter,
+    l: LoopReach,
+    lane: Lane,
+    most: ValueId,
+    first: ValueId,
+    few: u64,
+) ?ValueId {
+    var more: bool = l.fixed.count != 0
+    for b in r.bounds[usize(l.bounds.start)..<l.bounds.end()] {
+        more = more || b.step != l.steps.start
+    }
+    if !more {
+        return null
+    }
+    let from: ?u64 = ix.constant(g, l.first)
+    let under: ValueId
+    if from != null && from <= lane.mask() - few {
+        under = w.g->emit(lane, Op.Iconst{ bits: from + few })
+    } else {
+        // If this wraps, the limit still holds.
+        let by: ValueId = w.g->emit(lane, Op.Iconst{ bits: few })
+        under = plain_arithmetic(mut w.g, lane, Arithmetic.Add, [first, by])
+    }
+    return w.g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: [under, most] })
+}
+
+fn (_: Reach).guard_of(g: Graph, p: Payloads, guard: BlockId) Predicate {
+    let term: Term = g.term_at(guard)
+    match term {
+        Term.Check => return p.check(term.pred)
+        _ => panic("a guard without a check")
+    }
+}
+
+// The output value, before the loop, of a fixed value.
+fn (r: Reach).before(g: Graph, ix: Index, w: mut core::Rewriter, l: LoopReach, v: ValueId) ValueId {
+    for k in usize(l.fixed.start)..<l.fixed.end() {
+        if r.fixed[k].value == v && !r.is_guard(k) {
+            return r.made[k]
+        }
+    }
+    let literal: ?u64 = ix.constant(g, v)
+    if literal != null {
+        return w.g->emit(g.lane(v), Op.Iconst{ bits: literal })
+    }
+    return w.m.value(v)
+}
+
+// From the last step back to the counter: what each step must stay below, as a limit on the step it
+// comes from. For `v = u + by`, `v < n` and `v` doesn't wrap while `u < n - by`, or never if `by`
+// is above `n`. For `v = u - by`, `v < n` while `u < n + by`, and `v` doesn't wrap on any trip if
+// it doesn't on the first, as `u` only grows.
+fn (r: Reach).limit(
+    g: Graph,
+    ix: Index,
+    w: mut core::Rewriter,
+    l: LoopReach,
+    lane: Lane,
+    most: ValueId,
+    first: ValueId,
+) ValueId {
+    let steps: usize = usize(l.steps.count)
+    var need = List<?ValueId>.filled(steps, null)
+    // Steps that may not wrap.
+    var whole = List<bool>.filled(steps, false)
+    for b in r.bounds[usize(l.bounds.start)..<l.bounds.end()] {
+        if b.count == null {
+            whole[usize(b.step - l.steps.start)] = true
+        }
+    }
+    var ok: ?ValueId = null
+    var k: usize = steps
+    for k > 0 {
+        k -= 1
+        let at: u32 = l.steps.start + u32(k)
+        for q in usize(l.bounds.start)..<l.bounds.end() {
+            let b: ReachBound = r.bounds[q]
+            let count: ?ValueId = b.count
+            if b.step == at && count != null && !r.implied(l, q) {
+                need[k] = lower_of(mut w.g, lane, need[k], r.before(g, ix, mut w, l, count))
+            }
+        }
+        let s: ReachStep = r.steps[usize(at)]
+        let below: ?ValueId = need[k]
+        if k == 0 || (below == null && !whole[k]) {
+            continue
+        }
+        let from = usize(s.from - l.steps.start)
+        let by: ValueId = r.before(g, ix, mut w, l, s.by)
+        let literal: ?u64 = ix.constant(g, s.by)
+        if s.add {
+            let room: ValueId
+            if below != null {
+                room = less_or_zero(mut w.g, lane, below, by, literal)
+            } else {
+                let top: ValueId = w.g->emit(lane, Op.Iconst{ bits: lane.mask() })
+                room = plain_arithmetic(mut w.g, lane, Arithmetic.Sub, [top, by])
+            }
+            need[from] = lower_of(mut w.g, lane, need[from], room)
+            continue
+        }
+        whole[from] = from != 0
+        if below != null {
+            need[from] = lower_of(mut w.g, lane, need[from], more_or_top(mut w.g, lane, below, by))
+        }
+        let start: ValueId = r.first_value(g, ix, mut w, l, s.from, first)
+        let fits: ValueId = w.g->emit(
+            Lane.Bool,
+            Op.Compare{ kind: Comparison.Ge, pair: [start, by] },
+        )
+        if ok == null {
+            ok = fits
+        } else {
+            let no: ValueId = w.g->emit(Lane.Bool, Op.Iconst{ bits: 0 })
+            ok = w.g->emit(Lane.Bool, Op.Select{ cond: ok, yes: fits, no: no })
+        }
+    }
+    var out: ValueId = lower_of(mut w.g, lane, need[0], most)
+    if ok != null {
+        let none: ValueId = w.g->emit(lane, Op.Iconst{ bits: 0 })
+        out = w.g->emit(lane, Op.Select{ cond: ok, yes: out, no: none })
+    }
+    return out
+}
+
+// Whether a step that adds to this bound's step stays below the same count, which says more.
+fn (r: Reach).implied(l: LoopReach, at: usize) bool {
+    let b: ReachBound = r.bounds[at]
+    for q in usize(l.bounds.start)..<l.bounds.end() {
+        let o: ReachBound = r.bounds[q]
+        if q == at || !r.same_count(b.count, o.count) {
+            continue
+        }
+        // The same bound twice: the first one counts.
+        if o.step == b.step {
+            if q < at {
+                return true
+            }
+            continue
+        }
+        let s: ReachStep = r.steps[usize(o.step)]
+        if s.add && s.from == b.step {
+            return true
+        }
+    }
+    return false
+}
+
+fn (r: Reach).same_count(a: ?ValueId, b: ?ValueId) bool {
+    if a == null || b == null {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    let x: ?FixedKind = r.word_of(a)
+    let y: ?FixedKind = r.word_of(b)
+    if x == null || y == null {
+        return false
+    }
+    match x {
+        FixedKind.Word => {
+            match y {
+                FixedKind.Word => return x.address == y.address
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+fn (r: Reach).word_of(v: ValueId) ?FixedKind {
+    for f in r.fixed {
+        if f.value == v {
+            let kind: FixedKind = f.kind
+            match kind {
+                FixedKind.Word => return kind
+                _ => {}
+            }
+        }
+    }
+    return null
+}
+
+// A step's value on the first trip. It may wrap, but then a limit is 0.
+fn (r: Reach).first_value(
+    g: Graph,
+    ix: Index,
+    w: mut core::Rewriter,
+    l: LoopReach,
+    step: u32,
+    first: ValueId,
+) ValueId {
+    if step == l.steps.start {
+        return first
+    }
+    let s: ReachStep = r.steps[usize(step)]
+    let from: ValueId = r.first_value(g, ix, mut w, l, s.from, first)
+    let kind: Arithmetic
+    if s.add {
+        kind = Arithmetic.Add
+    } else {
+        kind = Arithmetic.Sub
+    }
+    return plain_arithmetic(mut w.g, g.lane(l.first), kind, [from, r.before(g, ix, mut w, l, s.by)])
+}
+
+fn plain_arithmetic(g: mut Graph, lane: Lane, kind: Arithmetic, pair: [2]ValueId) ValueId {
+    return g->emit(
+        lane,
+        Op.Arithmetic{ kind: kind, pair: pair, checked_at: null, overflow_at: null },
+    )
+}
+
+fn lower_of(g: mut Graph, lane: Lane, a: ?ValueId, b: ValueId) ValueId {
+    if a == null || a == b {
+        return b
+    }
+    let less: ValueId = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: [b, a] })
+    return g->emit(lane, Op.Select{ cond: less, yes: b, no: a })
+}
+
+// `a - by`, or 0 below it.
+fn less_or_zero(g: mut Graph, lane: Lane, a: ValueId, by: ValueId, literal: ?u64) ValueId {
+    if literal == 0 {
+        return a
+    }
+    let room: ValueId = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Ge, pair: [a, by] })
+    let from: ValueId = g->emit(lane, Op.Select{ cond: room, yes: a, no: by })
+    return plain_arithmetic(mut g, lane, Arithmetic.Sub, [from, by])
+}
+
+// `a + by`, or the type's largest value above it.
+fn more_or_top(g: mut Graph, lane: Lane, a: ValueId, by: ValueId) ValueId {
+    let sum: ValueId = plain_arithmetic(mut g, lane, Arithmetic.Add, [a, by])
+    let wraps: ValueId = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: [sum, by] })
+    let top: ValueId = g->emit(lane, Op.Iconst{ bits: lane.mask() })
+    return g->emit(lane, Op.Select{ cond: wraps, yes: top, no: sum })
+}
+
+// Bind what was written before the loop in a copy of it.
+fn (r: Reach).bind(l: LoopReach, c: mut UnrollCopy) {
+    c.held->clear()
+    if l.fixed.count == 0 {
+        return
+    }
+    c.held = List<bool>.filled(c.values.len(), false)
+    for k in usize(l.fixed.start)..<l.fixed.end() {
+        if !r.is_guard(k) {
+            let v = usize(r.fixed[k].value.index)
+            c.values[v] = r.made[k]
+            c.held[v] = true
+        }
+    }
+}

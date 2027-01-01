@@ -793,6 +793,88 @@ test "the fast loop stops at either fixed length and checks a changing length on
     }
 }
 
+test "the fast loop stops where a sum with the counter wraps or reaches its length" {
+    for width in [NARROW, NATIVE] {
+        let word: Lane = core::word_lane(width)
+        for inclusive in [false, true] {
+            // The first value, the bound, the base, what to go back by, and two lengths.
+            var b: PassGraph = passing(width, [word, word, word, word, word, word], word)
+            let base: ValueId = THIRD
+            let back = ValueId{ index: 3 }
+            let long = ValueId{ index: 4 }
+            let short = ValueId{ index: 5 }
+            let head: BlockId = b.g->block([word, word])
+            let body: BlockId = b.g->block([])
+            let done: BlockId = b.g->block([])
+            let one: ValueId = b->literal(word, 1)
+            b->jump(head, [FIRST, b->literal(word, 0)])
+            b->begin(head)
+            let i: ValueId = b.param(head, 0)
+            let total: ValueId = b.param(head, 1)
+            if inclusive {
+                b->branch(b->compare(Comparison.Le, i, SECOND), body, done)
+            } else {
+                b->branch(b->compare(Comparison.Lt, i, SECOND), body, done)
+            }
+            b->begin(body)
+            let at: ValueId = b->checked(Arithmetic.Add, base, i)
+            b->guard(Predicate.Index{ pair: [at, long] })
+            let behind: ValueId = b->checked(Arithmetic.Sub, at, back)
+            b->guard(Predicate.Index{ pair: [behind, short] })
+            let ahead: ValueId = b->checked(Arithmetic.Add, at, one)
+            let sum: ValueId = b->checked(Arithmetic.Add, total, one)
+            let mixed: ValueId = b->math(Arithmetic.BitXor, sum, b->math(Arithmetic.Sub, ahead, at))
+            let more: ValueId = b->math(Arithmetic.BitXor, mixed, one)
+            if inclusive {
+                let next: BlockId = b.g->block([])
+                let last: BlockId = b.g->block([])
+                b->branch(b->compare(Comparison.Eq, i, SECOND), last, next)
+                b->begin(last)
+                b->ret(more)
+                b->begin(next)
+            }
+            b->jump(head, [b->math(Arithmetic.Add, i, one), more])
+            b->begin(done)
+            b->ret(total)
+            let top: u64 = word.mask()
+            var cases = List<List<u64>>.new()
+            for first in [_]u64([0, 1, 5]) {
+                for trips in [_]u64([0, 1, 3, 4, 9]) {
+                    for start in [0, 1, 7, top - 12, top - 3, top] {
+                        for step in [0, 1, 7, 8, top] {
+                            for length in [0, 6, 14, top - 2, top] {
+                                cases->push(
+                                    List<u64>.from([
+                                        first,
+                                        first + trips,
+                                        start,
+                                        step,
+                                        length,
+                                        top,
+                                    ]),
+                                )
+                                cases->push(
+                                    List<u64>.from([
+                                        first,
+                                        first + trips,
+                                        start,
+                                        step,
+                                        top,
+                                        length,
+                                    ]),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            let after: PassGraph = try b->keeps(Stage.Unroll, cases)
+            // The copies keep the count's check alone. The loop as written keeps all six.
+            testing::expect(after.checks() == UNROLL_FACTOR + 6)
+        }
+    }
+}
+
 test "an unrolled index wraps at its own width and a skipped index has no first value" {
     let byte: Lane = sized(false, 8)
     for width in [NARROW, NATIVE] {
