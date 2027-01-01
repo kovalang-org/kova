@@ -101,7 +101,7 @@ def std_image(candidate, std, assets, build):
     image = assets / 'std-prefix.image'
     env = {'PATH': '/usr/bin', 'LC_ALL': 'C', 'HOME': str(assets), 'TMPDIR': str(assets),
            'KOVA_SELFHOST_STD_SOURCE': str(std), runner.BOOTSTRAP_ID: build}
-    subprocess.run([candidate, '--internal-std-prefix-image', image], env=env, check=True)
+    subprocess.run([candidate, '--internal-std-prefix-image', image, '--frozen'], env=env, check=True)
     if not image.is_file() or not image.stat().st_size:
         raise ValueError('candidate wrote no std declarations image')
     names = sorted(os.fsencode(path.relative_to(std)) for path in std.rglob('*') if not path.is_dir())

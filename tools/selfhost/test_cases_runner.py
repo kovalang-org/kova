@@ -29,7 +29,7 @@ def setUpModule():
 
 
 def image_writer(path, body='echo "$KOVA_SELFHOST_STD_SOURCE $KOVA_SELFHOST_RUNTIME_ID" >"$2"'):
-    path.write_text(f'#!/bin/sh\ntest "$1" = --internal-std-prefix-image || exit 2\n{body}\n')
+    path.write_text(f'#!/bin/sh\ntest "$1" = --internal-std-prefix-image && test "$3" = --frozen || exit 2\n{body}\n')
     path.chmod(0o755)
     return path
 
