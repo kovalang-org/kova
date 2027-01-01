@@ -1,5 +1,6 @@
 //! The system driver's PIE job with one placeholder for the ordered link inputs.
 import std
+import std::ascii
 import kova_compiler::core
 import kova_compiler::host
 import kova_compiler::target
@@ -63,12 +64,48 @@ fn pie_command(words: own List<String>, linker: String) ?List<String> {
     if end > 14 && words[end - 1] == "--no-rosegment" {
         end -= 1
     }
+    for end >= 16 && words[end - 2].starts_with("--undefined=") {
+        let name: String = words[end - 2].trim_prefix("--undefined=")
+        if !plain_export(name) || words[end - 1] != "--export-dynamic-symbol=${name}" {
+            return null
+        }
+        end -= 2
+    }
     for path in words[14..<end] {
         if !path.starts_with("-L/") {
             return null
         }
     }
     return words
+}
+
+fn plain_export(name: String) bool {
+    for i, b in name.bytes() {
+        if !ascii::is_letter(b) && b != '_' && (i == 0 || !ascii::is_digit(b)) {
+            return false
+        }
+    }
+    return name != ""
+}
+
+// The only variable options between the search paths and section layout are the exact pairs emitted
+// by append_export_roots. Neither add roots from a driver configuration nor lose one.
+fn same_exports(job: []String, options: []String) bool {
+    var i: usize = 14
+    for job[i].starts_with("-L") {
+        i += 1
+    }
+    for word in options {
+        if (
+            word.starts_with("-Wl,--undefined=") || word.starts_with("-Wl,--export-dynamic-symbol=")
+        ) {
+            if job[i] != word.trim_prefix("-Wl,") {
+                return false
+            }
+            i += 1
+        }
+    }
+    return job[i] == "--no-rosegment" || job[i] == "--gc-sections"
 }
 
 fn (e: mut Evidence)->pie_link(
@@ -100,7 +137,11 @@ fn (e: mut Evidence)->pie_link(
         }
     }
     let job: ?List<String> = e->link_job(object_cache(io), flags, env, argv[1..<at], true, io)
-    if job == null || job.contains("--no-rosegment") != argv.contains("-Wl,--no-rosegment") {
+    if (
+        job == null
+        || job.contains("--no-rosegment") != argv.contains("-Wl,--no-rosegment")
+        || !same_exports(job, argv[1..<at])
+    ) {
         return null
     }
     var command: List<String> = job[..<(job.len() - 16)].clone()
