@@ -97,6 +97,13 @@ fn (w: mut BodyLowering)->restore_binding(
     }
 }
 
+// A child expression always runs next. Only its continuation needs a stack entry. With `place`, a
+// binding or field read gives its address, not a copy.
+fn (w: mut BodyLowering)->evaluate(expr: checked::ExprId, place: bool) {
+    w.next_expr = expr
+    w.next_place = place
+}
+
 // Run the frames above the body's starting depth. Its caller owns scope exit.
 fn (w: mut BodyLowering)->run_frames(
     m: checked::Module,
@@ -106,19 +113,38 @@ fn (w: mut BodyLowering)->run_frames(
     targets: CallTargets,
     base: usize,
 ) !LowerFault {
+    let value: ?Repr = try w->walk_frames(m, body, mut cursor, plan, targets, base)
+    if value != null {
+        panic("a lowered value outlived its statement")
+    }
+}
+
+fn (w: mut BodyLowering)->walk_frames(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    targets: CallTargets,
+    base: usize,
+) ?Repr!LowerFault {
     var value: ?Repr = null
-    for w.frames.len() > base {
+    for {
+        let next: ?checked::ExprId = w.next_expr
+        if next != null {
+            let place: bool = w.next_place
+            w.next_expr = null
+            value = try w->expression(m, body, mut cursor, next, place, plan, targets)
+            continue
+        }
+        if w.frames.len() <= base {
+            return value
+        }
         let frame: LowerFrame = w.frames.top()
         w.frames->cut(w.frames.len() - 1)
         if value != null {
-            let v: Repr = value
-            value = null
-            value = try w->resume(m, body, mut cursor, frame, v, plan, targets)
-            continue
+            value = try w->resume(m, body, mut cursor, frame, value, plan, targets)
+        } else {
+            value = try w->turn(m, body, mut cursor, frame, plan, targets)
         }
-        value = try w->turn(m, body, mut cursor, frame, plan, targets)
-    }
-    if value != null {
-        panic("a lowered value outlived its statement")
     }
 }

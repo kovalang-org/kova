@@ -97,7 +97,7 @@ PLAIN = {
         'PlanConstants': {'bytes': PIECE, 'texts': PIECE}, 'ForeignPlans': {'unresolved': REPORT},
         'ClosurePlans': {'adapters': REPORT}, 'LoopTexts': {'bytes': 'each names its body, and only that one looks'},
         'KeyPlans': {}, 'ClonePlans': {}, 'PlanTasks': {}, 'PlanWitnesses': {}, 'TransportPlans': {}, 'Extents': {},
-        'CallTargets': {}, 'Types': {},
+        'CallTargets': {}, 'Types': {'known': 'an entry counts only within the body whose reads filled it'},
     },
     'src/checked': {'Module': {'pack_recipes': 'read when a pack of `std` is made, before any body',
                                'asked': 'filled by the check, and read with the roots, before any body is planned',

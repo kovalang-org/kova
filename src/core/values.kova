@@ -233,14 +233,26 @@ pub fn (l: Layout).extent(width: target::Width) Extent {
 // The tag of an enum, at the end of its storage.
 pub const ENUM_TAG: Lane = Lane.Int{ bits: 32, signed: false }
 
+// A direct slot per low type number, with separate slots for values and their borrows. Wrappers and
+// named types can collide. A hit must match the whole key and this body's reads.
+struct KnownLayout {
+    body: u32,
+    source: checked::Type,
+    mode: checked::Mode,
+    result: Layout,
+}
+
 // Lazy layout state for one checked module. Reset between body read scopes so cached extents cannot
 // hide a body's dependencies.
 pub struct Types {
     plan: Plan,
+    known: List<KnownLayout> = List<KnownLayout>.new(),
+    epoch: u32 = 0,
+    recording: bool = false,
 }
 
 pub fn Types.new(width: target::Width) Types {
-    return Types{ plan: Plan.new(width) }
+    return Types{ plan: Plan.new(width), .. }
 }
 
 pub fn (t: Types).width() target::Width {
@@ -251,6 +263,23 @@ pub fn (t: mut Types)->reset() {
     t.plan->reset_extents()
 }
 
+fn (t: mut Types)->begin_reads() {
+    if t.epoch == u32.MAX || t.known.len() == 0 {
+        t.known = List<KnownLayout>.filled(
+            256,
+            KnownLayout{
+                body: 0,
+                source: checked::VOID,
+                mode: checked::Mode.Value,
+                result: Layout.Unit,
+            },
+        )
+        t.epoch = 0
+    }
+    t.epoch += 1
+    t.recording = true
+}
+
 // The layout of a value of `ty` in `mode`, or null where this lowering realises none.
 pub fn (t: mut Types)->layout(
     m: checked::Module,
@@ -258,6 +287,25 @@ pub fn (t: mut Types)->layout(
     requested: checked::Mode,
 ) ?Layout {
     let mode: checked::Mode = checked::ValueType{ source: ty, mode: requested }.canonical().mode
+    if !t.recording {
+        return t->resolve_layout(m, ty, mode)
+    }
+    let key = usize(ty.word() & 127) * 2 + usize(mode == checked::Mode.Value)
+    if t.known[key].body == t.epoch && t.known[key].source == ty && t.known[key].mode == mode {
+        return t.known[key].result
+    }
+    let layout: ?Layout = t->resolve_layout(m, ty, mode)
+    if layout != null {
+        t.known[key] = KnownLayout{ body: t.epoch, source: ty, mode: mode, result: layout }
+    }
+    return layout
+}
+
+fn (t: mut Types)->resolve_layout(
+    m: checked::Module,
+    ty: checked::Type,
+    mode: checked::Mode,
+) ?Layout {
     if mode == checked::Mode.ReadPlace || mode == checked::Mode.WritePlace {
         if t->layout(m, ty, checked::Mode.Value) == null {
             return null

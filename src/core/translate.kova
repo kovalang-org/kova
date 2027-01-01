@@ -391,12 +391,6 @@ enum LowerFrame {
         at: ?checked::Loc,
         opened: ?checked::Loc,
     },
-    // Lower `expr`; its value goes to the frame below. With `place`, a binding or field read gives
-    // its address, not a copy.
-    Expr {
-        expr: checked::ExprId,
-        place: bool,
-    },
     Result {
         turn: ResultTurn,
     },
@@ -710,6 +704,8 @@ pub struct BodyLowering {
     // One home per binding, indexed by binding.
     cells: List<Cell> = List<Cell>.new(),
     frames: work::Work<LowerFrame>,
+    next_expr: ?checked::ExprId = null,
+    next_place: bool = false,
     // Only suspended stores own lists. Keep them off the plain frame stack, in the order their
     // StoreIndex and compound Assign frames resume.
     stores: List<StoreTurn> = List<StoreTurn>.new(),
@@ -945,7 +941,9 @@ fn (w: mut BodyLowering)->lower_prepared(
     if w.views.lends && !yields {
         try w->view_result(m, plan, at, plan.result_home == null, ValueId{ index: 0 })
     }
+    w.types->begin_reads()
     let lowered: !LowerFault = w->lower_body(m, body, plan, targets)
+    w.types.recording = false
     if lowered.error != null {
         w->abort_body()
         return lowered.error
@@ -954,6 +952,7 @@ fn (w: mut BodyLowering)->lower_prepared(
 
 // A failed body discards its suspended stores with the frames that resume them.
 fn (w: mut BodyLowering)->abort_body() {
+    w.next_expr = null
     w.frames->cut(0)
     w.stores->clear()
     w.priors->clear()
@@ -969,6 +968,7 @@ fn (w: mut BodyLowering)->clear_job() {
     w->drop_graph()
     w.lexical = null
     w.prototypes->clear()
+    w.next_expr = null
     w.frames->reset(FRAME_BYTES, KEEP_BYTES)
     if w.cells.len() > KEEP_BYTES / CELL_BYTES {
         w.cells = List<Cell>.new()
@@ -1121,9 +1121,6 @@ fn (w: mut BodyLowering)->turn(
 ) ?Repr!LowerFault {
     let b: checked::Bodies = m.bodies
     match frame {
-        LowerFrame.Expr => {
-            return try w->expression(m, body, mut cursor, frame.expr, frame.place, plan, targets)
-        }
         LowerFrame.Call => {
             return try w->call_turn(m, body, mut cursor, frame.call, frame.next, frame.base, plan)
         }
@@ -1168,7 +1165,7 @@ fn (w: mut BodyLowering)->turn(
                                 at: null,
                             },
                         )
-                        w.frames->push(LowerFrame.Expr{ expr: init, place: false })
+                        w->evaluate(init, false)
                         return null
                     }
                     _ => return LowerFault.BadFacts
@@ -1288,7 +1285,7 @@ fn (w: mut BodyLowering)->resume(
                         first: null,
                     },
                 )
-                w.frames->push(LowerFrame.Expr{ expr: frame.yes, place: false })
+                w->evaluate(frame.yes, false)
             } else if first == null {
                 let saved: ValueId = try w->vector_operand(m, plan, result.source, v)
                 w.frames->push(
@@ -1300,7 +1297,7 @@ fn (w: mut BodyLowering)->resume(
                         first: saved,
                     },
                 )
-                w.frames->push(LowerFrame.Expr{ expr: frame.no, place: false })
+                w->evaluate(frame.no, false)
             } else {
                 let last: ?ValueId = v.address()
                 if last == null {
@@ -1321,7 +1318,7 @@ fn (w: mut BodyLowering)->resume(
             let child = checked::OccId{ index: frame.site.index + 1 }
             try w->returned_place(m, body, plan, frame.local, child, v)
             w.frames->push(LowerFrame.Forward{ site: frame.site })
-            w.frames->push(LowerFrame.Expr{ expr: frame.then, place: false })
+            w->evaluate(frame.then, false)
         }
         LowerFrame.ListString => {
             let result: Repr = try w->string_from_list(
@@ -1367,7 +1364,7 @@ fn (w: mut BodyLowering)->resume(
                 try w->open_group(m, body, mut cursor, frame.at, group, cap, unlimited, plan)
             } else {
                 w.frames->push(LowerFrame.GroupLimit{ at: frame.at, group: group, cap: cap })
-                w.frames->push(LowerFrame.Expr{ expr: group.limit, place: false })
+                w->evaluate(group.limit, false)
             }
         }
         LowerFrame.GroupLimit => {
@@ -1505,7 +1502,7 @@ fn (w: mut BodyLowering)->resume(
                         left: saved,
                     },
                 )
-                w.frames->push(LowerFrame.Expr{ expr: frame.right, place: false })
+                w->evaluate(frame.right, false)
                 return null
             }
             let result: checked::ValueRow = try value_of(b, body, site)
@@ -1548,7 +1545,7 @@ fn (w: mut BodyLowering)->resume(
                     left: lane,
                 },
             )
-            w.frames->push(LowerFrame.Expr{ expr: frame.right, place: false })
+            w->evaluate(frame.right, false)
         }
         LowerFrame.TagCompare => {
             var turn: KeyTurn = frame.turn
@@ -1564,9 +1561,7 @@ fn (w: mut BodyLowering)->resume(
                 turn.left = right
                 turn.operand = checked::OccId{ index: cursor.next }
                 w.frames->push(LowerFrame.TagCompare{ turn: turn, tag: frame.tag })
-                w.frames->push(
-                    LowerFrame.Expr{ expr: turn.right, place: turn.operand == frame.tag },
-                )
+                w->evaluate(turn.right, turn.operand == frame.tag)
                 return null
             }
             let lhs: ValueId = try w->input_present(m, left)
@@ -1598,7 +1593,7 @@ fn (w: mut BodyLowering)->resume(
                         literal_on_right: frame.literal_on_right,
                     },
                 )
-                w.frames->push(LowerFrame.Expr{ expr: frame.right, place: false })
+                w->evaluate(frame.right, false)
                 return null
             }
             let value: ValueId
@@ -1842,7 +1837,7 @@ fn (w: mut BodyLowering)->expression(
                     loc: node.kind.loc,
                 },
             )
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            w->evaluate(node.kind.operand, false)
             return null
         }
         checked::ExprKind.ErrorOf => {
@@ -1862,7 +1857,7 @@ fn (w: mut BodyLowering)->expression(
             w.frames->push(
                 LowerFrame.TakeError{ occurrence: at, operand: operand, take: node.intent.take },
             )
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            w->evaluate(node.kind.operand, false)
             return null
         }
         checked::ExprKind.Try => {
@@ -1899,7 +1894,7 @@ fn (w: mut BodyLowering)->expression(
         }
         checked::ExprKind.Clone => {
             w.frames->push(LowerFrame.PlainClone{ occurrence: at, loc: node.kind.loc })
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            w->evaluate(node.kind.operand, false)
             return null
         }
         checked::ExprKind.PtrResize => {
@@ -1923,7 +1918,7 @@ fn (w: mut BodyLowering)->expression(
                 return Form.Layout.unsupported()
             }
             w.frames->push(LowerFrame.PointerOf{ occurrence: at })
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            w->evaluate(node.kind.operand, false)
             return null
         }
         checked::ExprKind.PtrNull,
@@ -1971,7 +1966,7 @@ fn (w: mut BodyLowering)->expression(
                     },
                 )
             }
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: place })
+            w->evaluate(node.kind.operand, place)
             return null
         }
         checked::ExprKind.Select => {
@@ -1984,7 +1979,7 @@ fn (w: mut BodyLowering)->expression(
                     first: null,
                 },
             )
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.mask, place: false })
+            w->evaluate(node.kind.mask, false)
             return null
         }
         checked::ExprKind.PtrCopyItems => {
@@ -2007,22 +2002,22 @@ fn (w: mut BodyLowering)->expression(
             w.frames->push(
                 LowerFrame.BindPlace{ site: at, local: node.kind.local, then: node.kind.then },
             )
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.call, place: false })
+            w->evaluate(node.kind.call, false)
             return null
         }
         checked::ExprKind.BorrowedSlice => {
             w.frames->push(LowerFrame.Forward{ site: at })
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            w->evaluate(node.kind.operand, false)
             return null
         }
         checked::ExprKind.ListStr => {
             w.frames->push(LowerFrame.ListString{ site: at })
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            w->evaluate(node.kind.operand, false)
             return null
         }
         checked::ExprKind.Parse => {
             w.frames->push(LowerFrame.ParseFloat{ site: at })
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            w->evaluate(node.kind.operand, false)
             return null
         }
         checked::ExprKind.CheckedConvert => {
@@ -2030,7 +2025,7 @@ fn (w: mut BodyLowering)->expression(
                 return Form.Layout.unsupported()
             }
             w.frames->push(LowerFrame.OptionalConvert{ occurrence: at })
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            w->evaluate(node.kind.operand, false)
             return null
         }
         checked::ExprKind.Payload => {
@@ -2086,12 +2081,7 @@ fn (w: mut BodyLowering)->expression(
                     place: place,
                 },
             )
-            w.frames->push(
-                LowerFrame.Expr{
-                    expr: node.kind.operand,
-                    place: narrowed || inside || (requested && !origin),
-                },
-            )
+            w->evaluate(node.kind.operand, narrowed || inside || (requested && !origin))
             return null
         }
         checked::ExprKind.Default => {
@@ -2107,7 +2097,7 @@ fn (w: mut BodyLowering)->expression(
                     fallback: node.kind.alt,
                 },
             )
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.optional, place: false })
+            w->evaluate(node.kind.optional, false)
             return null
         }
         checked::ExprKind.Interp => {
@@ -2131,7 +2121,7 @@ fn (w: mut BodyLowering)->expression(
                     loc: node.kind.loc,
                 },
             )
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.value, place: false })
+            w->evaluate(node.kind.value, false)
             return null
         }
         checked::ExprKind.ForeignCall,
@@ -2181,7 +2171,7 @@ fn (w: mut BodyLowering)->expression(
         }
         checked::ExprKind.TakenFrom => {
             w.frames->push(LowerFrame.TakePart{ occurrence: at })
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.object, place: false })
+            w->evaluate(node.kind.object, false)
             return null
         }
         checked::ExprKind.Ref => {
@@ -2225,7 +2215,7 @@ fn (w: mut BodyLowering)->expression(
             w.frames->push(
                 LowerFrame.Field{ occurrence: at, index: node.kind.index, arm: arm, place: place },
             )
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.object, place: in_place })
+            w->evaluate(node.kind.object, in_place)
             return null
         }
         checked::ExprKind.ArrayLit, checked::ExprKind.BorrowedItems => {
@@ -2244,7 +2234,7 @@ fn (w: mut BodyLowering)->expression(
             }
             let in_place: bool = try w->place_read(m, body, plan, child)
             w.frames->push(LowerFrame.RunLength{ occurrence: at, run: run })
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: in_place })
+            w->evaluate(node.kind.operand, in_place)
             return null
         }
         checked::ExprKind.StrSlice, checked::ExprKind.ListSlice => {
@@ -2267,7 +2257,7 @@ fn (w: mut BodyLowering)->expression(
             w.frames->push(
                 LowerFrame.RunSlice{ turn: RunSlice{ at: at, slice: slice, run: run, .. } },
             )
-            w.frames->push(LowerFrame.Expr{ expr: slice.object, place: false })
+            w->evaluate(slice.object, false)
             return null
         }
         checked::ExprKind.StrBytes, checked::ExprKind.BytesStr, checked::ExprKind.AsSlice => {
@@ -2281,7 +2271,7 @@ fn (w: mut BodyLowering)->expression(
             }
             let child = checked::OccId{ index: cursor.next }
             w.frames->push(LowerFrame.RunView{ occurrence: at, child: child, own_items: null })
-            w.frames->push(LowerFrame.Expr{ expr: operand, place: false })
+            w->evaluate(operand, false)
             return null
         }
         checked::ExprKind.OwnItems => {
@@ -2301,14 +2291,14 @@ fn (w: mut BodyLowering)->expression(
                     own_items: run,
                 },
             )
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            w->evaluate(node.kind.operand, false)
             return null
         }
         checked::ExprKind.ArraySlice => {
             let child = checked::OccId{ index: cursor.next }
             let in_place: bool = try w->run_place(m, body, child)
             w.frames->push(LowerFrame.RunView{ occurrence: at, child: child, own_items: null })
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: in_place })
+            w->evaluate(node.kind.operand, in_place)
             return null
         }
         checked::ExprKind.Dyn => {
@@ -2327,12 +2317,12 @@ fn (w: mut BodyLowering)->expression(
         checked::ExprKind.Upcast => {
             let operand = checked::OccId{ index: cursor.next }
             w.frames->push(LowerFrame.Upcast{ occurrence: at, operand: operand })
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            w->evaluate(node.kind.operand, false)
             return null
         }
         checked::ExprKind.ArrayFilled => {
             w.frames->push(LowerFrame.ArrayFill{ loc: node.kind.loc, occurrence: at })
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.value, place: false })
+            w->evaluate(node.kind.value, false)
             return null
         }
         checked::ExprKind.ListIndex => {
@@ -2361,7 +2351,7 @@ fn (w: mut BodyLowering)->expression(
                     place: place,
                 },
             )
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.object, place: in_place })
+            w->evaluate(node.kind.object, in_place)
             return null
         }
         checked::ExprKind.StructLit => {
@@ -2408,19 +2398,19 @@ fn (w: mut BodyLowering)->expression(
                         left: null,
                     },
                 )
-                w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs, place: false })
+                w->evaluate(node.kind.lhs, false)
                 return null
             }
             checked::ExprKind.Neg => {
                 w.frames->push(
                     LowerFrame.VectorUnary{ occurrence: at, op: Unary.Neg{ loc: node.kind.loc } },
                 )
-                w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+                w->evaluate(node.kind.operand, false)
                 return null
             }
             checked::ExprKind.BitNot => {
                 w.frames->push(LowerFrame.VectorUnary{ occurrence: at, op: Unary.BitNot })
-                w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+                w->evaluate(node.kind.operand, false)
                 return null
             }
             _ => {}
@@ -2494,12 +2484,7 @@ fn (w: mut BodyLowering)->expression(
                             && try w->wide_tag_place(m, body, plan, row.input)
                         ) {
                             w.frames->push(LowerFrame.TagCompare{ turn: turn, tag: row.input })
-                            w.frames->push(
-                                LowerFrame.Expr{
-                                    expr: node.kind.lhs,
-                                    place: turn.operand == row.input,
-                                },
-                            )
+                            w->evaluate(node.kind.lhs, turn.operand == row.input)
                             return null
                         }
                     }
@@ -2525,7 +2510,7 @@ fn (w: mut BodyLowering)->expression(
                     left: null,
                 },
             )
-            w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs, place: false })
+            w->evaluate(node.kind.lhs, false)
             return null
         }
         checked::ExprKind.Neg => {
@@ -2535,7 +2520,7 @@ fn (w: mut BodyLowering)->expression(
         checked::ExprKind.Not => {
             if w.only_tested(m, body, plan, at) {
                 w.frames->push(LowerFrame.Not{ occurrence: at })
-                w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+                w->evaluate(node.kind.operand, false)
                 return null
             }
             w->unary_turn(at, Unary.Not, lane, node.kind.operand)
@@ -2579,7 +2564,7 @@ fn (w: mut BodyLowering)->unary_turn(
     operand: checked::ExprId,
 ) {
     w.frames->push(LowerFrame.Unary{ occurrence: at, op: op, lane: lane })
-    w.frames->push(LowerFrame.Expr{ expr: operand, place: false })
+    w->evaluate(operand, false)
 }
 
 // A finished binary operator on two lanes.
@@ -2656,11 +2641,11 @@ fn (w: mut BodyLowering)->statement(
         checked::Stmt.Group => {
             let group: checked::Group = stmt.group
             w.frames->push(LowerFrame.GroupCap{ at: at, group: group })
-            w.frames->push(LowerFrame.Expr{ expr: group.cap, place: false })
+            w->evaluate(group.cap, false)
         }
         checked::Stmt.PtrFree => {
             w.frames->push(LowerFrame.PointerFree)
-            w.frames->push(LowerFrame.Expr{ expr: stmt.ptr, place: false })
+            w->evaluate(stmt.ptr, false)
         }
         checked::Stmt.PtrCopy => {
             try w->pointer_memory_start(
@@ -2697,7 +2682,7 @@ fn (w: mut BodyLowering)->statement(
             let row: checked::Boundary = try check_output_operand(m, body, cursor, at)
             let place: bool = try w.output_backing(m, body, row.input.index, producer.item)
             w.frames->push(LowerFrame.Yield{ site: at, loc: stmt.loc })
-            w.frames->push(LowerFrame.Expr{ expr: stmt.value, place: place })
+            w->evaluate(stmt.value, place)
         }
         checked::Stmt.Spawn => {
             try w->spawn_start(m, body, mut cursor, at, stmt.spawn_, plan, targets)
@@ -2705,11 +2690,11 @@ fn (w: mut BodyLowering)->statement(
         checked::Stmt.Lock => w->lock_start(cursor, at, stmt.lock_)
         checked::Stmt.DebugPrint => {
             w.frames->push(LowerFrame.DebugPrint)
-            w.frames->push(LowerFrame.Expr{ expr: stmt.line, place: false })
+            w->evaluate(stmt.line, false)
         }
         checked::Stmt.Eval => {
             w.frames->push(LowerFrame.Discard)
-            w.frames->push(LowerFrame.Expr{ expr: stmt.value, place: false })
+            w->evaluate(stmt.value, false)
         }
         checked::Stmt.Panic => {
             if w.audit != null {
@@ -2718,7 +2703,7 @@ fn (w: mut BodyLowering)->statement(
             let message: ?checked::ExprId = stmt.message
             if message != null {
                 w.frames->push(LowerFrame.PanicMessage{ loc: stmt.loc })
-                w.frames->push(LowerFrame.Expr{ expr: message, place: false })
+                w->evaluate(message, false)
             } else {
                 let bytes: []u8 = b.text(stmt.reason)
                 let text: Run<u8> = w.payloads->add_data(bytes)
