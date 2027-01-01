@@ -196,7 +196,11 @@ pub fn slice_units(
     program.headers_changed = headers_changed
     var roots = List<u32>.new()
     var has_c = false
+    var c_heads = List<u32>.new()
+    var first_c = Set<usize>.new()
+    var packages = Set<u32>.new()
     for i in 0..<texts.len() {
+        var reads_header = false
         let old: ?usize = same[i]
         let unit: ?tables::Unit = whole[i]
         if unit != null {
@@ -222,7 +226,7 @@ pub fn slice_units(
             for imp in unit.file.imports {
                 binds->push(imp.binds(unit.src).clone())
                 named->push(imp.path.clone())
-                has_c = has_c || imp.path == "c"
+                reads_header = reads_header || imp.path == "c"
             }
             program.files[i].checks_unused_types = checks_unused_types(unit.src)
             program->names_of_last(
@@ -240,9 +244,26 @@ pub fn slice_units(
         } else if old != null {
             program->add_same(file_who(texts[i]), module_scope(texts[i]), old)
             program.files[i].checks_unused_types = checks_unused_types(texts[i])
-            has_c = has_c || program.imported(old, "c")
+            reads_header = program.imported(old, "c")
         } else {
             panic("a file neither edited nor the same")
+        }
+        has_c = has_c || reads_header
+        if reads_header && code != null {
+            // Bodies have individual records. Read the heads that can name C (including constants
+            // and defaults), and keep the first import of each header in file order.
+            let dep: u32 = texts[i].package ?? u32.MAX
+            if !packages.contains(dep) {
+                packages->add(dep)
+                first_c->add(i)
+            }
+            let rows: index::Rows = program.rows_of(i)
+            for row in rows.from..<rows.end {
+                let d: index::Declaration = program.row(u32(row))
+                if names_c(texts[i].text[usize(d.start)..<usize(d.open)]) {
+                    c_heads->push(u32(row))
+                }
+            }
         }
         program.files[i].partial = texts[i].partial_module
         program.files[i].tests = tables::is_test_file(texts[i].name)
@@ -403,6 +424,8 @@ pub fn slice_units(
         largest = math::max(most, most_code)
     }
     let first: bool = spent == 0 && !passed
+    let checking: usize = heads.len()
+    heads->append(own c_heads)
     var fitting: ?slice::Slice = slice::Slice.of(
         program,
         texts,
@@ -415,6 +438,10 @@ pub fn slice_units(
     )
     var leaves = false
     if fitting != null && fitting.cost(first) > most {
+        // This look leaves code for the next one. It needs only the C declarations the check asks
+        // for, not the heads and imports needed to write complete side files.
+        heads->keep_first(checking)
+        first_c->clear()
         fitting = slice::Slice.of(program, texts, roots, heads, builds, null, most, first)
         if kept_code != null {
             kept_code.left = own for_code
@@ -522,7 +549,9 @@ pub fn slice_units(
             }
             made = own unit
         } else {
-            if kept[i].len() == 0 {
+            if first_c.contains(i) {
+                part.imports->keep_c(program, texts, i)
+            } else if kept[i].len() == 0 {
                 continue
             }
             var rows: List<slice::Kept> = mem::replace(mut kept[i], List<slice::Kept>.new())

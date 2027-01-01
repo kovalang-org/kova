@@ -239,7 +239,7 @@ def unlinked_calls():
     # A field name brings a callback into the slice, though nothing took its address.
     # Its calls are in the index but not in the code of the first executable.
     at = package(work / 'unlinked', c=True)
-    part = at / 'src/limit/state.kova'  # which doesn't import C, or the whole program is built
+    part = at / 'src/limit/state.kova'
     # Another callback isn't in the slice. Following it would exceed the size limit.
     write(at / 'src/limit/idle.kova', 'pub c fn idle(x: u32) u32 {\n    return unused(x)\n}\n\n'
           'fn unused(x: u32) u32 {\n' + '    // padding\n' * 16000 + '    return x\n}\n')
@@ -1011,7 +1011,6 @@ def edited_side():
     run(app, 'build', env=on)
     trace = work / 'commands'
     part = app / 'src/part3/part3.kova'
-    # The file that imports C is built with the whole program, from the same C objects, and leaves code for the next.
     for path, text in ((part, module(3, 5)), (part, module(3, 6)), (body, body.read_text().replace('0.0', '1.0')), (part, module(3))):
         write(path, text)
         ran = subprocess.run([tracer, '-f', '-e', 'trace=execve', '-o', trace, kova, 'build'],
@@ -1023,6 +1022,74 @@ def edited_side():
         clean = run(app, 'build', '--no-cache', '--out-dir=clean', env=on)
         assert ran.stderr == clean[1], (ran, clean)
         assert (app / 'kova-out/dev/big').read_bytes() == (app / 'clean/big').read_bytes()
+
+
+def shared_checks():
+    """A warning in an importing file and a field macro don't force a whole build."""
+    for cc in ('gcc', 'clang'):
+        if not shutil.which(cc, path=base['PATH']):
+            continue
+        app = package(work / ('shared-' + cc), c=True)
+        on = {'XDG_CACHE_HOME': str(work / ('shared-cache-' + cc)), 'CC': cc}
+        header, body = app / 'c.h', app / 'src/limit/limit.kova'
+        write(header, header.read_text() + '#define other_b b\n#define OTHER 2\n#define MORE 3\n#define Pair pair\n'
+              'static inline int visit(int (*f)(void *), void *ctx) { return f(ctx); }\n#define call_it visit\n')
+        write(body, 'import c\n\nstruct Count {\n    n: i32 = 2,\n}\n\n'
+              'c fn read(count: Count) i32 {\n    return count.n\n}\n\n'
+              '#c(never_blocks)\npub fn limit() u32 {\n    let count = Count{ .. }\n    var p = c::pair.zero()\n'
+              '    let unused: i32 = c::OTHER\n    p.b = c::LIMIT + c::OTHER\n    return u32(p.other_b + c::call_it(read, count))\n}\n')
+        same = Same(app, ('build', 'check', 'test'))
+        same.state('callback through alias', on)
+        warning = run(app, 'check', env=on)
+        assert 'unused' in ''.join(warning), warning
+        write(body, body.read_text().replace('c::LIMIT + c::OTHER', 'c::OTHER + c::LIMIT + 1'))
+        assert linked(app, on) > 0
+        same.state('reorder checks beside warning', on)
+        write(app / 'src/part3/part3.kova', module(3, 5))
+        assert linked(app, on) > 0
+        same.state('edit beside checked field', on)
+        # Only the other file probes Pair. The next edit changes the probe list ahead of it.
+        other = body.with_name('other.kova')
+        write(other, 'import c\n\npub fn item() i32 {\n    let p = c::Pair.zero()\n    return p.other_b\n}\n')
+        same.state('alias only in another body', on)
+        write(body, body.read_text().replace('c::LIMIT + 1', 'c::LIMIT+c::MORE'))
+        same.state('first use ahead of omitted alias', on)
+        write(body, body.read_text().replace(' + c::MORE', ''))
+        same.state('last use ahead of omitted alias', on)
+        write(body, body.read_text().replace('c::call_it', 'c::visit'))
+        same.state('direct wrapper instead of alias', on)
+        write(header, header.read_text().replace('return f(ctx);', 'return 1 + f(ctx);'))
+        same.state('wrapper changed', on)
+        write(body, body.read_text().replace('c::visit(read, count)', 'count.n').replace('#c(never_blocks)\n', ''))
+        same.state('unpassed callback', on, fails=True)
+        text = body.read_text()
+        write(body, text[:text.index('c fn read')] + text[text.index('pub fn limit'):])
+        same.state('last callback and wrapper gone', on)
+
+
+def record_checks():
+    """Only an omitted body probes the alias of the record passed through the wrapper."""
+    app = package(work / 'records', c=True)
+    on = {'XDG_CACHE_HOME': str(work / 'records-cache')}
+    header, body = app / 'c.h', app / 'src/limit/limit.kova'
+    write(header, header.read_text() + '#define Item pair\n#define other_b b\n'
+          'static inline pair bump(pair p) { p.b++; return p; }\n')
+    write(body.with_name('make.kova'), 'import c\n\nfn make() c::pair {\n    return c::Item.zero()\n}\n')
+    direct = ('import c\n\n#c(never_blocks)\npub fn limit() u32 {\n    let p = c::bump(make())\n'
+              '    return u32(p.other_b) + c::LIMIT\n}\n')
+    plain = 'pub fn limit() u32 {\n    let p = make()\n    return u32(p.other_b)\n}\n'
+    same = Same(app, ('build',))
+    for flags in ((), ('--release',)):
+        write(body, direct)
+        same.state('record by value', on, flags)
+        write(body, direct.replace(' + c::LIMIT', ' + c::LIMIT + 1'))
+        if not flags:
+            assert linked(app, on) > 0
+        same.state('keep the alias and wrapper', on, flags)
+        write(body, plain)
+        same.state('drop import and last wrapper call, keep field macro', on, flags)
+        write(body, direct)
+        same.state('restore import and wrapper', on, flags)
 
 
 def changed_checks():
@@ -1157,7 +1224,7 @@ def c_side():
 
 
 parts = {'places': (places, projects, budget), 'edits': (large_file, slice_work, edit_beside_a_command, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (linked_inputs, changed_files), 'program': (changed_program,), 'release': (release_program,),
-         'embed': (embeds,), 'linker': (linker, mapped_inputs), 'c-side': (edited_side, changed_checks, c_side),
+         'embed': (embeds,), 'linker': (linker, mapped_inputs), 'shared': (shared_checks, record_checks), 'c-side': (edited_side, changed_checks, c_side),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:
     part()

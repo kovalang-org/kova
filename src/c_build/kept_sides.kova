@@ -7,7 +7,6 @@ import std::fs
 import std::mem
 import std::path
 import kova_compiler::host
-import kova_compiler::package
 
 // The side file of one header.
 pub struct KeptSide {
@@ -18,8 +17,6 @@ pub struct KeptSide {
     // Where a header of `std` is; one of a package is found by its package.
     pub path: String,
     pub text: String,
-    // A field macro can be used through a value in a file that doesn't import C.
-    pub field_macros: bool = false,
     // The checked object, until the matching side of this build takes it.
     object: ?CompiledObject = null,
 }
@@ -57,7 +54,9 @@ fn (s: KeptSide).covers(text: String) bool {
     if s.text == text {
         return true
     }
-    if emitted(s.text) != emitted(text) {
+    // The installed library has its own fixed sources and template selection. For a package the
+    // complete side is available, down to the last assertion and its order.
+    if !s.in_std || emitted(s.text) != emitted(text) {
         return false
     }
     var has = Set<String>.new()
@@ -72,7 +71,32 @@ fn (s: KeptSide).covers(text: String) bool {
     return true
 }
 
+fn (s: Sides).has_package(dep: ?u32) bool {
+    for side in s.now {
+        if !side.in_std && side.dep == dep {
+            return true
+        }
+    }
+    return false
+}
+
 fn (s: mut Sides)->use_side(side: own KeptSide) ?CompiledObject!SystemLinkError {
+    if s.before != null && !side.in_std {
+        // Package sides are regenerated in full. Check the text before asking the compiler or its
+        // object cache for anything; there is no need to compile the earlier side first.
+        for old in s.before {
+            if (
+                !old.in_std
+                && old.dep == side.dep
+                && old.shown == side.shown
+                && old.covers(side.text)
+            ) {
+                s.now->push(own side)
+                return null
+            }
+        }
+        return SystemLinkError.Unsupported
+    }
     for old in mut s.now {
         if old.dep == side.dep && old.shown == side.shown {
             if !old.covers(side.text) {
@@ -96,40 +120,22 @@ fn (batch: Objects).link_directory(name: String, file: String, io: std::Io) !Sys
     }
 }
 
-// Whether the C compiler takes what the kept code rests on.
-fn (batch: mut Objects)->takes_kept(
+// The installed library may have supplied checks through templates absent from the slice.
+fn (batch: mut Objects)->takes_kept_std(
     words: []String,
-    sides: mut []KeptSide,
-    origins: LinkOrigins,
+    sides: mut Sides,
     io: std::Io,
 ) bool!SystemLinkError {
-    for s in mut sides {
-        let file: String
-        if s.in_std {
-            file = s.path.clone()
-        } else {
-            let dir: String
-            if s.dep == null {
-                dir = origins.c.dir.clone()
-            } else {
-                let owner: ?package::Package = origins.packages.get(s.dep)
-                if owner == null {
-                    return false
-                }
-                dir = owner.dir.clone()
-            }
-            let real: ?String!std::IoError = fs::realpath(package::join(dir, "c.h"), io)
-            if real.error != null || real == null {
-                return false
-            }
-            file = own real
+    if sides.before == null {
+        return true
+    }
+    for old in sides.before {
+        if !old.in_std {
+            continue
         }
+        var s: KeptSide = old.clone()
         let name: String = side_file_name(s.shown)
-        // Windows includes by absolute path, so moving a package needs a fresh side file.
-        if host::this_names() == host::Names.Windows && file != s.path {
-            return false
-        }
-        try batch.link_directory(name, file, io)
+        try batch.link_directory(name, s.path, io)
         try put_side("${batch.dir}/${name}", s.text, io)
         let job = SourceJob{ dir: batch.dir.clone(), path: own name, generated: true, .. }
         let made: CompileResult!CompileError = batch->one(words, job, io)
@@ -140,6 +146,7 @@ fn (batch: mut Objects)->takes_kept(
             CompileResult.Made => s.object = own made.object
             CompileResult.Rejected => return false
         }
+        sides.now->push(own s)
     }
     return true
 }
@@ -147,7 +154,7 @@ fn (batch: mut Objects)->takes_kept(
 // The bytes that `KeptSide.read` reads.
 pub fn (s: KeptSide).bytes() List<u8> {
     var out = List<u8>.from(u32.to_little_endian(s.dep ?? u32.MAX))
-    out->push(u8(s.in_std) | (u8(s.field_macros) << 1))
+    out->push(u8(s.in_std))
     out->append("${s.shown}\0${s.path}\0${s.text}")
     return out
 }
@@ -171,7 +178,6 @@ pub fn KeptSide.read(bytes: []u8) ?KeptSide {
         shown: shown.before.clone(),
         path: place.before.clone(),
         text: place.after.clone(),
-        field_macros: (bytes[4] & 2) != 0,
         ..
     }
     if dep != u32.MAX {

@@ -127,6 +127,45 @@ pub struct RecordTurn {
     pub fields: List<Field> = List<Field>.new(),
 }
 
+// Interning a record saves building its fields, not their checks. Each body that needs the layout
+// owns those names too, including records below pointers and arrays. An unfinished row on a
+// recursive path will contribute its name when it finishes.
+pub fn (s: mut TypeStore)->reuse_record(root: u32) {
+    if s.body_uses == null {
+        return
+    }
+    var todo = List<u32>.new()
+    todo->push(root)
+    var seen = Set<u32>.new()
+    for let i = todo->pop() {
+        if seen.contains(i) {
+            continue
+        }
+        seen->add(i)
+        let data: ?ForeignLayout = s.record_layout(checked::Type.of_named(i))
+        if data == null || data.layout == null || data.record == null {
+            continue
+        }
+        let header: u32 = data.header
+        let name: String = s.row(i).name[3..].clone()
+        s->use_c_name(header, name, true)
+        for f in s.unasked_parts(i).fields {
+            var t: checked::Type = f.type
+            for let j = t.named_index() {
+                let row: TypeRow = s.row(j)
+                if (row.pointer || row.array != null) && row.args.len() != 0 {
+                    t = row.args[0]
+                    continue
+                }
+                if row.c_record != null {
+                    todo->push(j)
+                }
+                break
+            }
+        }
+    }
+}
+
 pub fn (s: mut TypeStore)->start_record(
     h: ForeignHeader,
     src: SourceRef,
@@ -140,6 +179,7 @@ pub fn (s: mut TypeStore)->start_record(
         return BodyError.PrefixDamage
     }
     if found != null {
+        s->reuse_record(found)
         return found
     }
     let i: u32 = s.next_type()

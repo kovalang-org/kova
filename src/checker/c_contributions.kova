@@ -1,0 +1,164 @@
+//! A side file checks names and field macros, and wraps direct calls and pointer adapters. The
+//! targets of callbacks and the other bridges are native code: only the fact that the header is
+//! used matters here. Never replay their checker slots or the types of old externs.
+
+import std
+import kova_compiler::index
+import kova_compiler::tables
+
+// Each record starts with the declaration and package numbers. The rest is independent of checker
+// numbering. C identifiers, type spellings and generated symbols contain no NUL.
+struct SideIndex {
+    bytes: List<u8> = List<u8>.new(),
+}
+
+fn (saved: mut SideIndex)->save_use(
+    image: PackageImage,
+    row: u32,
+    h: tables::ForeignHeader,
+    value: []u8,
+) {
+    if image.index == null {
+        return
+    }
+    var at: u32 = row
+    if image.numbers.len() != 0 {
+        at = image.numbers[usize(row)]
+    }
+    let out: mut List<u8> = mut saved.bytes
+    out->append(u32.to_little_endian(at))
+    out->append(u32.to_little_endian(h.dep ?? u32.MAX))
+    out->append(u32.to_little_endian(u32(value.len())))
+    out->append(value)
+}
+
+// A record may belong to a file that doesn't import C: a field macro can be used through a value.
+// Its record and macro are both from the header that supplies the layout.
+fn (saved: mut SideIndex)->save_uses(
+    image: PackageImage,
+    headers: tables::Headers,
+    types: tables::TypeStore,
+) bool {
+    for c in types.contributors {
+        let h: ?tables::ForeignHeader = headers.numbered(c.use.header)
+        if h == null {
+            return false
+        }
+        if h.prefix == "std" {
+            continue
+        }
+        for n in c.use.used.names {
+            saved->save_use(image, c.row, h, "${u8(n.declares)}${n.name}")
+        }
+        for f in c.use.macro_fields {
+            var value = List<u8>.from("m")
+            value->append(u32.to_little_endian(f.record))
+            value->append(u32.to_little_endian(f.macro))
+            value->append(u64.to_little_endian(f.offset))
+            value->append(u64.to_little_endian(f.size))
+            saved->save_use(image, c.row, h, value)
+        }
+        for b in c.use.bridges.rows {
+            if b.native != null {
+                saved->save_use(image, c.row, h, "a${b.symbol}\0${b.native}")
+            }
+        }
+        if c.use.callbacks.rows.len() != 0 || c.use.bridges.rows.len() != 0 {
+            saved->save_use(image, c.row, h, "h")
+        }
+    }
+    return true
+}
+
+// Carry forward only the contributions of omitted bodies. A fresh job replaces its whole
+// contribution, including when it used nothing. The merged index renumbers both alike.
+fn (saved: mut SideIndex)->carry_uses(
+    image: PackageImage,
+    headers: tables::Headers,
+    types: mut tables::TypeStore,
+    checked_rows: Set<u32>,
+) bool {
+    if image.known == null || image.code == null {
+        return true
+    }
+    let bytes: []u8 = image.known.program.c_uses()
+    var pos: usize = 0
+    for pos < bytes.len() {
+        if bytes.len() - pos < 12 {
+            return false
+        }
+        let old: u32 = index::number_at(bytes[pos..], 0)
+        let dep: u32 = index::number_at(bytes[pos..], 1)
+        let size = usize(index::number_at(bytes[pos..], 2))
+        pos += 12
+        if old >= image.known.program.old || size == 0 || size > bytes.len() - pos {
+            return false
+        }
+        let row: ?u32 = image.known.program.row_today(old)
+        let value: []u8 = bytes[pos..<(pos + size)]
+        pos += size
+        if row == null || checked_rows.contains(row) {
+            continue
+        }
+        if image.known.stale[usize(row)] {
+            return false
+        }
+        var found = false
+        for h in headers.all() {
+            if h != null && h.prefix != "std" && (h.dep ?? u32.MAX) == dep {
+                if !restore(mut types->c_use(h.number), h, value) {
+                    return false
+                }
+                saved->save_use(image, row, h, value)
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    return true
+}
+
+// The side file alone uses these. Restoring an extern to the checker would also require restoring
+// every type in its signature, even though nothing new called it.
+fn restore(u: mut tables::HeaderUse, h: tables::ForeignHeader, value: []u8) bool {
+    let rest: []u8 = value[1..]
+    match value[0] {
+        '0', '1' => {
+            u->use_name(String.over(rest), false)
+            if value[0] == '1' && h.functions.contains(String.over(rest)) {
+                u.saved_declarations->add(String.over(rest).clone())
+            }
+        }
+        'h' => u.saved_header = true
+        'a' => {
+            let parts: ?std::Cut = String.over(rest).cut("\0")
+            if parts == null {
+                return false
+            }
+            u.adapters->put(parts.before.clone(), parts.after.clone())
+        }
+        'm' => {
+            if rest.len() != 24 {
+                return false
+            }
+            let record: u32 = index::number_at(rest, 0)
+            let mac: u32 = index::number_at(rest, 1)
+            if usize(record) >= h.table.records().len() || usize(mac) >= h.table.macros().len() {
+                return false
+            }
+            u->add_macro_field(
+                tables::MacroFieldUse{
+                    record: record,
+                    macro: mac,
+                    offset: u64.from_little_endian(rest[8..<16]),
+                    size: u64.from_little_endian(rest[16..]),
+                },
+            )
+        }
+        _ => return false
+    }
+    return true
+}

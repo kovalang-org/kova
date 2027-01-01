@@ -4,6 +4,7 @@
 //! nothing, so a program with no C pays nothing.
 
 import std
+import std::crypto
 import std::fs
 import std::mem
 import std::path
@@ -34,6 +35,14 @@ pub struct Header {
     pub table: ?c_table::Table = null,
     // The cache had its table.
     pub hit: bool = false,
+    declarations: ?store::Key = null,
+}
+
+fn (h: Header).declaration_key() ?store::Key {
+    if h.table == null {
+        return null
+    }
+    return h.declarations ?? crypto::sha256(h.table.table_bytes())
 }
 
 // An error of C, which a C file and line show: its line's text is the C file's, not a source's of
@@ -132,6 +141,7 @@ pub fn read_headers(
             read = try reader.observed_header(t, out.headers[k].path, all ?? names, io)
         }
         out.headers[k].hit = read.hit
+        out.headers[k].declarations = read.declarations
         let table: c_table::Table = own read.table
         let include: ?String = missing_system_header(table)
         var missing_fix: ?String = null
@@ -216,8 +226,8 @@ fn way_to(
 }
 
 // How many bytes of what is looked at say how the files are reached: `way_to`, and whether the read
-// is portable.
-const WAY: usize = 33
+// is portable, then the digest of the declarations (including the aliases asked for).
+const WAY: usize = 65
 
 // What reading them looked at, for `headers_before`: how the files are reached, each file with the
 // digest of its bytes (the system's own with a stamp alone), and each place where one was looked
@@ -254,6 +264,7 @@ pub fn (read: Headers).looked_at(
         out->append(u32.to_little_endian(u32(WAY + seen.len())))
         out->append(way_to(h.path, h.home, receipt.trace.portable, table.wire_bytes(), places, io))
         out->push(u8(receipt.trace.portable))
+        out->append(h.declaration_key() ?? [32]u8.filled(0))
         out->append(own seen)
     }
     return out
@@ -287,6 +298,8 @@ pub fn looked_at_with(before: []u8, slice: []u8, changed: bool) ?List<u8> {
 // A `c.h` that is as an earlier check read it, and what that read looked at, with the stamps of
 // today.
 pub struct HeaderBefore {
+    pub dep: u32,
+    pub declarations: store::Key,
     pub path: String,
     pub seen: c_build::Manifest,
     pub places: List<c_table::Observation>,
@@ -323,6 +336,10 @@ pub fn headers_before(
         )
         let way: []u8 = looked_at[at..<(at + 32)]
         let portable: bool = looked_at[at + 32] != 0
+        var declarations: store::Key = [32]u8.filled(0)
+        for k in 0..<32 {
+            declarations[k] = looked_at[at + 33 + k]
+        }
         at += size
         if p == null || seen == null {
             return null
@@ -349,7 +366,15 @@ pub fn headers_before(
         if way != now {
             return null
         }
-        out->push(HeaderBefore{ path: own header, seen: own seen, places: own places })
+        out->push(
+            HeaderBefore{
+                dep: row,
+                declarations: declarations,
+                path: own header,
+                seen: own seen,
+                places: own places,
+            },
+        )
     }
     return out
 }
