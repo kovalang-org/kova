@@ -44,17 +44,13 @@ const SMALL_PARTS: usize = 4
 const OWN_PARTS: usize = 8
 
 // Of a definition's flags in the file.
-const ASKED: u64 = 1
-const FROM_PACK: u64 = 2
-const ANEW: u64 = 4
-const RAW: u64 = 8
-const TYPED: u64 = 16
-// Its code is that of a definition of the whole file, whose number is in place of the size.
-const THERE: u64 = 32
-// The same, and after the number the size of a patch: what is other in this code. The rest is as it
-// is there.
-const PATCHED: u64 = 64
-const MOVABLE: u64 = 128
+const ASKED: u32 = 1
+const FROM_PACK: u32 = 2
+const ANEW: u32 = 4
+const RAW: u32 = 8
+const MOVABLE: u32 = 16
+// Each definition has a fixed prefix followed by its types and links, all in words.
+const PREFIX: usize = 36
 // Fewer bytes that are the same don't end a stretch of a patch, as each has two numbers of its own.
 const PATCH_GAP: usize = 4
 
@@ -133,18 +129,22 @@ fn (s: mut Store)->read_file(file: reuse::File, sizes: mut List<usize>) !image::
     let from: usize = sizes.len()
     for i in 0..<file.count(s.first + CODE) {
         let span: [2]usize = file.item_span(s.first + CODE, i)
-        if !s.lazy && file.item(s.first + CODE, i) == null {
+        if span[0] == span[1] || (!s.lazy && file.item(s.first + CODE, i) == null) {
             return image::WireError.BadWire
         }
         sizes->push(span[1] - span[0])
+    }
+    if file.count(s.first + NAMES) != 1 || file.count(s.first + LINKS) != 1 {
+        return image::WireError.BadWire
     }
     let spelled: ?[]u8 = file.item(s.first + NAMES, 0)
     let table: ?[]u8 = file.item(s.first + LINKS, 0)
     if spelled == null || table == null {
         return image::WireError.BadWire
     }
-    try stored_code::read_names(spelled, mut s.names)
+    try s.names->restore(spelled)
     s.saved_names = s.names.len()
+    s.by_name->reserve(s.names.len() - s.by_name.len())
     for s.by_name.len() < s.names.len() {
         s.by_name->push(null)
     }
@@ -245,34 +245,46 @@ fn (s: mut Store)->read_table(table: []u8, sizes: []usize, first: usize) !image:
         s.room[i] += usize(n)
         left -= usize(n) * width
     }
-    for _ in 0..<try stored_code::number_from(table, mut at) {
-        let name: u32 = try s.name_from(table, mut at)
-        let flags: u64 = try stored_code::number_from(table, mut at)
-        let row: u64 = try stored_code::number_from(table, mut at)
-        let place: u64
-        if row != 0 {
-            let line: u64 = try stored_code::number_from(table, mut at)
-            place = (line << 32) | (try stored_code::number_from(table, mut at))
-        } else {
-            place = 0
-        }
-        let size: u64 = try stored_code::number_from(table, mut at)
-        if s.by_name[usize(name)] != null || row > u64(index::NONE) || size > u64(u32.MAX) {
+    let count: u64 = try stored_code::number_from(table, mut at)
+    if count > u64((table.len() - at) / PREFIX) || count > u64(s.names.len()) {
+        return image::WireError.BadWire
+    }
+    s.definitions->reserve(usize(count))
+    s.links->reserve((table.len() - at - usize(count) * PREFIX) / 4)
+    for _ in 0..<count {
+        if table.len() - at < PREFIX {
             return image::WireError.BadWire
         }
-        let there: ?Definition = s.there(flags, size)
-        let own_size: u64
-        if (flags & THERE) == 0 {
-            own_size = size
-        } else if there == null || there.name != name {
+        let record: []u8 = table[at..<(at + PREFIX)]
+        at += PREFIX
+        let name: u32 = word(record, 0)
+        let flags: u32 = word(record, 4)
+        let row: u32 = word(record, 8)
+        let place: u64 = u64.from_little_endian(record[12..<20])
+        let base: u32 = word(record, 20)
+        let own_size: u32 = word(record, 24)
+        let types = usize(word(record, 28))
+        let links = usize(word(record, 32))
+        if (
+            usize(name) >= s.names.len()
+            || s.by_name[usize(name)] != null
+            || flags > (ASKED | FROM_PACK | ANEW | RAW | MOVABLE)
+            || (row == index::NONE && (flags & (ASKED | MOVABLE)) != 0)
+            || (flags & (FROM_PACK | ANEW)) == (FROM_PACK | ANEW)
+            || ((flags & (FROM_PACK | ANEW)) != 0 && (base != index::NONE || own_size != 0))
+            || types + links > (table.len() - at) / 4
+        ) {
             return image::WireError.BadWire
-        } else if (flags & PATCHED) != 0 {
-            own_size = try stored_code::number_from(table, mut at)
-            if own_size == 0 || own_size > u64(u32.MAX) || there.over != null {
+        }
+        var there: ?Definition = null
+        if base != index::NONE {
+            if s.below == null || usize(base) >= s.below.all.len() {
                 return image::WireError.BadWire
             }
-        } else {
-            own_size = 0
+            there = s.below.all[usize(base)]
+            if there.name != name || there.from == there.end {
+                return image::WireError.BadWire
+            }
         }
         // Each item is used up before the next begins.
         if own_size != 0 && item < sizes.len() && from == sizes[item] {
@@ -283,29 +295,32 @@ fn (s: mut Store)->read_table(table: []u8, sizes: []usize, first: usize) !image:
             return image::WireError.BadWire
         }
         let made = Made{
-            row: row_of(row),
+            row: row,
             place: place,
             movable: (flags & MOVABLE) != 0,
             asked: (flags & ASKED) != 0,
             source: source_of(flags),
             raw_pointer: (flags & RAW) != 0,
         }
-        if (flags & TYPED) != 0 {
-            for _ in 0..<try stored_code::number_from(table, mut at) {
-                let type: u64 = try stored_code::number_from(table, mut at)
-                if type >= u64(index::NONE) {
-                    return image::WireError.BadWire
-                }
-                s.types->push(u32(type))
+        for _ in 0..<types {
+            let type: u32 = word(table, at)
+            if type == index::NONE {
+                return image::WireError.BadWire
             }
+            s.types->push(type)
+            at += 4
         }
         let link_start = u32(s.links.len())
-        let count: u64 = try stored_code::number_from(table, mut at)
-        if count > u64(u32.MAX - link_start) {
+        if links > usize(u32.MAX - link_start) {
             return image::WireError.BadWire
         }
-        for _ in 0..<count {
-            s.links->push(try s.name_from(table, mut at))
+        for _ in 0..<links {
+            let id: u32 = word(table, at)
+            if usize(id) >= s.names.len() {
+                return image::WireError.BadWire
+            }
+            s.links->push(id)
+            at += 4
         }
         var d = Definition{
             name: name,
@@ -319,7 +334,7 @@ fn (s: mut Store)->read_table(table: []u8, sizes: []usize, first: usize) !image:
             ..
         }
         if there != null && own_size != 0 {
-            d.over = u32(size)
+            d.over = base
         } else if there != null {
             d.item = there.item
             d.from = there.from
@@ -328,17 +343,16 @@ fn (s: mut Store)->read_table(table: []u8, sizes: []usize, first: usize) !image:
         s->define(d)
         from += usize(own_size)
     }
-    if at != table.len() {
+    if item < sizes.len() && from == sizes[item] {
+        item += 1
+    }
+    if at != table.len() || item != sizes.len() {
         return image::WireError.BadWire
     }
 }
 
-// The whole file's definition `number`, for one that has its code.
-fn (s: Store).there(flags: u64, number: u64) ?Definition {
-    if (flags & THERE) == 0 || s.below == null || number >= u64(s.below.all.len()) {
-        return null
-    }
-    return s.below.all[usize(number)]
+fn word(bytes: []u8, at: usize) u32 {
+    return u32.from_little_endian(bytes[at..<(at + 4)])
 }
 
 pub fn (s: Store).whole() ?reuse::File in s {
@@ -378,7 +392,7 @@ pub fn (s: Store).is_outgrown() bool {
     return changed > s.count() / OWN_PARTS
 }
 
-fn source_of(flags: u64) Source {
+fn source_of(flags: u32) Source {
     if (flags & FROM_PACK) != 0 {
         return Source.Pack
     }
@@ -386,14 +400,6 @@ fn source_of(flags: u64) Source {
         return Source.Anew
     }
     return Source.Here
-}
-
-fn (s: Store).name_from(table: []u8, at: mut usize) u32!image::WireError {
-    let name: u64 = try stored_code::number_from(table, mut at)
-    if name >= u64(s.names.len()) {
-        return image::WireError.BadWire
-    }
-    return u32(name)
 }
 
 // How many definitions there are. They go by their numbers.
@@ -1101,7 +1107,7 @@ pub fn (d: Draft).has(name: u32) bool {
 // a `size`.
 fn (d: mut Draft)->put(name: u32, made: Made, all: []u32, there: ?u32, size: usize, links: []u32) {
     d->mark(name)
-    var flags: u64 = 0
+    var flags: u32 = 0
     if made.asked {
         flags |= ASKED
     }
@@ -1116,39 +1122,20 @@ fn (d: mut Draft)->put(name: u32, made: Made, all: []u32, there: ?u32, size: usi
     if made.raw_pointer {
         flags |= RAW
     }
-    if all.len() != 0 {
-        flags |= TYPED
+    d.table->reserve(PREFIX + 4 * (all.len() + links.len()))
+    d.table->append(u32.to_little_endian(name))
+    d.table->append(u32.to_little_endian(flags))
+    d.table->append(u32.to_little_endian(made.row))
+    d.table->append(u64.to_little_endian(made.place))
+    d.table->append(u32.to_little_endian(there ?? index::NONE))
+    d.table->append(u32.to_little_endian(u32(size)))
+    d.table->append(u32.to_little_endian(u32(all.len())))
+    d.table->append(u32.to_little_endian(u32(links.len())))
+    for row in all {
+        d.table->append(u32.to_little_endian(row))
     }
-    if there != null {
-        flags |= THERE
-        if size != 0 {
-            flags |= PATCHED
-        }
-    }
-    stored_code::put_number(mut d.table, u64(name))
-    stored_code::put_number(mut d.table, flags)
-    put_row(mut d.table, made.row)
-    if made.row != index::NONE {
-        stored_code::put_number(mut d.table, made.place >> 32)
-        stored_code::put_number(mut d.table, made.place & 0xffff_ffff)
-    }
-    if there != null {
-        stored_code::put_number(mut d.table, u64(there))
-        if size != 0 {
-            stored_code::put_number(mut d.table, u64(size))
-        }
-    } else {
-        stored_code::put_number(mut d.table, u64(size))
-    }
-    if all.len() != 0 {
-        stored_code::put_number(mut d.table, u64(all.len()))
-        for row in all {
-            stored_code::put_number(mut d.table, u64(row))
-        }
-    }
-    stored_code::put_number(mut d.table, u64(links.len()))
     for id in links {
-        stored_code::put_number(mut d.table, u64(id))
+        d.table->append(u32.to_little_endian(id))
     }
     d.count += 1
 }

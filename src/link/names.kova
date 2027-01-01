@@ -12,14 +12,15 @@ struct NameRow {
     scope_len: u32,
     spelling: u32,
     spelling_len: u32,
-    // The next row whose spelling has the same hash (another scope's), or `NO_NAME`.
+    // Bucket selection only. Always compare both byte strings.
+    hash: u32,
     next: u32,
 }
 
 pub struct Names {
     bytes: List<u8> = List<u8>.new(),
     rows: List<NameRow> = List<NameRow>.new(),
-    heads: Map<u64, u32> = Map<u64, u32>.new(),
+    heads: List<u32> = List<u32>.new(),
 }
 
 pub fn Names.new() Names {
@@ -47,14 +48,35 @@ pub fn (n: Names).find(scope: []u8, spelling: []u8) ?u32 {
 
 // `find` for a spelling whose hash the caller has: an image's names carry it.
 pub fn (n: Names).find_hashed(scope: []u8, spelling: []u8, h: u64) ?u32 {
-    var i: u32 = n.heads.get(h) ?? NO_NAME
+    if n.heads.len() == 0 {
+        return null
+    }
+    let hash = u32.wrap(h)
+    var i: u32 = n.heads[usize(hash) & (n.heads.len() - 1)]
     for i != NO_NAME {
-        if n.scope(i) == scope && n.spelling(i) == spelling {
+        let row: NameRow = n.rows[usize(i)]
+        if row.hash == hash && n.scope(i) == scope && n.spelling(i) == spelling {
             return i
         }
-        i = n.rows[usize(i)].next
+        i = row.next
     }
     return null
+}
+
+fn (n: mut Names)->buckets(count: usize) {
+    if count <= n.heads.len() {
+        return
+    }
+    var size: usize = 16
+    for size < count {
+        size *= 2
+    }
+    n.heads = List<u32>.filled(size, NO_NAME)
+    for i in 0..<n.rows.len() {
+        let slot: usize = usize(n.rows[i].hash) & (size - 1)
+        n.rows[i].next = n.heads[slot]
+        n.heads[slot] = u32(i)
+    }
 }
 
 // The name's ID, a new one (and a copy of its text) the first time.
@@ -63,13 +85,9 @@ pub fn (n: mut Names)->intern(scope: []u8, spelling: []u8) u32 {
 }
 
 pub fn (n: mut Names)->intern_hashed(scope: []u8, spelling: []u8, h: u64) u32 {
-    let head: u32 = n.heads.get(h) ?? NO_NAME
-    var i: u32 = head
-    for i != NO_NAME {
-        if n.scope(i) == scope && n.spelling(i) == spelling {
-            return i
-        }
-        i = n.rows[usize(i)].next
+    let prior: ?u32 = n.find_hashed(scope, spelling, h)
+    if prior != null {
+        return prior
     }
     if (
         n.bytes.len() + scope.len() + spelling.len() > usize(u32.MAX)
@@ -80,18 +98,83 @@ pub fn (n: mut Names)->intern_hashed(scope: []u8, spelling: []u8, h: u64) u32 {
     let at = u32(n.bytes.len())
     n.bytes->append(scope)
     n.bytes->append(spelling)
+    n->buckets(n.rows.len() + 1)
+    let id = u32(n.len())
+    n->record(at, u32(scope.len()), u32(spelling.len()), u32.wrap(h))
+    return id
+}
+
+fn (n: mut Names)->record(at: u32, scope: u32, spelling: u32, hash: u32) {
+    let slot: usize = usize(hash) & (n.heads.len() - 1)
     let id = u32(n.rows.len())
     n.rows->push(
         NameRow{
             scope: at,
-            scope_len: u32(scope.len()),
-            spelling: at + u32(scope.len()),
-            spelling_len: u32(spelling.len()),
-            next: head,
+            scope_len: scope,
+            spelling: at + scope,
+            spelling_len: spelling,
+            hash: hash,
+            next: n.heads[slot],
         },
     )
-    n.heads->put(h, id)
-    return id
+    n.heads[slot] = id
+}
+
+// The checked name item stores the suffix of the byte pool in one piece. Each row describes the
+// next two strings, so a small file needs no offsets into its base.
+pub fn (n: Names).saved(first: usize) List<u8> {
+    var out = List<u8>.new()
+    let count: usize = n.len() - first
+    var start: usize = n.bytes.len()
+    if count != 0 {
+        start = usize(n.rows[first].scope)
+    }
+    out->reserve(4 + count * 8 + n.bytes.len() - start)
+    out->append(u32.to_little_endian(u32(count)))
+    for row in n.rows[first..] {
+        out->append(u32.to_little_endian(row.scope_len))
+        out->append(u32.to_little_endian(row.spelling_len))
+    }
+    out->append(n.bytes[start..])
+    return out
+}
+
+pub fn (n: mut Names)->restore(all: []u8) !image::WireError {
+    if all.len() < 4 {
+        return image::WireError.BadWire
+    }
+    let count = usize(u32.from_little_endian(all[..<4]))
+    let end: usize = 4 + count * 8
+    if end > all.len() || n.len() + count > usize(NO_NAME) {
+        return image::WireError.BadWire
+    }
+    var at: usize = n.bytes.len()
+    if at + all.len() - end > usize(u32.MAX) {
+        return image::WireError.BadWire
+    }
+    n.bytes->append(all[end..])
+    n->buckets(n.len() + count)
+    n.rows->reserve(count)
+    for i in 0..<count {
+        let pos: usize = 4 + i * 8
+        let a = usize(u32.from_little_endian(all[pos..<(pos + 4)]))
+        let b = usize(u32.from_little_endian(all[(pos + 4)..<(pos + 8)]))
+        let stop: usize = at + a + b
+        if stop > n.bytes.len() {
+            return image::WireError.BadWire
+        }
+        // Derive the bucket from the spelling, just as for a newly interned name.
+        let spelling: []u8 = n.bytes[(at + a)..<stop]
+        let hash: u64 = image::spelling_hash(spelling)
+        if n.find_hashed(n.bytes[at..<(at + a)], spelling, hash) != null {
+            return image::WireError.BadWire
+        }
+        n->record(u32(at), u32(a), u32(b), u32.wrap(hash))
+        at = stop
+    }
+    if at != n.bytes.len() {
+        return image::WireError.BadWire
+    }
 }
 
 // Byte order of scope, then spelling: the order the runtime's interface lists names in.
