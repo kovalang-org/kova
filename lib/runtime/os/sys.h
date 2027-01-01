@@ -102,7 +102,9 @@ KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n) {
 // event loop's scheduler; it stays zeroed.
 struct kova_sys_wakeup {
     int32_t os[2];
+#ifndef KOVA_SYS_THREAD_NEVER_SLEEPS
     uint32_t posts; // Deferred posts, drained before close (core/futex.h).
+#endif
 };
 // Makes the wakeup `w`, unless it is made already. A failure leaves none. The C error stays as it
 // was, here and in the calls below.
@@ -118,7 +120,9 @@ KOVA_SYS void kova_sys_wakeup_post(const struct kova_sys_wakeup *w);
 // Gives the wakeup back, if there is one, and leaves none; nothing may post to it or wait on it
 // any more. Where the program's C has closed its handle behind the runtime, a post, or a wait that
 // finds out, panics: the wait would never sleep, or never end.
+#ifndef KOVA_SYS_THREAD_NEVER_SLEEPS
 static void kova_posts_end(struct kova_sys_wakeup *w);
+#endif
 KOVA_SYS void kova_sys_wakeup_close(struct kova_sys_wakeup *w);
 // One thing a wait waits for beside the wakeup, in the OS's own terms. A file of `os/` fills it in;
 // `core/` hands on a pointer to it. Linux and macOS: a descriptor and what is wanted of it.
@@ -459,8 +463,8 @@ struct kova_word_lock;
 // As a block opens group `g`, on the opener's stack and any thread, before any task of it: sets
 // `g->io_worker` where its tasks are the transport's; one left NULL gives each a thread. `real_io`: on
 // a real `io`; else `g` is in a simulated world (`g->world`), which keeps its own turns, or on a `cpu`.
-// The tasks of a `cpu` block take slots and threads by its `g->start(self, t)`: a transport that runs
-// them itself also sets that, to a function that enqueues `t`. No lock of the runtime's is held.
+// On the single thread (`KOVA_SYS_THREAD_NEVER_SLEEPS`), the CPU pool queues its tasks through
+// `kova_io_enqueue` too. No lock of the runtime's is held.
 KOVA_SYS void kova_io_open(struct kova_group *g, bool real_io, const char *at);
 // Queues `t`, of a group with an `io_worker`, to run by `kova_task_run` on a stack of its own, after
 // those of its group queued before it on the same worker. `t->queued`, NULL here, is the queue's link,

@@ -22,12 +22,14 @@ struct kova_group {
     // Its tasks that wait for a CPU slot, oldest first. Under the scheduler's lock.
     struct kova_task *ready;
     struct kova_task *ready_tail;
+#ifndef KOVA_SYS_THREAD_NEVER_SLEEPS
     // The last task a `spawn` or a promotion gave a thread, until it has ended, and that thread
     // if it was idle: the join may take the task back (`kova_cpu_take_back`). Written by the one that
     // starts the task, with `lock` under a `limit` and else by the spawner, which is the joiner;
     // `given` is cleared under `lock` by the task's end.
     struct kova_task *given;
     struct kova_thread *given_to;
+#endif
     // The tasks whose results its `}` writes, `kept`.
     struct kova_task *first;
     struct kova_task *last;
@@ -122,8 +124,10 @@ KOVA_FN void kova_group_open(struct kova_group *g, void *self, void (*start)(voi
     g->tail = NULL;
     g->ready = NULL;
     g->ready_tail = NULL;
+#ifndef KOVA_SYS_THREAD_NEVER_SLEEPS
     g->given = NULL;
     g->given_to = NULL;
+#endif
     g->first = NULL;
     g->last = NULL;
     g->failed = NULL;
@@ -203,8 +207,10 @@ static void kova_cpu_wake_joiner(struct kova_group *g);
 // any. Dispatch under the lock so starts cannot overtake each other or race detachment on cancellation.
 static void kova_group_done(struct kova_group *g, size_t n, struct kova_task *admitted) {
     kova_word_lock_take(&g->lock);
+#ifndef KOVA_SYS_THREAD_NEVER_SLEEPS
     // From here its thread may have another job.
     if (admitted != NULL && __atomic_load_n(&g->given, __ATOMIC_RELAXED) == admitted) __atomic_store_n(&g->given, NULL, __ATOMIC_RELAXED);
+#endif
     bool promoted = false;
     if (admitted != NULL && g->slots != SIZE_MAX) {
         struct kova_task *next = g->pending;
@@ -581,7 +587,7 @@ __attribute__((unused)) static struct kova_thread *kova_thread_go(void (*run)(vo
 // false once the thread has it. The caller knows that the job hasn't ended, or `t` may be gone.
 // It lists the thread itself: a thread still waking would be missed by the next job, which
 // would start another.
-static bool kova_thread_take_back(struct kova_thread *t) {
+KOVA_FN bool kova_thread_take_back(struct kova_thread *t) {
     return kova_thread_idle(t, true);
 }
 
@@ -757,6 +763,9 @@ static void kova_cpu_worker(void *job) {
 
 // `os::task_pool(job)`: queue a CPU task and borrow a thread only for an available slot.
 KOVA_RT void kova_os_task_pool(void *job, const char *at) {
+#ifdef KOVA_SYS_THREAD_NEVER_SLEEPS
+    kova_io_enqueue(job, at);
+#else
     struct kova_cpu_slots *cpu = kova_cpu_current();
     if (cpu == NULL) kova_panic("a library CPU task needs an export call", at);
     struct kova_task *t = job;
@@ -777,6 +786,7 @@ KOVA_RT void kova_os_task_pool(void *job, const char *at) {
     struct kova_group *g = t->group;
     __atomic_store_n(&g->given, t, __ATOMIC_RELAXED);
     g->given_to = kova_thread_go(kova_cpu_worker, t, t->at);
+#endif
 }
 
 // A suspended stack remains on its original thread. The node is in a queue, or known to the
@@ -882,12 +892,18 @@ static struct kova_task *kova_cpu_help(struct kova_cpu_slots *cpu, struct kova_g
 // gives that up. Its group is locked. It costs a start nothing: the thread takes its job by the
 // same exchange that the claim has to win.
 static struct kova_task *kova_cpu_take_back(struct kova_cpu_slots *cpu, struct kova_group *g) {
+#ifdef KOVA_SYS_THREAD_NEVER_SLEEPS
+    (void)cpu;
+    (void)g;
+    return NULL;
+#else
     struct kova_task *t = __atomic_load_n(&g->given, __ATOMIC_RELAXED);
     if (cpu == NULL || t == NULL || g->given_to == NULL || !kova_cpu_has_room() || !kova_thread_take_back(g->given_to)) return NULL;
     __atomic_store_n(&g->given, NULL, __ATOMIC_RELAXED);
     if (kova_cpu_slot != NULL) kova_cpu_pause();
     kova_cpu_slot = cpu;
     return t;
+#endif
 }
 
 // A join whose own stack has no room for the tasks it could run goes on on a thread's: the

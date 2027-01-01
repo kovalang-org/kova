@@ -421,17 +421,11 @@ static void kova_page_let_others(void) {
 }
 
 // ── What `os/sys.h` asks for ────────────────────────────────────────────────────────────────
-static void kova_page_cpu_start(void *self, void *job) {
-    (void)self;
-    kova_io_enqueue(job, kova_caller);
-}
-
 // A `cpu` block's tasks take the same queue: there is one thread.
 KOVA_SYS void kova_io_open(struct kova_group *g, bool real_io, const char *at) {
+    (void)real_io;
     (void)at;
-    if (g->world != NULL) return;
-    g->io_worker = &kova_page;
-    if (!real_io) g->start = kova_page_cpu_start;
+    if (g->world == NULL) g->io_worker = &kova_page;
 }
 
 KOVA_SYS void kova_io_enqueue(struct kova_task *t, const char *at) {

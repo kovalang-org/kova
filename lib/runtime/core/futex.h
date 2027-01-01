@@ -58,7 +58,7 @@ KOVA_STATE _Thread_local struct {
 } kova_wakes;
 
 static inline void kova_wake_check(void) {
-#ifdef KOVA_TRACE
+#if defined(KOVA_TRACE) && !defined(KOVA_SYS_THREAD_NEVER_SLEEPS)
     if (kova_locks_held != 0) kova_panic("a thread woken under a runtime lock", kova_caller);
 #endif
 }
@@ -71,6 +71,22 @@ static inline void kova_park_check(void) {
 #endif
 }
 
+// An address wake reads no memory there: after reuse it is at worst a spurious wake.
+static void kova_wake_word(void *word) {
+    kova_sys_address_wake(word, 1);
+}
+
+#ifdef KOVA_SYS_THREAD_NEVER_SLEEPS
+// No other thread can run into the lock. An address wake does nothing, and
+// posting asks for a later event-loop turn, never a synchronous stack switch.
+static void kova_after_drop(void (*send)(void *), void *arg) {
+    send(arg);
+}
+
+static void kova_post_after_drop(struct kova_sys_wakeup *w) {
+    kova_sys_wakeup_post(w); // No descriptor to pin.
+}
+#else
 static void kova_after_drop(void (*send)(void *), void *arg) {
     if (kova_locks_held == 0) {
         send(arg);
@@ -111,11 +127,6 @@ __attribute__((noinline)) static void kova_wakes_flush(void) {
     }
 }
 
-// An address wake reads no memory there: after reuse it is at worst a spurious wake.
-static void kova_wake_word(void *word) {
-    kova_sys_address_wake(word, 1);
-}
-
 // A descriptor, unlike an address, must not be reused until the post completes.
 // Pin it under the lock that excludes retirement. Only after all subscriptions
 // retire can close set the high bit; then only the final poster need wake it.
@@ -143,6 +154,7 @@ KOVA_FN void kova_posts_end(struct kova_sys_wakeup *w) {
     }
     kova_sys_c_error_restore(saved);
 }
+#endif
 
 // A thread that sleeps has made the word 2 first, and one woken takes the lock as 2, since
 // others may sleep still. Leaves `errno` as it found it, as `pthread_mutex_lock` does: the
@@ -180,7 +192,9 @@ static inline void kova_word_unlock(struct kova_word_lock *l) {
 
 static inline void kova_word_lock_release(struct kova_word_lock *l) {
     kova_word_unlock(l);
+#ifndef KOVA_SYS_THREAD_NEVER_SLEEPS
     if (kova_wakes.count != 0 && kova_locks_held == 0) kova_wakes_flush();
+#endif
 }
 
 // A test that includes the runtime source can define `KOVA_WORD_LOCK_DROP(l)` first to
