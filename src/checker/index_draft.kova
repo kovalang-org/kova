@@ -4,6 +4,7 @@
 import kova_compiler::ast
 import kova_compiler::cells
 import kova_compiler::checked
+import kova_compiler::diag
 import kova_compiler::identity
 import kova_compiler::index
 import kova_compiler::slice
@@ -464,12 +465,66 @@ fn differing_types(
 // for, the packages, and the path of each file's module, in the order of the files. The library and
 // the target are in the key of what holds the index, with the compiler. C headers are apart, as
 // only reading them tells whether they are the same.
-pub fn index_context(request: tables::Request) [2]u64 {
+pub fn index_context(
+    request: tables::Request,
+    sources: []diag::Source,
+    units: []tables::Unit,
+) index::Context {
     var asked: tables::Request = request.clone()
-    // The first follows from the headers, which are compared apart, the others from the files.
     asked.c_tables->clear()
     asked.packages.test_modules->clear()
     asked.packages.all_modules->clear()
+    // The root version is a declaration in kova_toml. Dependency versions also identify code.
+    if asked.packages.root != null {
+        asked.packages.root.version = ""
+    }
+    let whole: [2]u64 = context_words(asked)
+    if (
+        asked.packages.root != null
+        && request.builds
+        && request.main_roots == tables::MainRoots.Commands
+    ) {
+        var visible = List<String>.new()
+        for path in asked.packages.root.public {
+            if selected_module(request, sources, units, path) {
+                visible->push(path.clone())
+            }
+        }
+        if visible.len() != asked.packages.root.public.len() {
+            asked.packages.root.public = own visible
+            return index::Context{ whole: whole, selected: context_words(asked) }
+        }
+    }
+    return index::Context{ whole: whole, selected: whole }
+}
+
+// Discovery followed even private and transitive imports. Match Modules.of before parsing
+// (sources), when saving (units), and for a slice (all_modules). Test-only modules have no file.
+fn selected_module(
+    request: tables::Request,
+    sources: []diag::Source,
+    units: []tables::Unit,
+    path: String,
+) bool {
+    for src in sources {
+        if src.module == path {
+            return true
+        }
+    }
+    for u in units {
+        if u.src.module == path {
+            return true
+        }
+    }
+    for m in request.packages.all_modules {
+        if m.path == path {
+            return true
+        }
+    }
+    return request.packages.test_modules.contains(path)
+}
+
+fn context_words(asked: tables::Request) [2]u64 {
     var d: identity::Digest = asked.told()
     let whole: ?identity::Answer = d->end()
     if whole == null {

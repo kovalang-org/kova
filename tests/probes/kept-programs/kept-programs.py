@@ -201,7 +201,15 @@ def slice_work():
             if made is not None:
                 assert made == product.read_bytes()
 
+    # A small edit reaches most bodies through one constant. A build can keep the rest,
+    # even though checking those bodies alone would exceed the first allowance.
+    amount = at / 'src/amount.kova'
+    write(amount, 'const AMOUNT: u32 = 1\n')
+    code = code.replace('x += 1', 'x += AMOUNT', 2900)
+    write(main, code)
     compare('full: none')
+    write(amount, 'const AMOUNT: u32 = 2 - 1\n')
+    compare('full: other: size', 'slice:')
     write(main, code + '// End.\n')
     compare('slice:')
     write(start, 'fn start(n: u64) u32 {\n    return u32(n)\n}\n')
@@ -227,11 +235,43 @@ def edit_beside_a_command():
     write(at / 'src/big.kova', 'import big::part0\n\npub fn sum() u32 {\n    return part0::sum()\n}\n')
     write(at / 'cmd/tool/main.kova', 'import std\nimport std::stdout\nimport big\n\nfn main(io: std::Io) !std::IoError {\n'
           '    try stdout::print("${big::sum()}\\n", io)\n}\n')
+    write(at / 'src/pad.kova', '// ' + 'a' * 70000 + '\n')
     run(at, 'build', 'cmd/tool')
     part = at / 'src/part0/part0.kova'
     write(part, part.read_text().replace('    return all\n', '    return   all\n', 1))
     said = run(at, 'build', 'cmd/tool')
     assert 'formatted  src/part0/part0.kova' in said[1] and 'return   all' not in part.read_text(), said
+
+    def compare(exports, route, error=False):
+        write(at / 'kova.toml', f'name = "big"\nversion = "0.1.0"\npublic = [{exports}]\n')
+        out, err = run(at, 'build', 'cmd/tool', env=ON | {'KOVA_INTERNAL_REUSE_REPORT': '1'}, code=int(error))
+        assert 'reuse: ' + route in err, err
+        product = at / 'kova-out/dev/tool'
+        made = product.read_bytes() if not error else None
+        messages = out, re.sub('^reuse: .*\n', '', err, flags=re.M)
+        assert run(at, 'build', '--no-cache', 'cmd/tool', code=int(error)) == messages, messages
+        if error:
+            assert 'private-module' in err and 'big::part1' in err, err
+        else:
+            assert made == product.read_bytes()
+
+    # A new private import must suggest even the new export outside the slice.
+    command = at / 'cmd/tool/main.kova'
+    original = command.read_text()
+    write(command, original.replace('import big\n', 'import big\nimport big::part0\n').replace('big::sum()', 'big::sum() + part0::sum()'))
+    compare('"part1"', 'slice:', error=True)
+    write(command, original)
+    # The command doesn't import part0 directly, but big does. Only part1 is outside the build.
+    compare('"part1"', 'slice:')
+    compare('"part0", "part1"', 'full: context')
+    # Adding a first ordinary source removes a test-only module from the command's table.
+    write(at / 'src/extra/extra.test.kova', 'test "unused" {}\n')
+    compare('"part0", "part1", "extra"', 'full: context')
+    write(at / 'src/extra/extra.kova', 'pub const ONE: u32 = 1\n')
+    compare('"part0", "part1", "extra"', 'slice:')
+    write(at / 'cmd/tool/main.kova', 'import big::part0\n\nfn main() u8 {\n    return u8(part0::sum() % 10)\n}\n')
+    write(at / 'src/part0/pad.kova', '// ' + 'a' * 70000 + '\n')
+    compare('"part1"', 'full: context', error=True)
     fresh()
 
 

@@ -50,8 +50,8 @@ def bits(value, names):
 
 
 def dump(p):
-    a, b, biggest, flags, _ = struct.unpack('<QQIIQ', p['program'])
-    yield f'program {a:016x}{b:016x} biggest {biggest} flags {flags}'
+    a, b, biggest, flags, c, d = struct.unpack('<QQIIQQ', p['program'])
+    yield f'program {a:016x}{b:016x} selected {c:016x}{d:016x} biggest {biggest} flags {flags}'
     files, modules = rows(FILE, p['files']), rows('QII', p['modules'])
     decls, types = rows(DECLARATION, p['decls']), rows('IQIII', p['types'])
     flat = {k: [x[0] for x in rows('I', p[k])] for k in ('module_imports', 'methods', 'holds', 'uses', 'file_uses', 'held')}

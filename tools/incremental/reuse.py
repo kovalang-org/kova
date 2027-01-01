@@ -708,7 +708,6 @@ class Lanes:
             self.say(f'ok {edit.name}: {command} by the {way}{what}: ' + ('' if clean.parts['exit'] == 0 else 'refused; ')
                      + ', '.join(f'{n} {what}' for what, n in counts.items() if n),
                      *(f'    {line}' for line in reused.report.splitlines() if AGAIN.match(line) or FULL.match(line) or line.startswith('reuse: round')))
-        # Before one has passed, all looks together may read half of the text, give or take what is rounded.
         if program.limits and SLICE.search(reused.report) and not FULL.search(reused.report) and most_read(reused.report) > 51:
             counts.update({'past half': 1, 'past half, linked': counts['linked'] != 0, 'past half, marked': any('c::noted' in str(text) for text in edit.files.values())})
         counts.update('why ' + re.sub(r'\d+', 'N', why)[:60] for why in FULL.findall(reused.report))
@@ -759,7 +758,7 @@ class Lanes:
                     f'questions asked again by {of["asked"]}; everything {of["full"]}'),
                     *(f'  {k} times everything: {what[4:]}' for what, k in of.most_common() if what.startswith('why ')))
                 if of['past half']:
-                    self.say(f'  looks read over half of the text, as they may once one has passed, {of["past half"]} times: {of["past half, linked"]} link kept code, '
+                    self.say(f'  looks read over half of the text {of["past half"]} times: {of["past half, linked"]} link kept code, '
                              f'{of["past half, marked"]} have C behind the type')
                 if self.names and way == 'index' and command == 'check':
                     self.say(f'  {of["names"]} names of a slice mean what they do in a clean check')
@@ -2089,9 +2088,6 @@ def commit_range(count):
     return f'{git("rev-parse", last[-1] + "^").decode()[:12]}..{last[0][:12]}'
 
 
-VERSION = re.compile(rb'^version = .*$', re.M)
-
-
 def commits(kova, n, only, work, **_):
     import compiler_package
     import cread
@@ -2104,18 +2100,11 @@ def commits(kova, n, only, work, **_):
             with tarfile.open(fileobj=packed) as archive:
                 return {member.name: archive.extractfile(member).read() for member in archive if member.isfile()}
 
-    def edited(commit):
-        # Another version makes it another program, which is checked whole (`versions` in index_programs.py asks for that). Three
-        # commits that begin with a release would then show no kept work at all.
-        files = at(commit)
-        return files | {'kova.toml': VERSION.sub(lambda _: version, files['kova.toml'], count=1)}
-
     base = n.partition('..')[0]
     chosen = git('log', '--first-parent', '--reverse', '--format=%H', n, '--', *compiler_package.PARTS).decode().split()
     env = cread.tool_env(cread.compiler_env(ROOT, host_target(), env=os.environ))
     files = at(base)
-    version = VERSION.search(files['kova.toml'])[0]
-    edits = [Edit(commit[:12], edited(commit)) for commit in chosen]
+    edits = [Edit(commit[:12], at(commit)) for commit in chosen]
 
     def accepted(commit, files):
         with tempfile.TemporaryDirectory(dir=work) as folder:
@@ -2565,6 +2554,31 @@ def receipts(lanes):
                 wrong.append('no receipt checked the edited sources')
             if not counts['sliced'] or counts['full'] or not counts['linked']:
                 wrong.append('expected a slice that links kept code: ' + warm.report)
+            if target == '.':
+                # Both versions reach live code, including on the edit after each bump.
+                versions = project / 'lib/src/version.kova'
+                versions.write_text('import lib::kova_toml\n\npub fn version() String {\n    return kova_toml::VERSION\n}\n')
+                def value(n):
+                    source.write_text('import app::kova_toml\nimport lib\n\nfn value() u8 {\n'
+                                      '    if kova_toml::VERSION == lib::version() {\n'
+                                      f'        return {n}\n    }}\n    return {n + 1}\n}}\n')
+
+                value(1)
+                previous = build()
+                for package, version, n in [('app', '0.2.0', 1), ('app', '0.3.0', 5), ('lib', '0.3.0', 7)]:
+                    manifest = project / package / 'kova.toml'
+                    manifest.write_text(re.sub(r'0\.\d+\.0', version, manifest.read_text()))
+                    for edit in (n, n + 2):
+                        value(edit)
+                        warm = build()
+                        clean = build(*CLEAN['build'])
+                        wrong.extend(differences(clean, warm))
+                        if warm.parts['exit'] or warm.parts['products'] == previous.parts['products']:
+                            wrong.append(f'{package} {version}: expected a changed product: ' + warm.parts['diagnostics'])
+                        route = 'full: context' if package == 'lib' and edit == n else 'slice:'
+                        if 'reuse: ' + route not in warm.report:
+                            wrong.append(f'{package} {version}: expected {route}: ' + warm.report)
+                        previous = warm
             return target, counts, wrong
 
     with ThreadPoolExecutor(min(2, lanes.jobs)) as pool:
