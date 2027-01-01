@@ -3,7 +3,7 @@ id: network
 title: TCP and Cryptography
 section: recipes
 summary: TCP connections and split halves, X.509 certificates, HMAC and signature verification, password hashing and checksums
-aliases: [net, tcp, socket, dns, tls, crypto, x509, certificate, secret, hmac, signature, argon2id, password, checksum, crc32, crc32c]
+aliases: [net, tcp, socket, dns, tls, crypto, x509, certificate, secret, hmac, signature, argon2id, password, checksum, crc32, crc32c, adler32]
 ---
 
 # TCP and Cryptography
@@ -115,7 +115,9 @@ Store the Argon2id record returned by `try crypto::hash_password(password, io)`,
 
 ## Checksums
 
-`checksum::crc32(bytes)` and `checksum::crc32c(bytes)` are checksums, not authentication. For pieces, create `checksum::Crc32.new()` or `checksum::Crc32c.new()`, call `h->update(piece)` for each, then read `h.digest()`.
+`checksum::crc32(bytes)`, `checksum::crc32c(bytes)` and `checksum::adler32(bytes)` are checksums, not authentication. For pieces, create `checksum::Crc32.new()`, `checksum::Crc32c.new()` or `checksum::Adler32.new()`, call `h->update(piece)` for each, then read `h.digest()`.
+
+Adler-32 is zlib’s checksum. Prefer CRC-32C for new formats.
 
 ```kova
 import std::checksum
