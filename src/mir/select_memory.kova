@@ -362,6 +362,26 @@ fn pointer_of(op: core::Op) ValueId {
     }
 }
 
+// Keep the reader in the same core block: reach alone follows the success edge of a check. Never
+// swap operands for a memory source, even for addition: either can carry a NaN payload.
+fn (s: Selector).float_reader(
+    g: core::Graph,
+    p: core::Payloads,
+    block: BlockId,
+    k: usize,
+    v: ValueId,
+) bool {
+    let user: ?u32 = s.sole(v)
+    if user == null || usize(user) <= k || usize(user) >= g.basic(block).insts.end() {
+        return false
+    }
+    let op: core::Op = op_of(g, user)
+    match op {
+        core::Op.Arithmetic => return op.pair[1] == v && reach(g, p, block, k, user) == false
+        _ => return false
+    }
+}
+
 // Sinks load `k` to its sole user later in the same MIR block with no effect between them, where
 // that user can read it as a memory operand.
 fn (s: mut Selector)->sink_load(
@@ -377,25 +397,14 @@ fn (s: mut Selector)->sink_load(
     let ty: Lane = g.lane(v)
     let pointer: ValueId = pointer_of(i.op)
     if lane_float(ty) {
-        // An adjacent arithmetic reader can take the load in place. Never exchange the operands to
-        // get a memory source: either can carry a NaN payload.
-        if s.sole(v) != u32(k + 1) || k + 1 >= g.basic(block).insts.end() {
+        if (
+            !s.float_reader(g, p, block, k, v)
+            || s.in_frame_cache(m, g, ty, pointer, i32(i.op.displacement()), frame)
+        ) {
             return false
         }
-        let next: core::Op = g.inst_rows()[k + 1].op
-        match next {
-            core::Op.Arithmetic => {
-                if (
-                    next.pair[1] != v
-                    || s.in_frame_cache(m, g, ty, pointer, i32(i.op.displacement()), frame)
-                ) {
-                    return false
-                }
-                s.sinks[usize(v.index)] = Sink.Memory
-                return true
-            }
-            _ => return false
-        }
+        s.sinks[usize(v.index)] = Sink.Memory
+        return true
     }
     if s.uses[usize(v.index)] == 2 && bounds_count(g, p, block, k, v) {
         s.sinks[usize(v.index)] = Sink.Memory
@@ -431,6 +440,7 @@ fn (s: mut Selector)->sink_load(
     if r == null || r {
         return false
     }
+    var source: ValueId = v
     var reads = false
     if (user & USER_TERM) != 0 {
         let t: core::Term = last_term(g, usize(user & ~USER_TERM))
@@ -441,6 +451,19 @@ fn (s: mut Selector)->sink_load(
     } else {
         let op: core::Op = op_of(g, user)
         match op {
+            core::Op.Bitcast => {
+                // A field copied as bits may acquire its float lane only at its sole use.
+                let cast: ValueId = g.inst_rows()[usize(user)].result ?? NO_RESULT
+                if (
+                    usize(user) < g.basic(block).insts.end()
+                    && lane_float(g.lane(cast))
+                    && ty == float_bits(g.lane(cast))
+                    && s.float_reader(g, p, block, k, cast)
+                ) {
+                    source = cast
+                    reads = true
+                }
+            }
             core::Op.Compare => {
                 reads = s.sunk(op.pair[0]) != Sink.Memory && s.sunk(op.pair[1]) != Sink.Memory
             }
@@ -472,7 +495,7 @@ fn (s: mut Selector)->sink_load(
     if !reads || s.in_frame_cache(m, g, ty, pointer, i32(i.op.displacement()), frame) {
         return false
     }
-    s.sinks[usize(v.index)] = Sink.Memory
+    s.sinks[usize(source.index)] = Sink.Memory
     return true
 }
 
@@ -1086,7 +1109,11 @@ fn (s: mut Selector)->stride_index(m: mut Func, st: Stride) ValueId {
 }
 
 fn (s: mut Selector)->memory_operand(m: mut Func, g: core::Graph, v: ValueId) Operands {
-    let read: core::Op = op_of(g, s.defs[usize(v.index)])
+    var read: core::Op = op_of(g, s.defs[usize(v.index)])
+    match read {
+        core::Op.Bitcast => read = op_of(g, s.defs[usize(read.value.index)])
+        _ => {}
+    }
     let pointer: ValueId = pointer_of(read)
     let where: Addressed = s.address_of(m, g, g.lane(v), pointer, i32(read.displacement()))
     var o = Operands{ mem: u32(m.memories.len()), uses: [no_operand(), no_operand()], n: 0 }

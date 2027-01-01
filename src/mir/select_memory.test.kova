@@ -1,3 +1,4 @@
+import std
 import std::testing
 import kova_compiler::core
 
@@ -413,4 +414,121 @@ test "only arm64 offers a scaled access's frame base to spare registers" {
     testing::expect(dev.spare_constants.len() == 0)
     let intel: Func = select_graph(g, p, inputs, null, Isa.X8664, release)
     testing::expect(intel.spare_constants.len() == 0)
+}
+
+enum FloatGap implements std::Equality {
+    Read,
+    Store,
+    Call,
+    Wait,
+    Unlock,
+    Check,
+    Twice,
+    BitsTwice,
+    Left,
+}
+
+fn (gap: FloatGap).float_source(ty: Lane, bits: bool, kind: core::Arithmetic) bool {
+    var g = core::Graph.new(NATIVE)
+    var p = core::Payloads.new()
+    let inputs: [3]Lane = [Lane.Ptr, ty, WORD]
+    g->start([Lane.Ptr, ty, WORD, Lane.Ptr])
+    let ptr: ValueId = value_at(0)
+    var raw: Lane = ty
+    if bits {
+        raw = float_bits(ty)
+    }
+    let load: ValueId = g->read_at(raw, ptr, 4)
+    var x: ValueId = load
+    if bits {
+        x = g->emit(ty, core::Op.Bitcast{ value: load })
+    }
+    var y: ValueId = value_at(1)
+    match gap {
+        FloatGap.Left => {}
+        FloatGap.Read => y = g->read_at(ty, ptr, 12)
+        FloatGap.Store => g->effect(core::Op.Store{ disp: 4, pointer: ptr, value: y })
+        FloatGap.Call => {
+            let call: core::CallId = p->add_call(
+                core::CallRow{
+                    callee: core::RUNTIME_MEMMOVE,
+                    args: p->add_values([ptr, ptr, value_at(2)]),
+                    ..
+                },
+            )
+            g->effect(core::Op.RuntimeCall{ call: call })
+        }
+        FloatGap.Wait, FloatGap.Unlock => {
+            // group_wait and lock_release (the atomic publication is inside the runtime).
+            var entry: u32 = 178
+            if gap == FloatGap.Unlock {
+                entry = 175
+            }
+            let call: core::CallId = p->add_call(
+                core::CallRow{ callee: entry, args: p->add_values([ptr]), .. },
+            )
+            if gap == FloatGap.Wait {
+                g->emit(Lane.Ptr, core::Op.RuntimeCall{ call: call })
+            } else {
+                g->effect(core::Op.RuntimeCall{ call: call })
+            }
+        }
+        FloatGap.Check => {
+            guard(mut g, mut p, core::ENTRY, core::Predicate.Nonzero{ value: value_at(2) })
+        }
+        FloatGap.Twice => y = x
+        FloatGap.BitsTwice => y = g->emit(ty, core::Op.Bitcast{ value: load })
+    }
+    let out: ValueId
+    if gap == FloatGap.Left {
+        out = lane_math(mut g, ty, kind, x, value_at(1))
+    } else {
+        out = lane_math(mut g, ty, kind, y, x)
+    }
+    g->end(core::Term.Ret{ value: out })
+    let m: Func = select_graph(g, p, inputs, ty, Isa.X8664, RELEASE)
+    m.expect_allocates()
+    for i in m.insts {
+        match i.op {
+            Op.FloatAlu => {
+                let mem: ?u32 = i.op.mem
+                if mem == null {
+                    return false
+                }
+                let at: Memory = m.memories[usize(mem)]
+                testing::expect(at.ty == ty && at.offset == 4 && i.op.width == float_width(ty))
+                return true
+            }
+            _ => {}
+        }
+    }
+    panic("missing float arithmetic")
+}
+
+test "a single right float source can cross a read but not a write, call or check" {
+    for ty in [Lane.F32, Lane.F64] {
+        for bits in [false, true] {
+            for kind in [
+                core::Arithmetic.Add,
+                core::Arithmetic.Sub,
+                core::Arithmetic.Mul,
+                core::Arithmetic.Div,
+            ] {
+                testing::expect(FloatGap.Read.float_source(ty, bits, kind))
+            }
+            for gap in [
+                FloatGap.Store,
+                FloatGap.Call,
+                FloatGap.Wait,
+                FloatGap.Unlock,
+                FloatGap.Check,
+                FloatGap.Twice,
+                FloatGap.Left,
+            ] {
+                testing::expect(!gap.float_source(ty, bits, core::Arithmetic.Sub))
+            }
+            testing::expect(!FloatGap.Left.float_source(ty, bits, core::Arithmetic.Div))
+        }
+        testing::expect(!FloatGap.BitsTwice.float_source(ty, true, core::Arithmetic.Add))
+    }
 }
