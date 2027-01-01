@@ -317,7 +317,7 @@ def switch_and_merge(root, compiler):
 
 
 def line_fields(root, compiler):
-    # A comment moves the call and panic but not the literal that looks like a site.
+    # A comment moves the call and panic but not the literal that looks like a site: its function is made again.
     src = root / 'src'
     src.mkdir(parents=True)
     (root / 'kova.toml').write_text('name = "demo"\nversion = "0.1.0"\n')
@@ -340,7 +340,7 @@ fn fail(n: u8) {
             build = subprocess.run([compiler, 'build', *flags, '.'], cwd=root, env=env, capture_output=True)
             assert not build.returncode and b'reuse: fault:' not in build.stderr, build.stderr
             if n == 13 and not flags:
-                assert re.findall(rb'reuse: (\d+) bodies checked', build.stderr) == [b'0'], build.stderr
+                assert re.findall(rb'reuse: (\d+) bodies checked', build.stderr) == [b'1'], build.stderr
                 run = subprocess.run([product], cwd=root, env=env, capture_output=True)
                 assert run.returncode and b'src/calls.kova:20:' in run.stderr, run.stderr
                 assert b'src/calls.kova:19:9' in run.stderr, run.stderr
@@ -348,9 +348,291 @@ fn fail(n: u8) {
         assert outputs[0] == outputs[1], n
 
 
+# Every way for a source line to get into a program or a test's report. Each is in a function of its own.
+POSITIONS = {
+    'src/positions.kova': """import std
+
+enum Failure implements std::Error {
+    Bad,
+}
+
+struct Wrapped implements std::Error {
+    cause: Failure,
+}
+
+struct Guard implements std::Cleanup {
+    n: u8,
+}
+
+fn (g: mut Guard)->cleanup() {
+    debug_print(g.n)
+}
+
+fn value(n: u8) {
+    debug_print(n)
+}
+
+fn plain() {
+    debug_print("plain")
+}
+
+fn empty() {
+    debug_print("")
+}
+
+fn pieces(n: u8) {
+    debug_print("${n} and ${n + 1}")
+}
+
+fn cleaned() {
+    let g: Guard = Guard{ n: 1 }
+    debug_print(g.n + 1)
+}
+
+fn call(f: fn() u8) u8 {
+    return f()
+}
+
+fn closed(n: u8) u8 {
+    return call(fn() u8 {
+        debug_print(n)
+        return n + 1
+    })
+}
+
+fn instance<T>(a: T, _: T) {
+    debug_print(a)
+}
+
+iterator numbers(n: u8) u8 {
+    debug_print("turn ${n}")
+    yield n + 1
+}
+
+fn turns(n: u8) {
+    for x in numbers(n) {
+        debug_print(x)
+    }
+}
+
+fn locked(m: std::Mutex<u8>) {
+    lock mut m {
+        m.* += 1
+        debug_print(m)
+    }
+}
+
+fn worker(n: u8) !Failure {
+    debug_print(n)
+    if n != 0 {
+        return Failure.Bad
+    }
+}
+
+fn grouped(n: u8, io: std::Io) !Failure {
+    taskgroup (io, limit: 1) {
+        try spawn worker(n)
+    }
+}
+
+fn traced(n: u8) !Failure {
+    try worker(n)
+}
+
+fn wrapped(n: u8) !Wrapped {
+    let r: !Failure = traced(n)
+    if r.error != null {
+        return Wrapped{ cause: r.error }
+    }
+}
+
+fn stopped(n: u8) {
+    if n != 0 {
+        panic("stopped")
+    }
+}
+
+fn stopped_with(n: u8) {
+    if n != 0 {
+        panic("stopped with ${n}")
+    }
+}
+
+fn indexed(xs: []u8, n: usize) u8 {
+    return xs[n]
+}
+
+fn sliced(xs: []u8, n: usize) usize {
+    return xs[n..].len()
+}
+
+fn added(n: u8) u8 {
+    return n + 1
+}
+
+fn divided(n: u8) u8 {
+    return 100 / n
+}
+
+fn shifted(n: u32) u32 {
+    return 1 << n
+}
+
+fn converted(n: u32) u8 {
+    return u8(n)
+}
+
+fn every(n: u8, io: std::Io) {
+    value(n)
+    plain()
+    empty()
+    pieces(n)
+    cleaned()
+    debug_print(closed(n))
+    instance(n, n)
+    instance("text", "text")
+    turns(n)
+    locked(std::Mutex<u8>.new(n))
+    debug_print(grouped(n, io).error != null)
+    debug_print(wrapped(n).error != null)
+    stopped(n - n)
+    stopped_with(n - n)
+    let xs: [3]u8 = [1, 2, 3]
+    debug_print(indexed(xs, usize(n)))
+    debug_print(sliced(xs, usize(n)))
+    debug_print(added(n))
+    debug_print(divided(n))
+    debug_print(shifted(u32(n)))
+    debug_print(converted(u32(n)))
+}
+""",
+    'src/positions.test.kova': """import std::testing
+
+test "debug lines" (sim: testing::World) {
+    every(1, sim.io())
+}
+
+test "expect" {
+    testing::expect(false)
+}
+
+test "expect equal" {
+    testing::expect(added(1) == 3)
+}
+
+test "expect near" {
+    testing::expect_near(1.0, 2.0, 0.5)
+}
+
+test "expect wire" {
+    testing::expect_wire(u32(1), "2")
+}
+
+test "trace" {
+    try wrapped(1)
+}
+
+test "group trace" (sim: testing::World) {
+    try grouped(1, sim.io())
+}
+
+test "stopped" {
+    stopped(1)
+}
+
+test "stopped with" {
+    stopped_with(1)
+}
+
+test "indexed" {
+    debug_print(indexed([1, 2], 2))
+}
+
+test "sliced" {
+    debug_print(sliced([1, 2], 3))
+}
+
+test "added" {
+    debug_print(added(255))
+}
+
+test "divided" {
+    debug_print(divided(0))
+}
+
+test "shifted" {
+    debug_print(shifted(32))
+}
+
+test "converted" {
+    debug_print(converted(256))
+}
+""",
+}
+
+# The same of a function that C calls, and of what the program gives C.
+C_POSITIONS = {
+    'src/calls.kova': """import c
+
+struct Count {
+    n: i32,
+}
+
+c fn read(count: Count) i32 {
+    debug_print(count.n)
+    return count.n + 1
+}
+
+export c fn demo_first(n: u8) u8 {
+    debug_print(n)
+    return 100 / n
+}
+
+#c(blocks)
+fn called() i32 {
+    let count: Count = Count{ n: 1 }
+    let n: i32 = c::visit(read, count)
+    debug_print(n)
+    return n
+}
+""",
+}
+
+
+def positions(root, compiler, with_c):
+    (root / 'src').mkdir(parents=True)
+    texts = POSITIONS
+    if with_c:
+        texts = {**POSITIONS, **C_POSITIONS}
+        (root / 'c.h').write_text('#include <stdint.h>\nstatic inline int32_t visit(int32_t (*f)(void *), void *ctx) { return f(ctx); }\n')
+    (root / 'kova.toml').write_text('name = "demo"\nversion = "0.1.0"\n')
+    (root / 'src/main.kova').write_text('import std\n\nfn main(io: std::Io) {\n    every(1, io)\n' + '    debug_print(called())\n' * with_c + '}\n\n// ' + 'a' * 70000 + '\n')
+    env = dict(HOME=str(root), PATH='/usr/bin:/bin', KOVA_INTERNAL_REUSE_REPORT='1')
+    product = root / 'kova-out/dev/demo'
+    # One line with all numbers as wide as before, then widths that change, then back.
+    for n in (200, 201, 203, 0, 1, 201):
+        for name, text in texts.items():
+            (root / name).write_text('// move\n' * n + text)
+        for command in ('build', 'test'):
+            ends = []
+            for flags in ([], ['--no-cache']):
+                ran = subprocess.run([compiler, command, *flags, '.'], cwd=root, env=env, capture_output=True)
+                assert ran.returncode == (command == 'test') and b'reuse: fault:' not in ran.stderr, (n, command, ran.stdout, ran.stderr)
+                end = [re.sub(rb'^reuse: .*\n', b'', ran.stderr, flags=re.M),
+                       re.sub(rb', \d+ cached| --seed=\d+', b'', ran.stdout.replace(b'cached  ', b'pass  '))]
+                if command == 'build':
+                    run = subprocess.run([product], cwd=root, env=env, capture_output=True)
+                    assert not run.returncode, run.stderr
+                    end += [run.stdout, run.stderr, product.read_bytes()]
+                ends.append(end)
+            assert ends[0] == ends[1], (n, command, ends[0][:4], ends[1][:4])
+
+
 def smoke(root, compiler):
     root.mkdir()
     line_fields(root / "lines", compiler)
+    positions(root / 'positions', compiler, False)
+    positions(root / 'c-positions', compiler, True)
     chain(root, compiler, seed=5012, count=32)
     (root / 'growth').mkdir()
     compare(root / 'growth', compiler, 'growth', growing())
