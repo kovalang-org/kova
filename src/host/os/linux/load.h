@@ -71,23 +71,14 @@ static bool host_quota(uint64_t *limit) {
 
 size_t kovac_host_load_size(void) {
     long n = sysconf(_SC_NPROCESSORS_CONF);
-    return n > 0 ? 3 + (size_t)n : 0;
+    return n > 0 ? 4 + (size_t)n : 0;
 }
 
-bool kovac_host_load(uint64_t *out, size_t len) {
-    long hz = sysconf(_SC_CLK_TCK);
-    if (hz <= 0 || len <= 3) return false;
-    size_t n = len - 3, bytes = CPU_ALLOC_SIZE(n);
-    uint64_t *previous = out + 3;
-    cpu_set_t *mask = CPU_ALLOC(n);
-    if (!mask) return false;
-    bool ok = sched_getaffinity(0, bytes, mask) == 0 && host_capacity(mask, bytes, n, out);
-    out[1] = out[0];
-    FILE *f = ok && host_quota(out + 1) ? fopen("/proc/stat", "re") : NULL;
-    if (!f) {
-        CPU_FREE(mask);
-        return false;
-    }
+// Busy microseconds of the CPUs in `mask`, which it empties. At normal priority or above, leave out
+// user time at positive nice values. The kernel combines those values in one column, so a build
+// with a positive nice value counts the whole column as busy.
+static bool host_busy(FILE *f, int own_nice, cpu_set_t *mask, size_t bytes, long hz,
+                      uint64_t *previous, uint64_t *out) {
     char line[512];
     __uint128_t busy = 0;
     int left = CPU_COUNT_S(bytes, mask);
@@ -100,17 +91,42 @@ bool kovac_host_load(uint64_t *out, size_t len) {
                    &user, &nice, &system, &irq, &softirq, &steal) != 6) break;
         // One more than the counter distinguishes an idle CPU from an
         // absent one. A reset must not cancel out another CPU's work.
-        __uint128_t ticks = (__uint128_t)user + nice + system + irq + softirq + steal;
+        __uint128_t ticks = (__uint128_t)user + system + irq + softirq + steal;
+        if (own_nice > 0) ticks += nice;
         if (ticks >= UINT64_MAX || ticks + 1 < previous[cpu]) break;
         previous[cpu] = ticks + 1;
         busy += ticks;
         CPU_CLR_S(cpu, bytes, mask);
         left--;
     }
-    fclose(f);
-    CPU_FREE(mask);
     busy = busy * 1000000 / hz;
     if (left || busy > UINT64_MAX) return false;
-    out[2] = busy;
+    *out = busy;
     return true;
+}
+
+bool kovac_host_load(uint64_t *out, size_t len) {
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0 || len <= 4) return false;
+    errno = 0;
+    int own_nice = getpriority(PRIO_PROCESS, 0);
+    if (own_nice == -1 && errno) return false;
+    // Across a change of columns we'd count or discard nice time since boot.
+    if (out[0] && out[len - 1] != (own_nice > 0)) return false;
+    out[len - 1] = own_nice > 0;
+    size_t n = len - 4, bytes = CPU_ALLOC_SIZE(n);
+    uint64_t *previous = out + 3;
+    cpu_set_t *mask = CPU_ALLOC(n);
+    if (!mask) return false;
+    bool ok = sched_getaffinity(0, bytes, mask) == 0 && host_capacity(mask, bytes, n, out);
+    out[1] = out[0];
+    FILE *f = ok && host_quota(out + 1) ? fopen("/proc/stat", "re") : NULL;
+    if (!f) {
+        CPU_FREE(mask);
+        return false;
+    }
+    ok = host_busy(f, own_nice, mask, bytes, hz, previous, out + 2);
+    fclose(f);
+    CPU_FREE(mask);
+    return ok;
 }
