@@ -273,6 +273,7 @@ fn (k: KeptTrial).left_of(program: usize) ?String {
 }
 
 struct ProgramProduct {
+    budget: ?host::Budget,
     library: bool,
     // What a library for JavaScript exports.
     javascript: ?js::Library,
@@ -483,6 +484,7 @@ fn run_programs(
     if graphs != null {
         receipt.graphs = GraphOutput.begin(graphs, io)
     }
+    var scratch: ?host::Temp = null
     if !build && primary != null && !opts.for_page {
         let ran: u8!std::IoError = primary->build_image(
             assets,
@@ -495,6 +497,7 @@ fn run_programs(
             mut receipt,
             mut kept,
             resolved.dir,
+            mut scratch,
             io,
         )
         receipt->finish(primary.module, io)
@@ -552,6 +555,7 @@ fn run_programs(
         return 1
     }
     let result: u8!std::IoError = outputs->stage_programs(
+        mut scratch,
         own root.ios_edits,
         mut assets,
         mut indexes,
@@ -568,6 +572,15 @@ fn run_programs(
         io,
     )
     (own outputs).finish()
+    // Closing the last temporary directory delivers any caught signal. Remove the output stage and
+    // discard unpublished code first, including a draft reserved before planning.
+    if scratch != null {
+        if primary != null {
+            primary.code.filler = null
+            primary.code.pending = null
+        }
+        (own scratch).finish(io)
+    }
     if receipt.graphs != null {
         receipt.graphs->publish(io)
     }
@@ -582,6 +595,7 @@ fn run_programs(
 
 // Keep earlier products private until the last command also succeeds.
 fn (outputs: mut BuildOutputs)->stage_programs(
+    scratch: mut ?host::Temp,
     ios_edits: own List<SourceRewrite>,
     assets: mut CommandStd,
     indexes: mut link::RuntimeIndexes,
@@ -616,6 +630,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             mut receipt,
             mut kept,
             resolved.dir,
+            mut scratch,
             io,
         )
         if status != 0 {
@@ -680,6 +695,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             mut child,
             mut kept,
             resolved.dir,
+            mut scratch,
             io,
         )
         if child.graphs != null {
@@ -747,6 +763,7 @@ fn (outputs: mut BuildOutputs)->stage_programs(
                 mut child,
                 mut kept,
                 resolved.dir,
+                mut scratch,
                 io,
             )
             if status != 0 {
@@ -771,6 +788,9 @@ fn (outputs: mut BuildOutputs)->stage_programs(
             try stdout::print(outputs.paths(), io)
             return 0
         }
+    }
+    if host::check_interrupted().error != null {
+        return 1
     }
     // Hash our private image, never another publisher's replacement.
     let saved: ?List<u8>
@@ -1172,6 +1192,7 @@ fn (out: mut ProgramCheck)->check_once(
                 return 0
             }
             out.product = ProgramProduct{
+                budget: mem::replace(mut assets.package_load, null),
                 library: library,
                 javascript: null,
                 scripts: own scripts,
@@ -1320,6 +1341,25 @@ fn (opts: BuildOptions).spare_slots(machine: link::Machine) bool {
     return !opts.release && machine == link::X86_64_LINUX_MUSL
 }
 
+fn (receipt: mut BackendReceipt)->record_headers(p: ProgramProduct, release: bool, io: std::Io) {
+    let m: checked::Module = p.module
+    if receipt.program != null {
+        receipt.evidence.profile = c_build::header_profile(io)
+        receipt.program.tools = foreign_key(receipt.evidence.profile, release, p.library, io)
+        if receipt.program.tools == null {
+            receipt.evidence.enabled = false
+        }
+        for h in receipt.program.headers {
+            receipt.evidence->header_before(h.path, h.seen.names(), h.places)
+        }
+        for h in m.header_rows() {
+            if !h.in_std {
+                receipt.evidence->header(String.over(m.text(h.path)), p.tables[usize(h.table)], io)
+            }
+        }
+    }
+}
+
 fn (p: mut ProgramProduct)->build_image(
     assets: CommandStd,
     indexes: mut link::RuntimeIndexes,
@@ -1331,8 +1371,14 @@ fn (p: mut ProgramProduct)->build_image(
     receipt: mut BackendReceipt,
     kept: mut KeptTrial,
     dir: String,
+    scratch: mut ?host::Temp,
     io: std::Io,
 ) u8!std::IoError {
+    // A build of several programs needs only one scratch directory at a time.
+    let previous: ?host::Temp = mem::replace(mut scratch, null)
+    if previous != null {
+        (own previous).finish(io)
+    }
     let command: String
     if outputs == null {
         command = "run"
@@ -1488,15 +1534,52 @@ fn (p: mut ProgramProduct)->build_image(
     }
     pipeline.stored = mem::replace(mut p.code.stored, null)
     let cpu = io.cpu()
+    let tests: bool = is_test_image(m)
+    var early: ?EarlyPackage = null
+    if (
+        p.budget != null
+        && system
+        && !p.library
+        && command == "build"
+        && pipeline.stored == null
+        && p.origins.c.sources.len() != 0
+        && opts.keeps_code(dump)
+        && t == host::running_target()
+        && t.os != target::Os.Windows
+        && m.function_rows().len() >= 2 * LOWERED_BODIES
+        && settings.keep_makers
+        && !dump.only
+    ) {
+        p.budget->start_tools(worker_limit(false, m.function_rows().len() / LOWERED_BODIES))
+        if p.budget.workers > 1 {
+            early = early_package(p.budget.workers - 1, mut scratch, io)
+        }
+    }
+    let scan: !NativeFault
+    if early != null {
+        receipt->record_headers(p, release, io)
+        taskgroup (io) {
+            spawn early->compile(p.origins, mut receipt.evidence, io)
+            scan = pipeline->scan_image(m, settings, packs.written, null, p.tables, tests)
+        }
+        if host::check_interrupted().error != null {
+            return 1
+        }
+    } else {
+        scan = pipeline->scan_image(m, settings, packs.written, null, p.tables, tests)
+    }
     var probe: NativeProbe!NativeFault = pipeline->probe_command(
         m,
         settings,
         packs,
         command == "run" && !system && hosted_machine(t, here) != null,
-        p.tables,
-        is_test_image(m),
+        scan.error,
+        tests,
         cpu,
     )
+    if early != null && host::check_interrupted().error != null {
+        return 1
+    }
     let site: String = "${name}.kova"
     if pipeline.stored != null {
         let fault: ?String
@@ -1572,7 +1655,52 @@ fn (p: mut ProgramProduct)->build_image(
     if edit && p.code.place != null && probe.needs != null && probe.names_checked {
         p.code.link_needs = probe.needs
     }
-    p.code->leave(pipeline, m, probe.emitted, code_kind(system, p.use_packs), io)
+    let runtime = SystemRuntime{
+        fresh: opts.fresh,
+        entry: Entry.Program,
+        backend: eligibility.runtime_backend(),
+        release: release,
+        checked_heap: opts.checked_heap,
+    }
+    let bin: ?String
+    var sides = c_build::Sides{ .. }
+    if system && !sanitized && !p.library {
+        bin = static_bin(io)
+        sides = p.code.sides()
+    } else {
+        bin = null
+    }
+    let kind: u32 = code_kind(system, p.use_packs)
+    // The store and C imports both read the ordered fragments. Only the caller appends sides and
+    // publishes the store, after a successful link. Keep diagnostic reporting in serial order.
+    if early != null && bin != null && probe.tail_workers > 1 && !tells(io) {
+        early.batch.limit = probe.tail_workers - 1
+        let inputs: PackageInputs!c_build::SystemLinkError
+        taskgroup (io) {
+            inputs = spawn package_inputs(
+                p.origins,
+                machine,
+                m,
+                p.tables,
+                probe.emitted,
+                early.cc.flags,
+                runtime,
+                bin,
+                mut early.batch,
+                mut receipt.evidence,
+                mut sides,
+                io,
+            )
+            p.code->leave(pipeline, m, probe.emitted, kind, io)
+        }
+        if inputs.error != null {
+            early.failure = own inputs.error
+        } else {
+            early.prepared = own inputs
+        }
+    } else {
+        p.code->leave(pipeline, m, probe.emitted, kind, io)
+    }
     if settings.llvm {
         if !try pipeline.native->llvm_object(machine, system, started, mut probe.emitted, io) {
             return 1
@@ -1649,20 +1777,8 @@ fn (p: mut ProgramProduct)->build_image(
             return 1
         }
     }
-    if receipt.program != null && system {
-        receipt.evidence.profile = c_build::header_profile(io)
-        receipt.program.tools = foreign_key(receipt.evidence.profile, release, p.library, io)
-        if receipt.program.tools == null {
-            receipt.evidence.enabled = false
-        }
-        for h in receipt.program.headers {
-            receipt.evidence->header_before(h.path, h.seen.names(), h.places)
-        }
-        for h in m.header_rows() {
-            if !h.in_std {
-                receipt.evidence->header(String.over(m.text(h.path)), p.tables[usize(h.table)], io)
-            }
-        }
+    if system && early == null {
+        receipt->record_headers(p, release, io)
     }
     if p.library && outputs != null {
         stderr::print(p.warnings, io)
@@ -1683,7 +1799,7 @@ fn (p: mut ProgramProduct)->build_image(
         }
         return status
     }
-    let backend: host::IoBackend = eligibility.runtime_backend()
+    let backend: host::IoBackend = runtime.backend
     var warnings: String = p.warnings.clone()
     if !eligibility.write_io_note(m, p.origins.packages, mut warnings) {
         return unhandled("driver/c_build:writeIoNote", io)
@@ -1706,19 +1822,12 @@ fn (p: mut ProgramProduct)->build_image(
             }
             product = try request.link_image(m, p.origins, p.tables, io)
         } else {
-            let bin: ?String = static_bin(io)
             if bin == null {
                 return print_refusal("driver/native_build:gnuRuntime", site, io)
             }
-            let runtime = SystemRuntime{
-                fresh: opts.fresh,
-                entry: Entry.Program,
-                backend: backend,
-                release: release,
-                checked_heap: opts.checked_heap,
-            }
-            var sides: c_build::Sides = p.code.sides()
-            let linked: ?SanitizedProduct = try build_package_c(
+            let linked: ?SanitizedProduct!std::IoError = build_package_c(
+                own early,
+                mut scratch,
                 p.origins,
                 machine,
                 m,
@@ -1732,6 +1841,18 @@ fn (p: mut ProgramProduct)->build_image(
                 mut sides,
                 io,
             )
+            if outputs == null {
+                let temp: ?host::Temp = mem::replace(mut scratch, null)
+                if temp != null {
+                    (own temp).finish(io)
+                }
+            }
+            if host::check_interrupted().error != null {
+                return 1
+            }
+            if linked.error != null {
+                return linked.error
+            }
             if sides.refused {
                 kept->leaves(p.warnings)
                 kept.broken = true

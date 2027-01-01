@@ -26,12 +26,12 @@ struct PackageCompiler {
     flags: c_build::Flags,
 }
 
-fn PackageCompiler.startable(
+fn PackageCompiler.local(
     entries: []String,
     release: bool,
     entry: Entry,
     io: std::Io,
-) ?PackageCompiler!std::IoError {
+) PackageCompiler!std::IoError {
     let given: String = env::get("CC", io) ?? ""
     let words: List<String> = try host::c_command(entries, release, false, false, io)
     var driver: String = words[0].clone()
@@ -44,11 +44,6 @@ fn PackageCompiler.startable(
             }
         }
     }
-    let problem: ?String = unavailable_compiler(driver, entries, io)
-    if problem != null {
-        try entry.report_link(cant_start(driver, from_env, problem), io)
-        return null
-    }
     return PackageCompiler{
         driver: own driver,
         from_env: from_env,
@@ -60,6 +55,21 @@ fn PackageCompiler.startable(
             ..
         },
     }
+}
+
+fn PackageCompiler.startable(
+    entries: []String,
+    release: bool,
+    entry: Entry,
+    io: std::Io,
+) ?PackageCompiler!std::IoError {
+    let cc: PackageCompiler = try PackageCompiler.local(entries, release, entry, io)
+    let problem: ?String = unavailable_compiler(cc.driver, entries, io)
+    if problem != null {
+        try entry.report_link(cant_start(cc.driver, cc.from_env, problem), io)
+        return null
+    }
+    return cc
 }
 
 // A fresh copy of the C side files won't help if the driver can't start.
@@ -104,8 +114,51 @@ struct SystemRuntime {
     checked_heap: bool,
 }
 
+// The package sources need neither a plan nor generated code. Keep their results private until the
+// ordinary link, including failures: a failure in Kova still takes precedence.
+struct EarlyPackage {
+    cc: PackageCompiler,
+    entries: List<String>,
+    batch: c_build::Objects,
+    prepared: ?PackageInputs = null,
+    failure: ?c_build::SystemLinkError = null,
+}
+
+fn early_package(workers: usize, scratch: mut ?host::Temp, io: std::Io) ?EarlyPackage {
+    let entries: List<String> = host::environment()
+    let cc: PackageCompiler!std::IoError = PackageCompiler.local(entries, false, Entry.Program, io)
+    if cc.error != null || cc.from_env {
+        return null
+    }
+    var batch = c_build::Objects.new("", entries.clone())
+    if !batch.can_start_early(cc.flags, io) {
+        return null
+    }
+    let temp: host::Temp!std::IoError = host::Temp.make(entries, "kova-objects", io)
+    if temp.error != null {
+        return null
+    }
+    batch.dir = temp.path.clone()
+    batch.limit = workers
+    scratch.* = own temp
+    return EarlyPackage{ cc: own cc, entries: own entries, batch: own batch, .. }
+}
+
+fn (early: mut EarlyPackage)->compile(
+    origins: c_build::LinkOrigins,
+    evidence: mut c_build::Evidence,
+    io: std::Io,
+) {
+    mem::swap(mut early.batch.evidence, mut evidence)
+    let jobs: List<c_build::SourceJob> = source_jobs(origins.c, origins.packages)
+    early.batch->start_package(early.cc.flags, jobs, io)
+    mem::swap(mut early.batch.evidence, mut evidence)
+}
+
 // A null result means the finished executable is already staged.
 fn build_package_c(
+    early: own ?EarlyPackage,
+    temp: mut ?host::Temp,
     selected: c_build::LinkOrigins,
     machine: link::Machine,
     m: checked::Module,
@@ -119,13 +172,23 @@ fn build_package_c(
     sides: mut c_build::Sides,
     io: std::Io,
 ) ?SanitizedProduct!std::IoError {
-    let entries: List<String> = host::environment()
-    let cc: ?PackageCompiler = try runtime.compiler(entries, machine.target, selected, bin, io)
-    if cc == null {
-        return SanitizedProduct.Stopped{ status: 1 }
+    let entries: List<String>
+    let cc: ?PackageCompiler
+    if early != null {
+        entries = early.entries.clone()
+        cc = early.cc.clone()
+    } else {
+        entries = host::environment()
+        cc = try runtime.compiler(entries, machine.target, selected, bin, io)
+        if cc == null {
+            return SanitizedProduct.Stopped{ status: 1 }
+        }
+        temp.* = try host::Temp.make(entries, "kova-objects", io)
     }
-    let scratch = try host::Temp.make(entries, "kova-objects", io)
-    var path = "${scratch.path}/program"
+    if temp == null {
+        return std::IoError.Other
+    }
+    var path = "${temp.path}/program"
     if machine.target.is_browser() {
         // What `emcc` makes goes by the ending.
         path->append(".js")
@@ -141,15 +204,18 @@ fn build_package_c(
         cc.flags,
         runtime,
         bin,
-        scratch.path,
+        temp.path,
         path,
+        own early,
         entries,
         mut evidence,
         mut sides,
         io,
     )
+    if host::check_interrupted().error != null {
+        return SanitizedProduct.Stopped{ status: 1 }
+    }
     if result.error != null {
-        (own scratch).finish(io)
         let failure: c_build::SystemLinkError = result.error
         let message: ?String = cc.start_failure(failure)
         if message != null {
@@ -175,24 +241,18 @@ fn build_package_c(
     if machine.target.is_browser() {
         let beside: ?String = try other_file(path, io)
         if beside != null {
-            (own scratch).finish(io)
             stderr::print(beside, io)
             return SanitizedProduct.Stopped{ status: 1 }
         }
     }
     let root: ?package::Package = selected.packages.root
-    let product: ?SanitizedProduct!std::IoError = linked_product(
+    return try linked_product(
         path,
         root != null && root.name == "kova_compiler",
         outputs,
         index,
         io,
     )
-    (own scratch).finish(io)
-    if product.error != null {
-        return product.error
-    }
-    return product
 }
 
 // `emcc`'s arguments from the user (`EMCC_CFLAGS`) can have it write files beside the script
@@ -255,7 +315,13 @@ fn runtime_dir(std_root: String) String {
     return "${path::dirname(std_root)}/runtime"
 }
 
-fn compile_with(
+struct PackageInputs {
+    origins: c_build::LinkOrigins,
+    names: link::ObjectNames,
+    objects: c_build::LinkObjects,
+}
+
+fn package_inputs(
     selected: c_build::LinkOrigins,
     machine: link::Machine,
     m: checked::Module,
@@ -264,19 +330,16 @@ fn compile_with(
     flags: c_build::Flags,
     runtime: SystemRuntime,
     bin: String,
-    dir: String,
-    path: String,
-    entries: []String,
+    batch: mut c_build::Objects,
     evidence: mut c_build::Evidence,
     sides: mut c_build::Sides,
     io: std::Io,
-) !c_build::SystemLinkError {
+) PackageInputs!c_build::SystemLinkError {
     var origins: c_build::LinkOrigins = selected.clone()
-    var batch = c_build::Objects.new(dir.clone(), entries.clone())
     batch.fresh = runtime.fresh
     mem::swap(mut batch.evidence, mut evidence)
     var paths = List<String>.new()
-    var names: link::ObjectNames = try package_objects(
+    let names: link::ObjectNames = try package_objects(
         mut origins,
         machine.target,
         m,
@@ -342,18 +405,71 @@ fn compile_with(
         }
         c_build::StdBuild.Made => support = own built.objects
     }
-    let program = c_build::SystemProgram{
-        output: path.clone(),
-        kova_object: "${dir}/kova-code.o",
-        inputs: c_build::LinkObjects{
+    mem::swap(mut batch.evidence, mut evidence)
+    return PackageInputs{
+        origins: own origins,
+        names: own names,
+        objects: c_build::LinkObjects{
             runtime: own runtime_object,
             package_objects: own paths,
             std_objects: own support,
         },
     }
-    mem::swap(mut batch.evidence, mut evidence)
+}
+
+fn compile_with(
+    selected: c_build::LinkOrigins,
+    machine: link::Machine,
+    m: checked::Module,
+    tables: []c_table::Table,
+    fragments: image::Packet<image::Image>,
+    flags: c_build::Flags,
+    runtime: SystemRuntime,
+    bin: String,
+    dir: String,
+    path: String,
+    early: own ?EarlyPackage,
+    entries: []String,
+    evidence: mut c_build::Evidence,
+    sides: mut c_build::Sides,
+    io: std::Io,
+) !c_build::SystemLinkError {
+    let inputs: PackageInputs
+    if early != null && early.failure != null {
+        return early.failure
+    } else if early != null && early.prepared != null {
+        inputs = own early.prepared
+    } else {
+        let initial: c_build::Objects
+        if early != null {
+            initial = own early.batch
+        } else {
+            initial = c_build::Objects.new(dir.clone(), entries.clone())
+        }
+        var batch: c_build::Objects = own initial
+        inputs = try package_inputs(
+            selected,
+            machine,
+            m,
+            tables,
+            fragments,
+            flags,
+            runtime,
+            bin,
+            mut batch,
+            mut evidence,
+            mut sides,
+            io,
+        )
+    }
+    var names: link::ObjectNames = own inputs.names
+    let program = c_build::SystemProgram{
+        output: path.clone(),
+        kova_object: "${dir}/kova-code.o",
+        inputs: own inputs.objects,
+    }
     let ran: host::RunResult = try program.link_package(
-        origins,
+        inputs.origins,
         m,
         tables,
         machine.target,

@@ -2490,6 +2490,29 @@ def final_text(kova, root):
     assert 'added  ' in lead and 'typed  ' in lead, lead
 
 
+def package_sources(kova, root):
+    """Enough bodies for workers, with both package sources and a generated C wrapper."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_') and k != 'CC'}
+    env.update(PATH='/usr/bin:/bin', XDG_CACHE_HOME=str(root / 'cache'))
+    steps = ''.join(f'\nfn step{i}(n: u8) u8 {{\n    return step{i - 1}(n) +% 1\n}}\n' for i in range(1, 401))
+    files = {'kova.toml': holes.TOML.format('app') + '\n[c]\nsources = ["first.c", "second.c"]\n',
+             'c.h': 'unsigned char answer(void);\n',
+             'src/main.kova': 'import c\n\n#c(never_blocks)\nfn main() u8 {\n    return step400(c::answer())\n}\n'
+                              '\nfn step0(n: u8) u8 {\n    return n\n}\n' + steps + '\n// ' + 'a' * 70000 + '\n'}
+
+    def build(*flags):
+        result = bounded([kova, 'build', *flags, '.'], cwd=root, env=env)
+        return result, tree(root / 'kova-out')
+
+    put(root, files | {'first.c': '#error first_failed\n', 'second.c': '#error second_failed\n'})
+    failed = build()
+    assert failed == build('--no-cache') and failed[0][0] == 1, failed[0]
+    assert 'first_failed' in failed[0][2] and 'second_failed' not in failed[0][2], failed[0]
+    put(root, files | {'first.c': 'unsigned char answer(void) { return 12; }\n', 'second.c': 'int other;\n'})
+    cold = build()
+    assert not cold[0][0] and cold[1] and cold == build() == build('--no-cache'), cold[0]
+
+
 def library_receipt(kova, root):
     """One selection, three products: never reuse a subset, even after same-size damage."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')}
@@ -2942,7 +2965,7 @@ def main(argv=None):
                 failed += lanes.failed
                 continue
             if name == 'receipts':
-                for proof in (final_text, library_receipt):
+                for proof in (final_text, library_receipt, package_sources):
                     with tempfile.TemporaryDirectory(dir=lanes.work) as folder:
                         proof(lanes.kova, Path(folder))
                 receipts(lanes)

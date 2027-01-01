@@ -187,6 +187,9 @@ pub enum BatchResult {
 // One counter for all the batches in a single build. `dir` is absolute and private to the build; no
 // compile or link writes into a source tree.
 pub struct Objects {
+    // A batch beside other work gets only the remaining places, including its caller.
+    pub limit: usize = usize.MAX,
+    first: ?Window = null,
     pub dir: String,
     pub env: List<String>,
     settings: ?List<String> = null,
@@ -295,6 +298,9 @@ pub fn (batch: Objects).compile_env(words: mut []String, io: std::Io) ?List<Stri
 }
 
 pub fn (batch: mut Objects)->begin_cache(flags: Flags, io: std::Io) {
+    if batch.first != null {
+        return
+    }
     // Only the NDK driver we selected ourselves, never an arbitrary CC. Like Apple's driver it
     // compiles by preprocessed text, not a trace of the host system tools.
     let by_text: bool = flags.android != null || host::running_target().os == target::Os.Macos
@@ -424,6 +430,20 @@ struct ObjectPlan {
     cause: ?CompileError = null,
 }
 
+struct Window {
+    plans: List<ObjectPlan>,
+    failed: ?CompileError,
+}
+
+// Run only the first window ahead of time. Don't publish objects until the Kova image succeeds:
+// later windows can see those publications, so they too must wait for the ordinary slots call.
+pub fn (batch: mut Objects)->start_package(flags: Flags, sources: []SourceJob, io: std::Io) {
+    batch->begin_cache(flags, io)
+    let words: List<String> = flags.object_words(Flavor.Package)
+    batch.first = batch->run_window(words, sources[..<math::min(WINDOW, sources.len())], io)
+    batch.limit = usize.MAX
+}
+
 // A rejected source is a result, not a task failure. Publish in source order.
 pub fn (batch: mut Objects)->slots(
     prefix: []String,
@@ -443,6 +463,15 @@ pub fn (batch: mut Objects)->slots(
     }
 }
 
+// Before the Kova plan succeeds, never run an arbitrary tool or request shared side outputs.
+pub fn (batch: Objects).can_start_early(flags: Flags, io: std::Io) bool {
+    if !batch.independent_commands() || !cacheable_environment(batch.env) || flags.cc.len() != 1 {
+        return false
+    }
+    let exe: ?String = host::find_program(batch.env, flags.cc[0], io)
+    return exe != null && trusted_driver(exe, io)
+}
+
 // Extra CC arguments may request shared side outputs (e.g. -save-temps). A plain driver need not be
 // one we can observe to get independent outputs.
 fn (batch: Objects).independent_commands() bool {
@@ -460,6 +489,19 @@ fn (batch: mut Objects)->window(
     results: mut List<CompileResult>,
     io: std::Io,
 ) !CompileError {
+    var window: Window = (
+        mem::replace(mut batch.first, null) ?? batch->run_window(prefix, sources, io)
+    )
+    for i, plan in mut window.plans {
+        batch.evidence->append_proof(plan.proof)
+        results->push(try batch->finish_object(sources[i], mut plan, io))
+    }
+    if window.failed != null {
+        return window.failed
+    }
+}
+
+fn (batch: mut Objects)->run_window(prefix: []String, sources: []SourceJob, io: std::Io) Window {
     var plans = List<ObjectPlan>.new()
     var misses: usize = 0
     var failed: ?CompileError = null
@@ -482,7 +524,7 @@ fn (batch: mut Objects)->window(
     var workers: usize = 1
     if misses > 1 && batch.independent_commands() {
         let cpu = io.cpu()
-        workers = host::tool_workers(cpu)
+        workers = math::min(batch.limit, host::tool_workers(cpu))
     }
     if workers > 1 {
         // Each failure can stop only the suffix after it. Earlier jobs must finish: one may have
@@ -508,13 +550,7 @@ fn (batch: mut Objects)->window(
             }
         }
     }
-    for i, plan in mut plans {
-        batch.evidence->append_proof(plan.proof)
-        results->push(try batch->finish_object(sources[i], mut plan, io))
-    }
-    if failed != null {
-        return failed
-    }
+    return Window{ plans: own plans, failed: failed }
 }
 
 fn (batch: mut Objects)->prepare(
