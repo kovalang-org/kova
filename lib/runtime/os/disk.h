@@ -48,12 +48,14 @@ static uint8_t kova_disk_until(struct kova_disk_owned *job, const struct kova_st
     job->lock = lock;
     job->stop = stop;
     job->done = false; // A completed job can be submitted again.
+    // A direct helper needs this lock to check the stop. Start it unlocked:
+    // thread start publishes the job, and done records even a completion
+    // before we subscribe. Only the epoll queue needs the lock at submission.
+    if (lock == &threads) kova_thread_go(kova_disk_thread, job, at);
     kova_word_lock_take(lock);
 #ifdef KOVA_INTERNAL_IO_EPOLL
     if (lock == &kova_native.lock) dispatched = kova_io_submit(&entry, at) == 0;
-    else
 #endif
-        kova_thread_go(kova_disk_thread, job, at);
     int stopped;
     while ((stopped = kova_stop_reason(stop)) == 0 && !job->done)
         kova_park_notified(lock, &job->waiter, stop, at);

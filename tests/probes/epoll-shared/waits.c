@@ -400,8 +400,41 @@ static bool native_subscribed(struct kova_chan *c) {
     kova_word_lock_take(&c->lock);
     for (struct kova_subscription *p = c->parked; p != NULL; p = p->next)
         if (p->waiter->owner == NULL) found = true;
+    for (struct kova_chan_waiter *p = c->ready.first; p != NULL; p = p->next)
+        if (p->parked->owner == NULL) found = true;
     kova_word_lock_drop(&c->lock);
     return found;
+}
+
+// All three waits are on this worker, so none can retry until we yield.
+static void buffered_handoff(void) {
+    struct channel c = {.state = kova_os_chan_new(1, site)};
+    c.state->queued = true; // Exercise single-CPU handoff on any host.
+    struct kova_stop cancel = {.until = UINT64_MAX};
+    struct channel_call a = {.ch = &c, .stop = &cancel}, b = {.ch = &c}, d = {.ch = &c};
+    struct channel_call data = {.ch = &c, .value = 7};
+    struct kova_group g;
+    root_open(&g);
+    spawn(&g, receive_value, &a);
+    kova_io_after_accept(site);
+    spawn(&g, receive_value, &b);
+    kova_io_after_accept(site);
+    spawn(&g, receive_value, &d);
+    kova_io_after_accept(site);
+    struct kova_chan_queue *q = &c.state->ready;
+    struct kova_chan_waiter *second = q->first->next;
+    assert(second != NULL && second != q->last);
+    send_value(&data);
+    assert(q->first->parked->notified);
+    assert(!second->parked->notified);
+    kova_stop_cancel(&cancel, KOVA_CANCELLED, NULL);
+    kova_io_after_accept(site);
+    assert(a.outcome == -1 && q->notified && q->first == second);
+    assert(!kova_os_chan_drop(c.state, true, site));
+    kova_group_end(&g);
+    assert(a.outcome == -1 && ((b.outcome == 7 && d.outcome == -1) || (d.outcome == 7 && b.outcome == -1)));
+    assert(kova_os_chan_drop(c.state, false, site));
+    kova_os_chan_free(c.state, site);
 }
 
 static void mixed_channel(void) {
@@ -415,7 +448,7 @@ static void mixed_channel(void) {
     root_open(&g);
     spawn(&g, receive_value, &stopped);
     kova_io_after_accept(site);
-    assert(c.state->parked != NULL && stopped.outcome == 0);
+    assert((c.state->parked || c.state->ready.first) && stopped.outcome == 0);
     pthread_t thread;
     assert(pthread_create(&thread, NULL, native_receive, &got) == 0);
     while (!native_subscribed(c.state)) sched_yield();
@@ -432,7 +465,7 @@ static void mixed_channel(void) {
     stopped.outcome = 0;
     spawn(&g, receive_value, &stopped);
     kova_io_after_accept(site);
-    assert(c.state->parked != NULL && stopped.outcome == 0);
+    assert((c.state->parked || c.state->ready.first) && stopped.outcome == 0);
     kova_stop_cancel(&cancel, KOVA_CANCELLED, NULL);
     spawn(&g, send_value, &data);
     kova_io_after_accept(site);
@@ -442,10 +475,10 @@ static void mixed_channel(void) {
     assert(got.outcome == 7 && c.slot == 0);
     spawn(&g, receive_value, &closed);
     kova_io_after_accept(site);
-    assert(c.state->parked != NULL && closed.outcome == 0);
+    assert((c.state->parked || c.state->ready.first) && closed.outcome == 0);
     assert(!kova_os_chan_drop(c.state, true, site));
     kova_group_end(&g);
-    assert(closed.outcome == -1 && c.state->parked == NULL);
+    assert(closed.outcome == -1 && !c.state->parked && !c.state->ready.first);
     assert(kova_os_chan_drop(c.state, false, site));
     kova_os_chan_free(c.state, site);
 }
@@ -860,6 +893,7 @@ int main(void) {
     local_handoff();
     handoff();
     close_rendezvous();
+    buffered_handoff();
     mixed_channel();
     mutex_progress();
     native_roots();

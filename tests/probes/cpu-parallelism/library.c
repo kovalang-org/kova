@@ -15,7 +15,11 @@ static void narrow(const struct narrowed *n) {
 }
 
 static size_t parallelism(void) {
-    return kova_os_cpu_parallelism(NULL, "CPU parallelism probe");
+    const size_t n = kova_os_cpu_parallelism(NULL, "CPU parallelism probe");
+    struct kova_chan *c = kova_os_chan_new(1, "buffered channel");
+    assert(c->queued == (n == 1));
+    kova_os_chan_free(c, "buffered channel");
+    return n;
 }
 
 static void worker(void *arg) {

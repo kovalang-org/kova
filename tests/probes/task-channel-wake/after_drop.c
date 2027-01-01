@@ -51,6 +51,10 @@ static size_t subscribers(struct kova_chan *c) {
     for (struct kova_subscription *s = c->parked; s != NULL; s = s->next) {
         if (s->waiter != NULL && __atomic_load_n(&s->waiter->note, __ATOMIC_RELAXED) == KOVA_NOTE_PARKED) n++;
     }
+    struct kova_chan_queue *q = c->count == 0 ? &c->ready : &c->space;
+    for (struct kova_chan_waiter *s = q->first; s != NULL; s = s->next) {
+        if (s->parked != NULL && __atomic_load_n(&s->parked->note, __ATOMIC_RELAXED) == KOVA_NOTE_PARKED) n++;
+    }
     kova_word_lock_drop(&c->lock);
     return n;
 }
