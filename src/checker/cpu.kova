@@ -12,21 +12,33 @@ fn feature_signature(
     scope: tables::FileScope,
     types: tables::TypeStore,
     diags: mut diag::DiagnosticList,
+    known_fn: checked::StdFn,
 ) u8 {
+    let instruction: u8 = known_fn.instruction_feature()
+    if instruction != 0 {
+        return instruction
+    }
     var required: u8 = 0
     for mark in f.marks {
         if mark.name.text(src) != "cpu" {
             continue
         }
-        let feature: target::Feature = target::popcnt()
         for arg in mark.args {
             let prefix: String = arg.name.text(src)
             let module: ?u32 = scope.type_module(types, prefix)
-            if (
-                module == null
-                || !scope.imported(module)
-                || module != types.find_module(feature.module)
-            ) {
+            let name: String = arg.text ?? ""
+            var bit: u8 = 0
+            var known = false
+            for id in target::FEATURES {
+                let row: target::Feature = target::feature(id)
+                if module != null && module == types.find_module(row.module) {
+                    known = true
+                    if row.name == name {
+                        bit = row.bit
+                    }
+                }
+            }
+            if module == null || !scope.imported(module) || !known {
                 diags->add(
                     src,
                     arg.name.start,
@@ -34,24 +46,24 @@ fn feature_signature(
                     "`${prefix}` must name an imported CPU module",
                     "import `std::cpu::x86_64` and write `#cpu(x86_64::popcnt)`",
                 )
-            } else if arg.text != feature.name {
+            } else if bit == 0 {
                 diags->add(
                     src,
                     arg.name.start,
                     "cpu-feature",
                     "unknown CPU feature `${prefix}::${arg.text ?? ""}`",
-                    "the only one is `popcnt`: write `#cpu(${prefix}::popcnt)` and test `${prefix}::has_popcnt()`",
+                    "choose `popcnt` or `pclmul`: write `#cpu(${prefix}::popcnt)` and test `${prefix}::has_popcnt()`",
                 )
-            } else if (required & feature.bit) != 0 {
+            } else if (required & bit) != 0 {
                 diags->add(
                     src,
                     arg.name.start,
                     "cpu-feature",
-                    "`${prefix}::popcnt` is already listed",
+                    "`${prefix}::${name}` is already listed",
                     "list each feature only once",
                 )
             } else {
-                required |= feature.bit
+                required |= bit
             }
         }
     }
@@ -87,21 +99,59 @@ fn (s: mut Walk)->feature_error(
     f: tables::Callee,
     direct: bool,
 ) checked::Type {
-    if direct {
+    let instruction: bool = f.known.instruction_feature() != 0
+    var names: String = ""
+    var tests: String = ""
+    var close: String = ""
+    for id in target::FEATURES {
+        let row: target::Feature = target::feature(id)
+        if (f.cpu & row.bit) == 0 || (direct && !instruction && (s.cpu_grants & row.bit) != 0) {
+            continue
+        }
+        if names != "" {
+            names->append(", ")
+            if direct {
+                tests->append("() { if ")
+            } else {
+                tests->append("()` and `")
+            }
+            close->append(" }")
+        }
+        let module: String = tables::last_name(row.module)
+        names->append("${module}::${row.name}")
+        tests->append("${module}::has_${row.name}")
+    }
+    if direct && instruction {
         s.reports->add(
             src,
             at,
             "cpu-call",
-            "`${f.short}` needs `x86_64::popcnt`",
-            "call it inside `if x86_64::has_popcnt() { ... }`, with nothing else in the test, or mark the caller `#cpu(x86_64::popcnt)`; a saved result or an earlier `return` does not count",
+            "`${f.short}` needs a function marked `#cpu(${names})`",
+            "move the operation into a marked helper and call it inside `if ${tests}() { ... }${close}`",
+        )
+    } else if direct {
+        s.reports->add(
+            src,
+            at,
+            "cpu-call",
+            "`${f.short}` needs `${names}`",
+            "call it inside `if ${tests}() { ... }${close}`, with nothing else in the test, or mark the caller `#cpu(${names})`; a saved result or an earlier `return` does not count",
+        )
+    } else if instruction {
+        s.reports->add(
+            src,
+            at,
+            "cpu-call",
+            "`${f.short}` is an instruction, so it can only be called directly, not passed, stored or spawned",
+            "pass an unmarked wrapper that tests `${tests}()` and calls a helper marked `#cpu(${names})` instead",
         )
     } else {
         s.reports->add(
             src,
             at,
             "cpu-call",
-            "`${f.short}` needs `x86_64::popcnt`, so it can only be called directly, not passed, stored or spawned",
-            "use an unmarked function that tests `x86_64::has_popcnt()` and calls `${f.short}` instead",
+            "`${f.short}` needs `${names}`, so it can only be called directly, not passed, stored or spawned",
+            "use an unmarked function that tests `${tests}()` and calls `${f.short}` instead",
         )
     }
     s->reported()
