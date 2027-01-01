@@ -2591,11 +2591,29 @@ def shell_receipt(kova, root):
             assert 'new C shell' in placed, placed
             for patch in patches:
                 assert 'kept C shell' in patch, patch
+            # Explicit system Clang is still eligible, but changing its command invalidates the link.
+            env.update(CC='clang', XDG_CACHE_HOME=str(root / 'explicit'))
+            assert 'new C shell' in pair(text, 10)
+            assert 'kept C shell' in pair(line, 11)
+            assert 'new C shell' in pair(boundary, 28)
+            pair(text, 10)
+            other = root / 'other'
+            other.mkdir()
+            env['CC'] = f'{shutil.which("clang")} -L{other} -L{root}'
+            changed = pair(text.replace('return 4', 'return 7'), 13)
+            assert 'new C shell' in changed and 'kept C shell' not in changed, changed
+            assert 'kept C shell' in pair(text.replace('return 4', 'return 8'), 14)
+            # Same command, but the first -L now supplies the archive.
+            (root / 'replacement.c').write_text('unsigned char first(void) { return 20; }\n')
+            subprocess.run(['clang', '-fPIC', '-c', 'replacement.c'], cwd=root, check=True)
+            subprocess.run(['ar', 'rcs', other / 'libmembers.a', 'replacement.o'], cwd=root, check=True)
+            changed = pair(text.replace('return 4', 'return 9'), 21)
+            assert 'new C shell' in changed and 'kept C shell' not in changed, changed
+            del env['CC']
+            env['XDG_CACHE_HOME'] = str(root / 'cache')
             # A script found before the archive is a new link, not a reusable image.
             # A prior image must not stand in for it, even on a second edit.
             script = root / 'libmembers.so'
-            (root / 'replacement.c').write_text('unsigned char first(void) { return 20; }\n')
-            subprocess.run(['clang', '-fPIC', '-c', 'replacement.c'], cwd=root, check=True)
             script.write_text('INPUT ( replacement.o )\n')
             for n in (6, 7):
                 changed = pair(text.replace('return 4', f'return {n}'), 21)

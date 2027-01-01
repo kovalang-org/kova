@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import shlex
+import shutil
 import sys
 
 from bootstrap import seed
@@ -49,6 +50,9 @@ def compiler_env(root, host, prefix=None, env=None):
     carries a reader."""
     reader = verified(root, host)
     env = env or {}
+    # Match the development driver's preference without lowering the pinned archive's priority.
+    if host == 'linux-x86_64' and 'CC' not in env and shutil.which('clang', path=env.get('PATH')):
+        env = env | {'CC': 'clang'}
     return {'CC': driver(env, reader),
             'CPATH': os.pathsep.join(filter(None, (str(reader), env.get('CPATH'))))}
 

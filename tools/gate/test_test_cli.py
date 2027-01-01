@@ -106,7 +106,12 @@ class Routing(unittest.TestCase):
                 shutil.copyfile(source / name, reader / name)
             # The compiler's `c.h` includes the header's source, which must be the pinned one.
             self.assertEqual((t.ROOT / 'src/c_table/kova_cread.h').read_bytes(), (source / 'kova_cread.h').read_bytes())
-            env = load()
+            with patch.object(shutil, 'which', return_value='/usr/bin/clang'):
+                driver = 'clang' if host == 'linux-x86_64' else 'cc'
+                self.assertEqual(load()['CC'], f'{driver} -L{reader}')
+                self.assertEqual(load(env={'CC': 'cc', 'LIBRARY_PATH': '/other'})['CC'], f'cc -L{reader}')
+            with patch.object(shutil, 'which', return_value=None):
+                env = load()
             self.assertEqual(env['CPATH'], str(reader))
             self.assertEqual(env['CC'], f'cc -L{reader}')
             self.assertEqual(t.cread.release_env(root, host), env)
@@ -403,7 +408,7 @@ class Fast(unittest.TestCase):
 
     def test_tool_linker_override_and_visible_fallback(self):
         t.seed_build.seed.report_fallback.cache_clear()
-        with (TemporaryDirectory() as tmp, patch.dict('os.environ', PATH=tmp, KOVA_TOOL_LINKER_DIR=''),
+        with (TemporaryDirectory() as tmp, patch.dict('os.environ', PATH=tmp, CC='cc', KOVA_TOOL_LINKER_DIR=''),
               patch.object(sys, 'platform', 'linux')):
             with redirect_stderr(io.StringIO()) as log:
                 original = t.package_environment(t.ROOT)

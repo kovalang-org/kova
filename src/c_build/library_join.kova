@@ -34,6 +34,36 @@ pub fn elf_shared(
     return words
 }
 
+// Select the corresponding code order even on a clean build. Leave other explicit commands alone.
+pub fn shell_driver(env: []String, io: std::Io) bool {
+    let cc: List<String> = host::configured_cc(env)
+    if cc.len() == 0 {
+        return true
+    }
+    let flags = Flags{ cc: own cc, release: false, .. }
+    return flags.job_tools(env, true, io) != null
+}
+
+// The PIE probe includes the driver's options. The object-only join probes C_JOIN alone.
+fn (flags: Flags).job_tools(env: []String, pie: bool, io: std::Io) ?List<String> {
+    if flags.cc.len() == 0 || flags.machine.len() != 0 {
+        return null
+    }
+    if !pie && (flags.cc != ["clang"] || host::env_value(env, "CC") != null) {
+        return null
+    }
+    for word in flags.cc[1..] {
+        if !word.starts_with("-L/") {
+            return null
+        }
+    }
+    let exe: ?String = host::find_program(env, flags.cc[0], io)
+    if exe == null || !host::system_clang(exe, io) {
+        return null
+    }
+    return host::system_tools(exe, env, false, io)
+}
+
 // A bare `ld -r` need not give the same bytes: Clang can add a build ID. Ask once, accepting only
 // the system linker and a plain object-only join.
 fn (e: mut Evidence)->link_job(
@@ -44,25 +74,15 @@ fn (e: mut Evidence)->link_job(
     pie: bool,
     io: std::Io,
 ) ?List<String> {
-    if (
-        cache == null
-        || host::running_target() != target::LINUX_X86_64
-        || flags.cc != ["clang"]
-        || flags.machine.len() != 0
-        || host::env_value(env, "CC") != null
-    ) {
+    if cache == null || host::running_target() != target::LINUX_X86_64 {
         return null
     }
-    let exe: ?String = host::find_program(env, "clang", io)
-    if exe == null || !trusted_driver(exe, io) {
-        return null
-    }
-    let tools: ?List<String> = host::system_tools(exe, env, false, io)
+    let tools: ?List<String> = flags.job_tools(env, pie, io)
     let root: String!std::IoError = fs::cwd(io)
     if tools == null || root.error != null {
         return null
     }
-    var argv = List<String>.from([exe.clone(), "-###"])
+    var argv = List<String>.from([tools[0].clone(), "-###"])
     target::append_c_flags(mut argv, options)
     argv->append(["-o", "/dev/null", "/dev/null"])
     if pie {
