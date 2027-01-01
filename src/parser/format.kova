@@ -1,7 +1,5 @@
-//! The formatter builds a document from the syntax tree, tokens and comments, and prints it in 100
-//! columns. Blank lines between statements and the words of comments are the writer's. The tree
-//! gives the structure; taking one token at a time keeps comments in order.
-
+//! Format directly from syntax, tokens and comments. A declaration is measured as it is written;
+//! only one that needs a break visits the same rules again, with group widths known.
 import std
 import std::mem
 import kova_compiler::host
@@ -57,14 +55,18 @@ pub fn layout_replacement(text: String, indent: u32, std_source: bool) ?String {
     }
     mem::swap(mut p.tokens, mut lexed.tokens)
     var f = Formatter.init(own p.src, own lexed)
-    let d: Doc!FormatError = f->stmt(p.arena, s)
-    if d.error != null || f.next().tag != Tag.Eof || f.ci != f.lexed.comments.len() {
-        return null
+    f.p = doc::Printer.new(WIDTH, indent)
+    let mark: PrintMark = f.print_mark()
+    for {
+        let d: !FormatError = f->stmt(p.arena, s)
+        if d.error != null || f.next().tag != Tag.Eof || f.ci != f.lexed.comments.len() {
+            return null
+        }
+        if !f->again(mark) {
+            break
+        }
     }
-    var printer = doc::Printer.new(WIDTH, indent)
-    let root: doc::Doc = f.docs->save(Layout.FromLine, [d])
-    printer->write(f.docs, f.src.text, root)
-    let shown = String.from(own printer.out)
+    let shown = String.from(own f.p.out)
     return shown[usize(indent)..].clone()
 }
 
@@ -161,14 +163,13 @@ pub enum FormatError implements std::Error {
 pub fn format(src: mut diag::Source, file: ast::File) String!FormatError {
     var lexed: lexer::Lexed = lexer::tokenize(src.text)
     var workspace = FormatWorkspace.new()
-    try workspace->print(mut src, file, mut lexed)
-    return String.from(own workspace.printer.out)
+    try workspace->print(mut src, file, mut lexed, false)
+    return String.from(own workspace.formatter.p.out)
 }
 
 // Work buffers for checked formatting and the guard's second pass.
 pub struct FormatWorkspace {
     formatter: Formatter,
-    printer: doc::Printer,
 }
 
 pub fn FormatWorkspace.new() FormatWorkspace {
@@ -176,10 +177,9 @@ pub fn FormatWorkspace.new() FormatWorkspace {
         formatter: Formatter{
             src: diag::Source.empty(),
             lexed: lexer::Lexed.empty(),
-            docs: doc::Arena.new(),
+            p: doc::Printer.new(WIDTH, 0),
             ..
         },
-        printer: doc::Printer.new(WIDTH, 0),
     }
 }
 
@@ -187,13 +187,21 @@ fn (w: mut FormatWorkspace)->print(
     src: mut diag::Source,
     file: ast::File,
     lexed: mut lexer::Lexed,
+    check: bool,
 ) !FormatError {
     mem::swap(mut w.formatter.src, mut src)
     mem::swap(mut w.formatter.lexed, mut lexed)
     w.formatter->reset()
-    w.printer->clear()
-    w.printer.out->reserve(w.formatter.src.text.len())
-    let result: !FormatError = w.formatter->print_file(file, mut w.printer)
+    w.formatter.p->clear()
+    if check {
+        w.formatter.p->check()
+    } else {
+        w.formatter.p.out->reserve(w.formatter.src.text.len())
+    }
+    let result: !FormatError = w.formatter->print_file(file)
+    if w.formatter.p.out.len() != 0 || w.formatter.p.size() != w.formatter.src.text.len() {
+        w.formatter.p->materialize(w.formatter.src.text)
+    }
     let complete: bool = w.formatter.next().tag == Tag.Eof
     mem::swap(mut w.formatter.src, mut src)
     mem::swap(mut w.formatter.lexed, mut lexed)
@@ -203,7 +211,10 @@ fn (w: mut FormatWorkspace)->print(
 }
 
 fn (w: FormatWorkspace).matches(text: String) bool {
-    let output: String = String.over(w.printer.out)
+    if w.formatter.p.size() == text.len() && w.formatter.p.out.len() == 0 {
+        return true
+    }
+    let output: String = String.over(w.formatter.p.out)
     return output == text
 }
 
@@ -216,8 +227,7 @@ enum Gap {
 struct Formatter {
     src: diag::Source,
     lexed: lexer::Lexed,
-    docs: doc::Arena,
-    staging: List<List<Doc>> = List<List<Doc>>.new(),
+    p: doc::Printer,
     ti: usize = 0,
     first: usize = 0,
     ci: usize = 0,
@@ -226,12 +236,8 @@ struct Formatter {
     flat_members: bool = false,
 }
 
-type Doc = doc::Doc
-
-type Layout = doc::Layout
-
 fn Formatter.init(src: own diag::Source, lexed: own lexer::Lexed) Formatter {
-    var f = Formatter{ src: own src, lexed: own lexed, docs: doc::Arena.new(), .. }
+    var f = Formatter{ src: own src, lexed: own lexed, p: doc::Printer.new(WIDTH, 0), .. }
     f->reset()
     return f
 }
@@ -242,31 +248,8 @@ fn (f: mut Formatter)->reset() {
     f.last_end = 0
     f.in_header = false
     f.flat_members = false
-    f.docs->clear()
     f->skip_newlines()
     f.first = f.ti
-}
-
-fn (f: mut Formatter)->stage() List<Doc> {
-    let out: ?List<Doc> = f.staging->pop()
-    if out == null {
-        return List<Doc>.new()
-    }
-    return out
-}
-
-fn (f: mut Formatter)->recycle(out: own List<Doc>) {
-    var list: List<Doc> = own out
-    if f.staging.len() < 64 && list.len() <= 4096 {
-        list->clear()
-        f.staging->push(own list)
-    }
-}
-
-fn (f: mut Formatter)->save_stage(layout: Layout, out: own List<Doc>) Doc {
-    let saved: Doc = f.docs->save(layout, out)
-    f->recycle(own out)
-    return saved
 }
 
 fn (f: Formatter).next() Token {
@@ -304,57 +287,8 @@ fn (f: mut Formatter)->finish_skipped_closers(count: usize) {
     }
 }
 
-fn (f: mut Formatter)->list(docs: own List<Doc>) Doc {
-    let result: Doc = f->concat(docs)
-    f->recycle(own docs)
-    return result
-}
-
-fn (f: mut Formatter)->concat(docs: []Doc) Doc {
-    if docs.len() == 0 {
-        return Doc.empty()
-    }
-    if docs.len() == 1 {
-        return docs[0]
-    }
-    let first: Doc = docs[0]
-    match first {
-        Doc.Source => {
-            let end: ?u32 = f.source_end(first.end, docs[1..])
-            if end != null {
-                return Doc.Source{ start: first.start, end: end }
-            }
-        }
-        _ => {}
-    }
-    return f.docs->save(Layout.List, docs)
-}
-
-// A fixed run already present in the source needs only one node, both for fitting and printing.
-fn (f: Formatter).source_end(start: u32, rest: []Doc) ?u32 {
-    var end: u32 = start
-    for d in rest {
-        match d {
-            Doc.Source => {
-                if d.start != end {
-                    return null
-                }
-                end = d.end
-            }
-            Doc.Byte => {
-                if f.src.text.get(usize(end)) != d.value {
-                    return null
-                }
-                end += 1
-            }
-            _ => return null
-        }
-    }
-    return end
-}
-
 // Takes a comment, with the lines right below it if it has a line of its own.
-fn (f: mut Formatter)->comment_doc(c: lexer::Comment) Doc {
+fn (f: mut Formatter)->write_comment(c: lexer::Comment) {
     let own_line: bool = f.newline_before(c.start)
     f.last_end = c.end
     f.ci += 1
@@ -367,11 +301,11 @@ fn (f: mut Formatter)->comment_doc(c: lexer::Comment) Doc {
             f.last_end = below.end
             f.ci += 1
         }
-        return Doc.Prose{ start: c.start, end: f.last_end }
-    }
-    return Doc.Comment{
-        start: c.start,
-        end: c.start + u32(trim_comment(f.src.text[usize(c.start)..<usize(c.end)]).len()),
+        f.p->materialize(f.src.text)
+        f.p->comment(f.src.text[usize(c.start)..<usize(f.last_end)], true)
+    } else {
+        f.p->materialize(f.src.text)
+        f.p->comment(trim_comment(f.src.text[usize(c.start)..<usize(c.end)]), false)
     }
 }
 
@@ -400,22 +334,22 @@ fn trim_comment(text: String) String in text {
     return text[0..<end]
 }
 
-fn (f: mut Formatter)->pending(out: mut List<Doc>) {
-    f->pending_before(mut out, f.next().start)
+fn (f: mut Formatter)->pending() {
+    f->pending_before(f.next().start)
 }
 
-fn (f: mut Formatter)->pending_before(out: mut List<Doc>, start: u32) {
+fn (f: mut Formatter)->pending_before(start: u32) {
     for f.has_pending(start) {
         let c: lexer::Comment = f.lexed.comments[f.ci]
         if f.newline_before(c.start) {
             // A blank line between runs keeps them separate on the next pass too.
             if f.ci > 0 && f.lexed.comments[f.ci - 1].end == f.last_end {
-                f.line_before(mut out, c.start, Gap.Keep)
+                f->line_before(c.start, Gap.Keep)
             } else {
-                out->push(Doc.Hardline)
+                f.p->hard(f.src.text)
             }
         }
-        out->push(f->comment_doc(c))
+        f->write_comment(c)
     }
 }
 
@@ -423,10 +357,10 @@ fn (f: Formatter).has_pending(start: u32) bool {
     return f.ci < f.lexed.comments.len() && f.lexed.comments[f.ci].start < start
 }
 
-fn (f: mut Formatter)->trailing(out: mut List<Doc>) {
+fn (f: mut Formatter)->trailing() {
     if f.has_pending(f.next().start) && !f.newline_before(f.lexed.comments[f.ci].start) {
         let c: lexer::Comment = f.lexed.comments[f.ci]
-        out->push(f->comment_doc(c))
+        f->write_comment(c)
     }
 }
 
@@ -437,7 +371,11 @@ fn (f: Formatter).newline_before(offset: u32) bool {
     )
 }
 
-fn (f: mut Formatter)->take(out: mut List<Doc>, tag: Tag, print: bool) !FormatError {
+fn (f: mut Formatter)->space() {
+    f.p->put(f.src.text, ' ')
+}
+
+fn (f: mut Formatter)->take(tag: Tag, print: bool) !FormatError {
     let t: Token = f.next()
     if t.tag != tag {
         return FormatError.Mismatch
@@ -446,24 +384,24 @@ fn (f: mut Formatter)->take(out: mut List<Doc>, tag: Tag, print: bool) !FormatEr
         f->advance()
         return
     }
-    f->pending_before(mut out, t.start)
-    out->push(try f->token_doc(t))
-}
-
-fn (f: mut Formatter)->token_doc(t: Token) Doc!FormatError {
+    if f.has_pending(t.start) {
+        f->pending_before(t.start)
+    }
     f->advance()
     f.last_end = t.end
     if t.tag == Tag.String {
-        return try f->string_doc(t)
+        try f->write_string(t)
+        return
     }
-    return Doc.Source{ start: t.start, end: t.end }
+    f.p->span(f.src.text, t.start, t.end)
 }
 
-fn (f: mut Formatter)->string_doc(t: Token) Doc!FormatError {
+fn (f: mut Formatter)->write_string(t: Token) !FormatError {
     let original: String = f.src.text[usize(t.start)..<usize(t.end)]
     let raw: bool = lexer::is_raw(original)
     if !raw && !original.contains("\n") {
-        return Doc.Source{ start: t.start, end: t.end }
+        f.p->span(f.src.text, t.start, t.end)
+        return
     }
     let changed: ?String
     if raw {
@@ -482,91 +420,61 @@ fn (f: mut Formatter)->string_doc(t: Token) Doc!FormatError {
                 if layout.layout.indent == null {
                     return FormatError.Mismatch
                 }
-                let text: String
-                if changed != null {
-                    text = own changed
-                } else {
-                    text = original.clone()
-                }
-                return f.docs->fenced(
-                    doc::Fenced{
-                        text: own text,
-                        first_break: first_break,
-                        prefix: layout.layout.indent.clone(),
-                    },
-                )
+                f.p->materialize(f.src.text)
+                f.p->fenced(written, first_break, layout.layout.indent)
+                return
             }
         }
     }
-    if changed != null {
-        return f.docs->text(changed)
-    }
-    return Doc.Source{ start: t.start, end: t.end }
+    f.p->materialize(f.src.text)
+    f.p->bytes(written)
 }
 
-struct AfterColon {
-    docs: List<Doc> = List<Doc>.new(),
-    deeper: bool,
-}
-
-// Takes a `:` and the comments between it and `value`, the start of what it introduces.
-fn (f: mut Formatter)->colon(out: mut List<Doc>, value: ?u32) AfterColon!FormatError {
-    try f->take(mut out, Tag.Colon, true)
-    var rest = AfterColon{ docs: f->stage(), deeper: false }
-    f->pending_before(mut rest.docs, value ?? f.next().start)
-    rest.deeper = rest.docs.len() > 0
-    if !rest.deeper {
-        out->push(Doc.Byte{ value: ' ' })
-    }
-    return rest
-}
-
-fn (f: mut Formatter)->end_colon(out: mut List<Doc>, rest: own AfterColon) {
-    if rest.deeper {
-        out->push(f->save_stage(Layout.Indent, own rest.docs))
+// Comments between a colon and its value move the whole value one indent deeper.
+fn (f: mut Formatter)->colon(value: ?u32) u32!FormatError {
+    try f->take(Tag.Colon, true)
+    let indent: u32 = f.p.indent
+    let start: u32 = value ?? f.next().start
+    if f.has_pending(start) {
+        f.p.indent += doc::INDENT_WIDTH
+        f->pending_before(start)
     } else {
-        out->push(f->list(own rest.docs))
+        f->space()
     }
+    return indent
 }
 
-fn (f: mut Formatter)->token(tag: Tag) Doc!FormatError {
-    let t: Token = f.next()
-    if t.tag != tag {
-        return FormatError.Mismatch
-    }
-    if !f.has_pending(t.start) {
-        return try f->token_doc(t)
-    }
-    var out: List<Doc> = f->stage()
-    f->pending_before(mut out, t.start)
-    out->push(try f->token_doc(t))
-    return f->list(own out)
-}
-
-fn (f: mut Formatter)->own_line_comments(out: mut List<Doc>, before: u32, gap: Gap) Gap {
+fn (f: mut Formatter)->own_line_comments(before: u32, gap: Gap) Gap {
     var g: Gap = gap
     for f.has_pending(before) {
         let c: lexer::Comment = f.lexed.comments[f.ci]
         if f.newline_before(c.start) {
-            f.line_before(mut out, c.start, g)
+            f->line_before(c.start, g)
             g = Gap.Keep
         }
-        out->push(f->comment_doc(c))
+        f->write_comment(c)
     }
     return g
 }
 
-fn (f: Formatter).line_before(out: mut List<Doc>, start: u32, gap: Gap) {
+fn (f: mut Formatter)->line_before(start: u32, gap: Gap) {
     let blank: bool
     match gap {
         Gap.None => blank = false
         Gap.One => blank = true
-        Gap.Keep => blank = blank_line(f.src.text[usize(f.last_end)..<usize(start)])
+        Gap.Keep => blank = f.previous_blank(start)
     }
+    f.p->hard(f.src.text)
     if blank {
-        out->push(Doc.Blank)
+        f.p->blank(f.src.text)
     }
-    out->push(Doc.Hardline)
+}
+
+fn (f: Formatter).previous_blank(start: u32) bool {
+    if f.ti < 2 || f.lexed.tokens[f.ti - 2].tag != Tag.Newline {
+        return false
+    }
+    return blank_line(f.src.text[usize(f.last_end)..<usize(start)])
 }
 
 fn blank_line(text: String) bool {
@@ -588,26 +496,25 @@ fn blank_line(text: String) bool {
     return false
 }
 
-fn (f: mut Formatter)->print_file(file: ast::File, printer: mut doc::Printer) !FormatError {
-    var out: List<Doc> = f->stage()
+fn (f: mut Formatter)->print_file(file: ast::File) !FormatError {
+    f.p->start()
     var gap = Gap.None
     for _ in file.imports {
-        gap = f->own_line_comments(mut out, f.next().start, gap)
-        f.line_before(mut out, f.next().start, gap)
-        f->print_part(mut printer, mut out)
-        try f->take(mut out, Tag.KwImport, true)
-        out->push(Doc.Byte{ value: ' ' })
-        try f->take(mut out, Tag.Ident, true)
+        gap = f->own_line_comments(f.next().start, gap)
+        f->line_before(f.next().start, gap)
+        try f->take(Tag.KwImport, true)
+        f->space()
+        try f->take(Tag.Ident, true)
         for f.next().tag == Tag.ColonColon {
-            try f->take(mut out, Tag.ColonColon, true)
-            try f->take(mut out, Tag.Ident, true)
+            try f->take(Tag.ColonColon, true)
+            try f->take(Tag.Ident, true)
         }
         let t: Token = f.next()
         if t.tag == Tag.Keyword && f.src.text[usize(t.start)..<usize(t.end)] == "as" {
-            out->push(Doc.Byte{ value: ' ' })
-            try f->take(mut out, Tag.Keyword, true)
-            out->push(Doc.Byte{ value: ' ' })
-            try f->take(mut out, Tag.Ident, true)
+            f->space()
+            try f->take(Tag.Keyword, true)
+            f->space()
+            try f->take(Tag.Ident, true)
         }
         gap = Gap.None
     }
@@ -621,73 +528,89 @@ fn (f: mut Formatter)->print_file(file: ast::File, printer: mut doc::Printer) !F
         } else {
             gap = Gap.One
         }
-        gap = f->own_line_comments(mut out, f.next().start, gap)
-        f.line_before(mut out, f.next().start, gap)
-        f->print_part(mut printer, mut out)
-        match d {
-            ast::Decl.Enum => {
-                if d.value.key != null {
-                    var line: List<Doc> = f->stage()
-                    try f->wire_mark(mut line, d.value.key)
-                    out->push(f->list(own line))
-                    f->own_line_comments(mut out, f.next().start, Gap.None)
-                    out->push(Doc.Hardline)
-                }
+        gap = f->own_line_comments(f.next().start, gap)
+        f->line_before(f.next().start, gap)
+        f.p->start()
+        let mark: PrintMark = f.print_mark()
+        for {
+            try f->declaration(file, i, d)
+            if !f->again(mark) {
+                break
             }
-            _ => {}
-        }
-        for m in decl_marks(file.decls, i) {
-            out->push(try f->mark(m))
-            f->own_line_comments(mut out, f.next().start, Gap.None)
-            out->push(Doc.Hardline)
-        }
-        try f->decl_prefix(mut out, decl_public(d), foreign_side(d), is_for_js(d))
-        match d {
-            ast::Decl.Struct => {
-                out->push(
-                    try f->type_decl(
-                        file.arena,
-                        Tag.KwStruct,
-                        d.value.params,
-                        d.value.implements_,
-                        d.value.conditions,
-                        d.value.fields,
-                        Formatter.field_item,
-                    ),
-                )
-            }
-            ast::Decl.Enum => {
-                out->push(
-                    try f->type_decl(
-                        file.arena,
-                        Tag.KwEnum,
-                        d.value.params,
-                        d.value.implements_,
-                        d.value.conditions,
-                        d.value.variants,
-                        Formatter.variant_item,
-                    ),
-                )
-            }
-            ast::Decl.Interface => out->push(try f->interface_decl(d.value))
-            ast::Decl.Alias => try f->alias_decl(mut out, d.value)
-            ast::Decl.Const => out->push(try f->const_decl(file.arena, d.value))
-            ast::Decl.Func => out->push(try f->fn_decl(file.arena, d.value))
-            ast::Decl.Test => out->push(try f->test_decl(file.arena, d.value))
-            ast::Decl.Builtin => try f->builtin_decl(mut out, d.value)
         }
     }
-    f->own_line_comments(mut out, f.next().start, Gap.Keep)
-    out->push(Doc.Hardline)
-    f->print_part(mut printer, mut out)
-    f->recycle(own out)
+    f->own_line_comments(f.next().start, Gap.Keep)
+    f.p->hard(f.src.text)
 }
 
-fn (f: mut Formatter)->print_part(printer: mut doc::Printer, out: mut List<Doc>) {
-    let d: doc::Doc = f.docs->save(Layout.List, out)
-    printer->write(f.docs, f.src.text, d)
-    f.docs->clear()
-    out->clear()
+struct PrintMark {
+    ti: usize,
+    ci: usize,
+    last_end: u32,
+    output: doc::Mark,
+}
+
+fn (f: Formatter).print_mark() PrintMark {
+    return PrintMark{ ti: f.ti, ci: f.ci, last_end: f.last_end, output: f.p.mark() }
+}
+
+fn (f: mut Formatter)->again(mark: PrintMark) bool {
+    if !f.p->again(f.src.text, mark.output) {
+        return false
+    }
+    f.ti = mark.ti
+    f.ci = mark.ci
+    f.last_end = mark.last_end
+    return true
+}
+
+fn (f: mut Formatter)->declaration(file: ast::File, i: usize, d: ast::Decl) !FormatError {
+    match d {
+        ast::Decl.Enum => {
+            if d.value.key != null {
+                try f->wire_mark(d.value.key)
+                f->own_line_comments(f.next().start, Gap.None)
+                f.p->hard(f.src.text)
+            }
+        }
+        _ => {}
+    }
+    for m in decl_marks(file.decls, i) {
+        try f->mark(m)
+        f->own_line_comments(f.next().start, Gap.None)
+        f.p->hard(f.src.text)
+    }
+    try f->decl_prefix(decl_public(d), foreign_side(d), is_for_js(d))
+    match d {
+        ast::Decl.Struct => {
+            try f->type_decl(
+                file.arena,
+                Tag.KwStruct,
+                d.value.params,
+                d.value.implements_,
+                d.value.conditions,
+                d.value.fields,
+                Formatter.field_item,
+            )
+        }
+        ast::Decl.Enum => {
+            try f->type_decl(
+                file.arena,
+                Tag.KwEnum,
+                d.value.params,
+                d.value.implements_,
+                d.value.conditions,
+                d.value.variants,
+                Formatter.variant_item,
+            )
+        }
+        ast::Decl.Interface => try f->interface_decl(file.arena, d.value)
+        ast::Decl.Alias => try f->alias_decl(d.value)
+        ast::Decl.Const => try f->const_decl(file.arena, d.value)
+        ast::Decl.Func => try f->fn_decl(file.arena, d.value)
+        ast::Decl.Test => try f->test_decl(file.arena, d.value)
+        ast::Decl.Builtin => try f->builtin_decl(d.value)
+    }
 }
 
 fn decl_marks(decls: []ast::Decl, index: usize) []ast::Mark in decls {
@@ -749,79 +672,74 @@ fn is_for_js(d: ast::Decl) bool {
 }
 
 fn (f: mut Formatter)->decl_prefix(
-    out: mut List<Doc>,
     public: bool,
     foreign: ?ast::ForeignSide,
     js: bool,
 ) !FormatError {
     if public {
-        try f->word(mut out, Tag.Keyword)
+        try f->word(Tag.Keyword)
     }
     if js {
-        try f->word(mut out, Tag.Keyword)
-        try f->word(mut out, Tag.Ident)
+        try f->word(Tag.Keyword)
+        try f->word(Tag.Ident)
     }
     if foreign != null && foreign.header == ast::InHeader.Yes {
-        try f->word(mut out, Tag.Keyword)
+        try f->word(Tag.Keyword)
     }
     if foreign != null {
-        try f->word(mut out, Tag.Ident)
+        try f->word(Tag.Ident)
     }
 }
 
-fn (f: mut Formatter)->word(out: mut List<Doc>, tag: Tag) !FormatError {
-    try f->take(mut out, tag, true)
-    out->push(Doc.Byte{ value: ' ' })
+fn (f: mut Formatter)->word(tag: Tag) !FormatError {
+    try f->take(tag, true)
+    f->space()
 }
 
-fn (f: mut Formatter)->alias_decl(out: mut List<Doc>, a: ast::Alias) !FormatError {
-    try f->take(mut out, Tag.Ident, true)
-    out->push(Doc.Byte{ value: ' ' })
-    try f->take(mut out, Tag.Ident, true)
-    out->push(Doc.Byte{ value: ' ' })
-    try f->take(mut out, Tag.Equal, true)
-    out->push(Doc.Byte{ value: ' ' })
-    try f->type_name(mut out, a.target.spelling)
+fn (f: mut Formatter)->alias_decl(a: ast::Alias) !FormatError {
+    try f->take(Tag.Ident, true)
+    f->space()
+    try f->take(Tag.Ident, true)
+    f->space()
+    try f->take(Tag.Equal, true)
+    f->space()
+    try f->type_name(a.target.spelling)
 }
 
-fn (f: mut Formatter)->const_decl(a: ast::Arena, c: ast::Const) Doc!FormatError {
-    var out: List<Doc> = f->stage()
-    try f->take(mut out, Tag.Keyword, true)
-    out->push(Doc.Byte{ value: ' ' })
-    try f->take(mut out, Tag.Ident, true)
+fn (f: mut Formatter)->const_decl(a: ast::Arena, c: ast::Const) !FormatError {
+    try f->take(Tag.Keyword, true)
+    f->space()
+    try f->take(Tag.Ident, true)
     if c.type_name != null {
-        try f->take(mut out, Tag.Colon, true)
-        out->push(Doc.Byte{ value: ' ' })
-        try f->type_name(mut out, c.type_name.spelling)
+        try f->take(Tag.Colon, true)
+        f->space()
+        try f->type_name(c.type_name.spelling)
     }
-    out->push(Doc.Byte{ value: ' ' })
-    try f->take(mut out, Tag.Equal, true)
-    out->push(Doc.Byte{ value: ' ' })
-    out->push(try f->bracketed_value(a, c.value))
-    return f->list(own out)
+    f->space()
+    try f->take(Tag.Equal, true)
+    f->space()
+    try f->bracketed_value(a, c.value)
 }
 
-fn (f: mut Formatter)->test_decl(a: ast::Arena, t: ast::Test) Doc!FormatError {
-    var out: List<Doc> = f->stage()
-    try f->take(mut out, Tag.KwTest, true)
-    out->push(Doc.Byte{ value: ' ' })
-    try f->take(mut out, Tag.String, true)
-    out->push(Doc.Byte{ value: ' ' })
+fn (f: mut Formatter)->test_decl(a: ast::Arena, t: ast::Test) !FormatError {
+    try f->take(Tag.KwTest, true)
+    f->space()
+    try f->take(Tag.String, true)
+    f->space()
     if t.params.len() > 0 {
-        out->push(try f->bracket_list(a, t.params, true, Formatter.param_item))
-        out->push(Doc.Byte{ value: ' ' })
+        try f->bracket_list(a, t.params, true, Formatter.param_item)
+        f->space()
     } else if f.next().tag == Tag.Lparen {
-        try f->take(mut out, Tag.Lparen, false)
-        try f->take(mut out, Tag.Rparen, false)
+        try f->take(Tag.Lparen, false)
+        try f->take(Tag.Rparen, false)
     }
     if t.panics != null {
-        try f->take(mut out, Tag.Ident, true)
-        out->push(Doc.Byte{ value: ' ' })
-        try f->take(mut out, Tag.String, true)
-        out->push(Doc.Byte{ value: ' ' })
+        try f->take(Tag.Ident, true)
+        f->space()
+        try f->take(Tag.String, true)
+        f->space()
     }
-    out->push(try f->block(a, t.body))
-    return f->list(own out)
+    try f->block(a, t.body)
 }
 
 fn (f: mut Formatter)->type_decl<T>(
@@ -831,41 +749,37 @@ fn (f: mut Formatter)->type_decl<T>(
     impls: []ast::Path,
     conditions: []ast::Condition,
     items: []T,
-    item: fn(mut Formatter, ast::Arena, mut List<Doc>, T) !FormatError,
-) Doc!FormatError {
-    var out: List<Doc> = f->stage()
-    try f->type_head(mut out, keyword, params, impls, conditions, true)
+    item: fn(mut Formatter, ast::Arena, T) !FormatError,
+) !FormatError {
+    try f->type_head(keyword, params, impls, conditions, true)
     if impls.len() == 0 {
-        out->push(Doc.Byte{ value: ' ' })
+        f->space()
     }
-    out->push(try f->members(a, items, item))
-    return f->list(own out)
+    try f->members(a, items, item)
 }
 
 fn (f: mut Formatter)->type_head(
-    out: mut List<Doc>,
     keyword: Tag,
     params: []ast::TypeParam,
     impls: []ast::Path,
     conditions: []ast::Condition,
     brace: bool,
 ) !FormatError {
-    try f->take(mut out, keyword, true)
-    out->push(Doc.Byte{ value: ' ' })
-    try f->take(mut out, Tag.Ident, true)
-    try f->type_params(mut out, params)
-    try f->implements_list(mut out, impls, conditions, brace)
+    try f->take(keyword, true)
+    f->space()
+    try f->take(Tag.Ident, true)
+    try f->type_params(params)
+    try f->implements_list(impls, conditions, brace)
 }
 
-fn (f: mut Formatter)->builtin_decl(out: mut List<Doc>, b: ast::Builtin) !FormatError {
-    try f->take(mut out, Tag.Ident, true)
-    out->push(Doc.Byte{ value: ' ' })
-    try f->type_name(mut out, b.name.spelling)
-    try f->implements_list(mut out, b.implements_, b.conditions, false)
+fn (f: mut Formatter)->builtin_decl(b: ast::Builtin) !FormatError {
+    try f->take(Tag.Ident, true)
+    f->space()
+    try f->type_name(b.name.spelling)
+    try f->implements_list(b.implements_, b.conditions, false)
 }
 
 fn (f: mut Formatter)->implements_list(
-    out: mut List<Doc>,
     impls: []ast::Path,
     conditions: []ast::Condition,
     brace: bool,
@@ -873,317 +787,297 @@ fn (f: mut Formatter)->implements_list(
     if impls.len() == 0 {
         return
     }
-    out->push(Doc.Byte{ value: ' ' })
-    try f->take(mut out, Tag.Keyword, true)
-    var items = List<Doc>.new()
+    f->space()
+    try f->take(Tag.Keyword, true)
+    let group: doc::Group = f.p->begin(false)
+    f.p.indent += doc::INDENT_WIDTH
     for k, path in impls {
-        items->push(Doc.Line)
-        try f->path_doc(mut items, path)
+        f.p->line(f.src.text, true)
+        try f->path(path)
         for c in conditions {
             if usize(c.on) != k {
                 continue
             }
-            items->push(Doc.Byte{ value: ' ' })
+            f->space()
             let sep: Tag
             if f.next().tag == Tag.KwIf {
                 sep = Tag.KwIf
             } else {
                 sep = Tag.AmpAmp
             }
-            try f->take(mut items, sep, true)
-            items->push(Doc.Byte{ value: ' ' })
-            try f->take(mut items, Tag.Ident, true)
+            try f->take(sep, true)
+            f->space()
+            try f->take(Tag.Ident, true)
             for n, q in c.param.constraints {
                 if n == 0 {
-                    try f->take(mut items, Tag.Colon, true)
+                    try f->take(Tag.Colon, true)
                 } else {
-                    items->push(Doc.Byte{ value: ' ' })
-                    try f->take(mut items, Tag.Amp, true)
+                    f->space()
+                    try f->take(Tag.Amp, true)
                 }
-                items->push(Doc.Byte{ value: ' ' })
-                try f->path_doc(mut items, q)
+                f->space()
+                try f->path(q)
             }
         }
         if k + 1 < impls.len() {
-            try f->take(mut items, Tag.Comma, true)
-            f->trailing(mut items)
+            try f->take(Tag.Comma, true)
+            f->trailing()
         } else if f.next().tag == Tag.Comma {
-            try f->take(mut items, Tag.Comma, false)
+            try f->take(Tag.Comma, false)
         }
     }
-    items->push(Doc.IfBreak{ value: ',' })
-    var whole = List<Doc>.new()
-    whole->push(f.docs->save(Layout.Indent, items))
+    f.p->broken(',')
+    f.p.indent -= doc::INDENT_WIDTH
     if brace {
-        whole->push(Doc.Line)
+        f.p->line(f.src.text, true)
     }
-    out->push(f.docs->save(Layout.Group, whole))
+    f.p->end(group)
 }
 
 fn (f: mut Formatter)->members<T>(
     a: ast::Arena,
     items: []T,
-    item: fn(mut Formatter, ast::Arena, mut List<Doc>, T) !FormatError,
-) Doc!FormatError {
-    var out: List<Doc> = f->stage()
-    try f->take(mut out, Tag.Lbrace, true)
+    item: fn(mut Formatter, ast::Arena, T) !FormatError,
+) !FormatError {
+    let block: doc::Block = f.p->block()
+    try f->take(Tag.Lbrace, true)
     if f.flat_members {
         for k, value in items {
             if k == 0 {
-                out->push(Doc.Byte{ value: ' ' })
+                f->space()
             } else {
-                out->push(f.docs->text(", "))
+                f.p->put(f.src.text, ',')
+                f->space()
             }
-            try item(mut f, a, mut out, value)
+            try item(mut f, a, value)
             if f.next().tag == Tag.Comma {
-                try f->take(mut out, Tag.Comma, false)
+                try f->take(Tag.Comma, false)
             }
         }
         if items.len() > 0 {
-            out->push(Doc.Byte{ value: ' ' })
+            f->space()
         }
-        try f->take(mut out, Tag.Rbrace, true)
-        return f->list(own out)
+        try f->take(Tag.Rbrace, true)
+        f.p->end_block(block)
+        return
     }
-    var body: List<Doc> = f->stage()
+    f.p.indent += doc::INDENT_WIDTH
+    let ci: usize = f.ci
     var gap = Gap.None
     for value in items {
-        gap = f->own_line_comments(mut body, f.next().start, gap)
-        f.line_before(mut body, f.next().start, gap)
-        var line: List<Doc> = f->stage()
-        try item(mut f, a, mut line, value)
-        line->push(Doc.Byte{ value: ',' })
+        gap = f->own_line_comments(f.next().start, gap)
+        f->line_before(f.next().start, gap)
+        try item(mut f, a, value)
+        f.p->put(f.src.text, ',')
         if f.next().tag == Tag.Comma {
-            try f->take(mut line, Tag.Comma, false)
+            try f->take(Tag.Comma, false)
         }
-        body->push(f->list(own line))
         gap = Gap.Keep
     }
-    f->own_line_comments(mut body, f.next().start, gap)
-    if body.len() > 0 {
-        out->push(f->save_stage(Layout.Indent, own body))
-        out->push(Doc.Hardline)
+    f->own_line_comments(f.next().start, gap)
+    f.p.indent -= doc::INDENT_WIDTH
+    if items.len() > 0 || ci != f.ci {
+        f.p->hard(f.src.text)
     }
-    try f->take(mut out, Tag.Rbrace, true)
-    return f->save_stage(Layout.FromLine, own out)
+    try f->take(Tag.Rbrace, true)
+    f.p->end_block(block)
 }
 
-fn (f: mut Formatter)->field_item(
-    a: ast::Arena,
-    out: mut List<Doc>,
-    field: ast::Field,
-) !FormatError {
+fn (f: mut Formatter)->field_item(a: ast::Arena, field: ast::Field) !FormatError {
     if field.public {
-        try f->take(mut out, Tag.Keyword, true)
-        out->push(Doc.Byte{ value: ' ' })
+        try f->take(Tag.Keyword, true)
+        f->space()
     }
-    try f->take(mut out, Tag.Ident, true)
-    var rest: AfterColon = try f->colon(mut out, null)
+    try f->take(Tag.Ident, true)
+    let rest: u32 = try f->colon(null)
     if field.indirect_ {
-        try f->take(mut rest.docs, Tag.Keyword, true)
-        rest.docs->push(Doc.Byte{ value: ' ' })
+        try f->take(Tag.Keyword, true)
+        f->space()
     }
-    try f->type_name(mut rest.docs, field.type_name.spelling)
+    try f->type_name(field.type_name.spelling)
     if field.default != null {
-        rest.docs->push(Doc.Byte{ value: ' ' })
-        try f->take(mut rest.docs, Tag.Equal, true)
-        rest.docs->push(Doc.Byte{ value: ' ' })
-        rest.docs->push(try f->bracketed_value(a, field.default))
+        f->space()
+        try f->take(Tag.Equal, true)
+        f->space()
+        try f->bracketed_value(a, field.default)
     }
     if field.key != null {
-        rest.docs->push(Doc.Byte{ value: ' ' })
-        try f->wire_mark(mut rest.docs, field.key)
+        f->space()
+        try f->wire_mark(field.key)
     }
-    f->end_colon(mut out, own rest)
+    f.p.indent = rest
 }
 
-fn (f: mut Formatter)->variant_item(
-    a: ast::Arena,
-    out: mut List<Doc>,
-    variant: ast::Variant,
-) !FormatError {
-    try f->take(mut out, Tag.Ident, true)
+fn (f: mut Formatter)->variant_item(a: ast::Arena, variant: ast::Variant) !FormatError {
+    try f->take(Tag.Ident, true)
     if variant.value != null {
-        out->push(Doc.Byte{ value: ' ' })
-        try f->wire_mark(mut out, variant.value)
+        f->space()
+        try f->wire_mark(variant.value)
     }
     if variant.fields.len() == 0 {
         return
     }
-    out->push(Doc.Byte{ value: ' ' })
-    out->push(try f->members(a, variant.fields, Formatter.field_item))
+    f->space()
+    try f->members(a, variant.fields, Formatter.field_item)
 }
 
-fn (f: mut Formatter)->interface_decl(it: ast::Interface) Doc!FormatError {
-    var out: List<Doc> = f->stage()
-    try f->interface_head(mut out, it)
-    out->push(Doc.Byte{ value: ' ' })
-    try f->take(mut out, Tag.Lbrace, true)
-    var body: List<Doc> = f->stage()
+fn (f: mut Formatter)->interface_decl(a: ast::Arena, it: ast::Interface) !FormatError {
+    try f->interface_head(it)
+    f->space()
+    try f->take(Tag.Lbrace, true)
+    f.p.indent += doc::INDENT_WIDTH
+    let ci: usize = f.ci
     var gap = Gap.None
     for fun in it.fns {
-        gap = f->own_line_comments(mut body, f.next().start, gap)
-        f.line_before(mut body, f.next().start, gap)
-        var head: List<Doc> = f->stage()
-        try f->fn_head(mut head, fun)
-        body->push(f->list(own head))
+        gap = f->own_line_comments(f.next().start, gap)
+        f->line_before(f.next().start, gap)
+        try f->fn_head(a, fun)
         gap = Gap.Keep
     }
-    f->own_line_comments(mut body, f.next().start, gap)
-    if body.len() > 0 {
-        out->push(f->save_stage(Layout.Indent, own body))
-        out->push(Doc.Hardline)
+    f->own_line_comments(f.next().start, gap)
+    f.p.indent -= doc::INDENT_WIDTH
+    if it.fns.len() > 0 || ci != f.ci {
+        f.p->hard(f.src.text)
     }
-    try f->take(mut out, Tag.Rbrace, true)
-    return f->list(own out)
+    try f->take(Tag.Rbrace, true)
 }
 
-fn (f: mut Formatter)->interface_head(out: mut List<Doc>, it: ast::Interface) !FormatError {
-    try f->take(mut out, Tag.Keyword, true)
-    out->push(Doc.Byte{ value: ' ' })
-    try f->take(mut out, Tag.Ident, true)
+fn (f: mut Formatter)->interface_head(it: ast::Interface) !FormatError {
+    try f->take(Tag.Keyword, true)
+    f->space()
+    try f->take(Tag.Ident, true)
     if it.extends_.len() > 0 {
-        out->push(Doc.Byte{ value: ' ' })
-        try f->take(mut out, Tag.Keyword, true)
+        f->space()
+        try f->take(Tag.Keyword, true)
         for k, path in it.extends_ {
             if k > 0 {
-                try f->take(mut out, Tag.Comma, true)
+                try f->take(Tag.Comma, true)
             }
-            out->push(Doc.Byte{ value: ' ' })
-            try f->path_doc(mut out, path)
+            f->space()
+            try f->path(path)
         }
     }
 }
 
-fn (f: mut Formatter)->path_doc(out: mut List<Doc>, p: ast::Path) !FormatError {
-    try f->take(mut out, Tag.Ident, true)
+fn (f: mut Formatter)->path(p: ast::Path) !FormatError {
+    try f->take(Tag.Ident, true)
     for _ in 1..<p.segments {
-        try f->take(mut out, Tag.ColonColon, true)
-        try f->take(mut out, Tag.Ident, true)
+        try f->take(Tag.ColonColon, true)
+        try f->take(Tag.Ident, true)
     }
 }
 
-fn (f: mut Formatter)->fn_decl(a: ast::Arena, fun: ast::Fn) Doc!FormatError {
-    var out: List<Doc> = f->stage()
-    try f->fn_head(mut out, fun)
+fn (f: mut Formatter)->fn_decl(a: ast::Arena, fun: ast::Fn) !FormatError {
+    try f->fn_head(a, fun)
     if !fun.bodyless {
-        out->push(Doc.Byte{ value: ' ' })
-        out->push(try f->block(a, fun.body))
+        f->space()
+        try f->block(a, fun.body)
     }
-    return f->list(own out)
 }
 
-fn (f: mut Formatter)->fn_head(out: mut List<Doc>, fun: ast::Fn) !FormatError {
+fn (f: mut Formatter)->fn_head(a: ast::Arena, fun: ast::Fn) !FormatError {
     let keyword: Tag
     if fun.iterator_ {
         keyword = Tag.Keyword
     } else {
         keyword = Tag.KwFn
     }
-    try f->take(mut out, keyword, true)
-    out->push(Doc.Byte{ value: ' ' })
+    try f->take(keyword, true)
+    f->space()
     var first: usize = 0
     if fun.operator != null {
         let binary: bool = fun.operator.binary() != null
         if binary {
-            try f->take(mut out, Tag.Lparen, true)
-            out->push(try f->param(fun.params[0]))
-            try f->take(mut out, Tag.Rparen, true)
-            out->push(Doc.Byte{ value: ' ' })
+            try f->take(Tag.Lparen, true)
+            try f->param(fun.params[0])
+            try f->take(Tag.Rparen, true)
+            f->space()
             first = 1
         }
-        try f->take(mut out, fun.operator.token(), true)
+        try f->take(fun.operator.token(), true)
         if binary {
-            out->push(Doc.Byte{ value: ' ' })
+            f->space()
         }
     } else if fun.on_value {
-        try f->take(mut out, Tag.Lparen, true)
-        out->push(try f->param(fun.params[0]))
-        try f->take(mut out, Tag.Rparen, true)
+        try f->take(Tag.Lparen, true)
+        try f->param(fun.params[0])
+        try f->take(Tag.Rparen, true)
         let sep: Tag
         if fun.arrow {
             sep = Tag.Arrow
         } else {
             sep = Tag.Dot
         }
-        try f->take(mut out, sep, true)
+        try f->take(sep, true)
         first = 1
     } else if fun.owner != null {
-        try f->type_name(mut out, fun.owner.spelling)
-        try f->take(mut out, Tag.Dot, true)
+        try f->type_name(fun.owner.spelling)
+        try f->take(Tag.Dot, true)
     }
     if fun.operator == null {
-        try f->take(mut out, Tag.Ident, true)
+        try f->take(Tag.Ident, true)
     }
-    try f->type_params(mut out, fun.type_params)
-    out->push(
-        try f->bracket_list(ast::Arena.new(), fun.params[first..], true, Formatter.param_item),
-    )
+    try f->type_params(fun.type_params)
+    try f->bracket_list(a, fun.params[first..], true, Formatter.param_item)
     if fun.ret != null {
-        out->push(Doc.Byte{ value: ' ' })
-        try f->place_type(mut out, fun.ret.spelling, fun.place)
+        f->space()
+        try f->place_type(fun.ret.spelling, fun.place)
     }
     if fun.view != null {
-        out->push(Doc.Byte{ value: ' ' })
-        try f->take(mut out, Tag.KwIn, true)
-        out->push(Doc.Byte{ value: ' ' })
-        try f->take(mut out, Tag.Ident, true)
+        f->space()
+        try f->take(Tag.KwIn, true)
+        f->space()
+        try f->take(Tag.Ident, true)
     }
 }
 
-fn (f: mut Formatter)->place_type(
-    out: mut List<Doc>,
-    text: diag::Spelling,
-    place: ?ast::Place,
-) !FormatError {
+fn (f: mut Formatter)->place_type(text: diag::Spelling, place: ?ast::Place) !FormatError {
     var written: diag::Spelling = text
     if place != null {
         if place.maybe {
-            try f->take(mut out, Tag.Question, true)
+            try f->take(Tag.Question, true)
             written = text.sub(1, text.size())
         }
-        try f->take(mut out, Tag.Keyword, true)
-        out->push(Doc.Byte{ value: ' ' })
+        try f->take(Tag.Keyword, true)
+        f->space()
     }
-    try f->type_name(mut out, written)
+    try f->type_name(written)
 }
 
-fn (f: mut Formatter)->param(p: ast::Param) Doc!FormatError {
-    var out: List<Doc> = f->stage()
-    try f->take(mut out, Tag.Ident, true)
-    var rest: AfterColon = try f->colon(mut out, null)
+fn (f: mut Formatter)->param(p: ast::Param) !FormatError {
+    try f->take(Tag.Ident, true)
+    let rest: u32 = try f->colon(null)
     if p.mode != null {
-        try f->take(mut rest.docs, Tag.Keyword, true)
-        rest.docs->push(Doc.Byte{ value: ' ' })
+        try f->take(Tag.Keyword, true)
+        f->space()
     }
-    try f->type_name(mut rest.docs, p.type_name.spelling)
-    f->end_colon(mut out, own rest)
-    return f->list(own out)
+    try f->type_name(p.type_name.spelling)
+    f.p.indent = rest
 }
 
-fn (f: mut Formatter)->type_params(out: mut List<Doc>, params: []ast::TypeParam) !FormatError {
+fn (f: mut Formatter)->type_params(params: []ast::TypeParam) !FormatError {
     if params.len() == 0 {
         return
     }
-    try f->take(mut out, Tag.Less, true)
+    try f->take(Tag.Less, true)
     for k, tp in params {
         if k > 0 {
-            try f->take(mut out, Tag.Comma, true)
-            out->push(Doc.Byte{ value: ' ' })
+            try f->take(Tag.Comma, true)
+            f->space()
         }
-        try f->take(mut out, Tag.Ident, true)
+        try f->take(Tag.Ident, true)
         for n, c in tp.constraints {
             if n == 0 {
-                try f->take(mut out, Tag.Colon, true)
+                try f->take(Tag.Colon, true)
             } else {
-                out->push(Doc.Byte{ value: ' ' })
-                try f->take(mut out, Tag.Amp, true)
+                f->space()
+                try f->take(Tag.Amp, true)
             }
-            out->push(Doc.Byte{ value: ' ' })
-            try f->path_doc(mut out, c)
+            f->space()
+            try f->path(c)
         }
     }
-    try f->take(mut out, Tag.Greater, true)
+    try f->take(Tag.Greater, true)
 }
 
 enum TypeGroup {
@@ -1199,20 +1093,19 @@ fn (f: Formatter).plain_name(written: diag::Spelling) bool {
     return first.tag == Tag.Ident && written.is_source_span(first.start, first.end)
 }
 
-fn (f: mut Formatter)->type_name(out: mut List<Doc>, written: diag::Spelling) !FormatError {
+fn (f: mut Formatter)->type_name(written: diag::Spelling) !FormatError {
     if f.plain_name(written) {
-        try f->take(mut out, Tag.Ident, true)
+        try f->take(Tag.Ident, true)
         return
     }
     var at: usize = 0
-    var cur = List<Doc>.new()
-    var parents = List<List<Doc>>.new()
+    var parents = List<doc::Group>.new()
     var groups = List<TypeGroup>.new()
     for at < written.size() || groups.len() > 0 {
         let c: u8 = f.src.spelling(written).get(at) ?? 0
         let t: Token = f.next()
         if c == ' ' {
-            cur->push(Doc.Byte{ value: ' ' })
+            f->space()
             at += 1
         } else if c == '(' || t.tag == Tag.Lparen {
             var close: usize = f.ti
@@ -1228,22 +1121,22 @@ fn (f: mut Formatter)->type_name(out: mut List<Doc>, written: diag::Spelling) !F
                 order = f.type_group_order(close, f.src.spelling(written)[at..])
             }
             if order == 0 {
-                try f->take(mut cur, Tag.Lparen, true)
+                try f->take(Tag.Lparen, true)
                 groups->push(TypeGroup.Both)
                 at += 1
             } else if order < 0 {
-                cur->push(Doc.Byte{ value: '(' })
+                f.p->put(f.src.text, '(')
                 groups->push(TypeGroup.Canonical)
                 at += 1
             } else {
                 let keep: bool = f.comment_in(t.start, f.lexed.tokens[close].start)
-                try f->take(mut cur, Tag.Lparen, keep)
+                try f->take(Tag.Lparen, keep)
                 groups->push(TypeGroup.Source{ kept: keep })
                 if keep {
-                    parents->push(own cur)
-                    cur = f->stage()
-                    f->trailing(mut cur)
-                    cur->push(Doc.Softline)
+                    parents->push(f.p->begin(false))
+                    f.p.indent += doc::INDENT_WIDTH
+                    f->trailing()
+                    f.p->line(f.src.text, false)
                 }
             }
         } else if c == ')' || t.tag == Tag.Rparen {
@@ -1256,33 +1149,29 @@ fn (f: mut Formatter)->type_name(out: mut List<Doc>, written: diag::Spelling) !F
                     if c != ')' {
                         return FormatError.Mismatch
                     }
-                    try f->take(mut cur, Tag.Rparen, true)
+                    try f->take(Tag.Rparen, true)
                     at += 1
                 }
                 TypeGroup.Canonical => {
                     if c != ')' {
                         return FormatError.Mismatch
                     }
-                    cur->push(Doc.Byte{ value: ')' })
+                    f.p->put(f.src.text, ')')
                     at += 1
                 }
                 TypeGroup.Source => {
                     if group.kept {
-                        f->pending(mut cur)
-                        let close: doc::Doc = try f->token(Tag.Rparen)
-                        let inner: doc::Doc = f.docs->save(Layout.Indent, cur)
-                        let joined: doc::Doc = f.docs->save(
-                            Layout.Group,
-                            [inner, Doc.Softline, close],
-                        )
-                        let parent: ?List<doc::Doc> = parents->pop()
+                        f->pending()
+                        f.p.indent -= doc::INDENT_WIDTH
+                        f.p->line(f.src.text, false)
+                        try f->take(Tag.Rparen, true)
+                        let parent: ?doc::Group = parents->pop()
                         if parent == null {
                             return FormatError.Mismatch
                         }
-                        cur = own parent
-                        cur->push(joined)
+                        f.p->end(parent)
                     } else {
-                        try f->take(mut cur, Tag.Rparen, false)
+                        try f->take(Tag.Rparen, false)
                     }
                 }
             }
@@ -1292,14 +1181,13 @@ fn (f: mut Formatter)->type_name(out: mut List<Doc>, written: diag::Spelling) !F
             if c == 0 || len == 0 || !f.src.spelling(written)[at..].starts_with(text) {
                 return FormatError.Mismatch
             }
-            try f->take(mut cur, t.tag, true)
+            try f->take(t.tag, true)
             at += len
             if t.tag == Tag.KwFn && f.src.spelling(written).get(at) == '(' {
-                at += try f->fn_type_params(mut cur, written.sub(at, written.size()))
+                at += try f->fn_type_params(written.sub(at, written.size()))
             }
         }
     }
-    out->append(own cur)
 }
 
 fn (f: Formatter).type_group_order(close: usize, written: String) i32 {
@@ -1335,10 +1223,7 @@ fn (f: Formatter).type_group_order(close: usize, written: String) i32 {
     return 0
 }
 
-fn (f: mut Formatter)->fn_type_params(
-    out: mut List<Doc>,
-    written: diag::Spelling,
-) usize!FormatError {
+fn (f: mut Formatter)->fn_type_params(written: diag::Spelling) usize!FormatError {
     var items = List<diag::Spelling>.new()
     var start: usize = 1
     var depth: usize = 0
@@ -1349,9 +1234,7 @@ fn (f: mut Formatter)->fn_type_params(
                 items->push(written.sub(start, at))
             }
             if c == ')' {
-                out->push(
-                    try f->bracket_list(ast::Arena.new(), items, true, Formatter.fn_type_item),
-                )
+                try f->bracket_list(ast::Arena.new(), items, true, Formatter.fn_type_item)
                 return at + 1
             }
             start = at + 2
@@ -1364,25 +1247,19 @@ fn (f: mut Formatter)->fn_type_params(
     return FormatError.Mismatch
 }
 
-fn (f: mut Formatter)->fn_type_item(_: ast::Arena, text: diag::Spelling) Doc!FormatError {
-    var out: List<Doc> = f->stage()
-    try f->type_name(mut out, text)
-    return f->list(own out)
+fn (f: mut Formatter)->fn_type_item(_: ast::Arena, text: diag::Spelling) !FormatError {
+    try f->type_name(text)
 }
 
-fn (f: mut Formatter)->type_args(
-    a: ast::Arena,
-    out: mut List<Doc>,
-    args: ?ast::Ref<ast::TypeArgs>,
-) !FormatError {
+fn (f: mut Formatter)->type_args(a: ast::Arena, args: ?ast::Ref<ast::TypeArgs>) !FormatError {
     if args == null {
         return
     }
     let t: ast::TypeArgs = a.type_args.get(args)
     if t.colons {
-        try f->take(mut out, Tag.ColonColon, true)
+        try f->take(Tag.ColonColon, true)
     }
-    try f->type_name(mut out, t.text)
+    try f->type_name(t.text)
 }
 
 fn (f: Formatter).closing(open: usize) usize {
@@ -1414,57 +1291,53 @@ fn (f: Formatter).comment_in(from: u32, to: u32) bool {
     return false
 }
 
-fn (f: mut Formatter)->mark(m: ast::Mark) Doc!FormatError {
-    var out: List<Doc> = f->stage()
-    try f->take(mut out, Tag.Hash, true)
-    try f->take(mut out, Tag.Ident, true)
+fn (f: mut Formatter)->mark(m: ast::Mark) !FormatError {
+    try f->take(Tag.Hash, true)
+    try f->take(Tag.Ident, true)
     if m.parens {
-        out->push(try f->bracket_list(ast::Arena.new(), m.args, true, Formatter.mark_item))
+        try f->bracket_list(ast::Arena.new(), m.args, true, Formatter.mark_item)
     }
-    return f->list(own out)
 }
 
-fn (f: mut Formatter)->wire_mark(out: mut List<Doc>, w: ast::WireMark) !FormatError {
-    try f->take(mut out, Tag.Hash, true)
-    try f->take(mut out, Tag.Ident, true)
-    try f->take(mut out, Tag.Lparen, true)
-    try f->take(mut out, Tag.String, true)
+fn (f: mut Formatter)->wire_mark(w: ast::WireMark) !FormatError {
+    try f->take(Tag.Hash, true)
+    try f->take(Tag.Ident, true)
+    try f->take(Tag.Lparen, true)
+    try f->take(Tag.String, true)
     if w.omit_null {
-        try f->take(mut out, Tag.Comma, true)
-        out->push(Doc.Byte{ value: ' ' })
-        try f->take(mut out, Tag.Ident, true)
+        try f->take(Tag.Comma, true)
+        f->space()
+        try f->take(Tag.Ident, true)
     }
-    try f->take(mut out, Tag.Rparen, true)
+    try f->take(Tag.Rparen, true)
 }
 
-fn (f: mut Formatter)->mark_item(_: ast::Arena, arg: ast::MarkArg) Doc!FormatError {
-    var out: List<Doc> = f->stage()
-    try f->take(mut out, Tag.Ident, true)
+fn (f: mut Formatter)->mark_item(_: ast::Arena, arg: ast::MarkArg) !FormatError {
+    try f->take(Tag.Ident, true)
     if arg.text != null {
-        try f->take(mut out, Tag.Colon, true)
-        out->push(Doc.Byte{ value: ' ' })
-        try f->take(mut out, Tag.String, true)
+        try f->take(Tag.Colon, true)
+        f->space()
+        try f->take(Tag.String, true)
     }
-    return f->list(own out)
 }
 
-fn (f: mut Formatter)->param_item(_: ast::Arena, p: ast::Param) Doc!FormatError {
-    return try f->param(p)
+fn (f: mut Formatter)->param_item(_: ast::Arena, p: ast::Param) !FormatError {
+    try f->param(p)
 }
 
-fn (f: mut Formatter)->arg_item(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
-    return try f->whole_value(a, e, ValueLayout.Enclosed)
+fn (f: mut Formatter)->arg_item(a: ast::Arena, e: ast::ExprRef) !FormatError {
+    try f->whole_value(a, e, ValueLayout.Enclosed)
 }
 
-fn (f: mut Formatter)->go_short(a: ast::Arena, out: mut List<Doc>, l: ast::Local) !FormatError {
+fn (f: mut Formatter)->go_short(a: ast::Arena, l: ast::Local) !FormatError {
     if l.go == null || l.value == null {
         return FormatError.Mismatch
     }
     let g: ast::Go = a.go.get(l.go)
     let folded: bool = g.header != null && g.check != null
     if folded {
-        try f->take(mut out, Tag.KwIf, true)
-        out->push(Doc.Byte{ value: ' ' })
+        try f->take(Tag.KwIf, true)
+        f->space()
     }
     var count: usize = g.more.len()
     if !folded || (g.header != null && l.name.start != g.header.at) {
@@ -1472,72 +1345,49 @@ fn (f: mut Formatter)->go_short(a: ast::Arena, out: mut List<Doc>, l: ast::Local
     }
     for k in 0..<count {
         if k > 0 {
-            try f->take(mut out, Tag.Comma, true)
-            out->push(Doc.Byte{ value: ' ' })
+            try f->take(Tag.Comma, true)
+            f->space()
         }
-        try f->take(mut out, Tag.Ident, true)
+        try f->take(Tag.Ident, true)
     }
-    out->push(Doc.Byte{ value: ' ' })
-    try f->take(mut out, Tag.Colon, true)
-    try f->take(mut out, Tag.Equal, true)
-    out->push(Doc.Byte{ value: ' ' })
-    out->push(try f->bracketed_value(a, l.value))
+    f->space()
+    try f->take(Tag.Colon, true)
+    try f->take(Tag.Equal, true)
+    f->space()
+    try f->bracketed_value(a, l.value)
     if g.header != null {
-        try f->take(mut out, Tag.Semicolon, true)
-        out->push(Doc.Byte{ value: ' ' })
+        try f->take(Tag.Semicolon, true)
+        f->space()
     }
     let check: ?ast::GoCheck = g.check
     if check == null {
         return
     }
     if !folded {
-        out->push(Doc.Hardline)
-        try f->take(mut out, Tag.KwIf, true)
-        out->push(Doc.Byte{ value: ' ' })
+        f.p->hard(f.src.text)
+        try f->take(Tag.KwIf, true)
+        f->space()
     }
     for tag in [Tag.Ident, Tag.BangEqual, Tag.Ident] {
-        try f->take(mut out, tag, true)
-        out->push(Doc.Byte{ value: ' ' })
+        try f->take(tag, true)
+        f->space()
     }
-    var test_ = List<Doc>.new()
-    try f->take(mut test_, Tag.Lbrace, true)
-    var ret = List<Doc>.from([Doc.Hardline])
-    try f->take(mut ret, Tag.KwReturn, true)
-    ret->push(Doc.Byte{ value: ' ' })
+    let block: doc::Block = f.p->block()
+    try f->take(Tag.Lbrace, true)
+    f.p.indent += doc::INDENT_WIDTH
+    f.p->hard(f.src.text)
+    try f->take(Tag.KwReturn, true)
+    f->space()
     if check.zero != null {
-        ret->push(try f->bracketed_value(a, check.zero))
-        try f->take(mut ret, Tag.Comma, true)
-        ret->push(Doc.Byte{ value: ' ' })
+        try f->bracketed_value(a, check.zero)
+        try f->take(Tag.Comma, true)
+        f->space()
     }
-    try f->take(mut ret, Tag.Ident, true)
-    test_->push(f.docs->save(Layout.Indent, ret))
-    test_->push(Doc.Hardline)
-    try f->take(mut test_, Tag.Rbrace, true)
-    out->push(f.docs->save(Layout.FromLine, test_))
-}
-
-struct BlockFrame {
-    span: ast::Stmts,
-    at: usize = 0,
-    was: bool,
-    gap: Gap = Gap.None,
-    out: List<Doc>,
-    body: List<Doc> = List<Doc>.new(),
-}
-
-struct IfFrame {
-    branch: usize = 0,
-    out: List<Doc> = List<Doc>.new(),
-}
-
-enum BlockWork {
-    Block {
-        frame: BlockFrame,
-    },
-    If {
-        expr: ast::ExprRef,
-        frame: IfFrame,
-    },
+    try f->take(Tag.Ident, true)
+    f.p.indent -= doc::INDENT_WIDTH
+    f.p->hard(f.src.text)
+    try f->take(Tag.Rbrace, true)
+    f.p->end_block(block)
 }
 
 // Block frames can exhaust the initial stack even within the parser's nesting limit. Resume with
@@ -1553,106 +1403,41 @@ enum FormatNode {
 
 struct FormatCall {
     node: FormatNode,
-    result: ?Doc = null,
+    ok: bool = false,
 }
 
-fn (f: mut Formatter)->continue_format(a: ast::Arena, node: FormatNode) Doc!FormatError {
+fn (f: mut Formatter)->continue_format(a: ast::Arena, node: FormatNode) !FormatError {
     var call = FormatCall{ node: node, .. }
     f->launch_format(a, mut call)
-    if call.result == null {
+    if !call.ok {
         return FormatError.Mismatch
     }
-    return call.result
 }
 
 fn (f: mut Formatter)->resume_format(a: ast::Arena, call: mut FormatCall) {
     let node: FormatNode = call.node
-    let d: Doc!FormatError
+    let d: !FormatError
     match node {
         FormatNode.Block => d = f->block(a, node.stmts)
         FormatNode.Expr => d = f->expr(a, node.ref)
     }
     if d.error == null {
-        call.result = d
+        call.ok = true
     }
 }
 
-fn (f: mut Formatter)->open_block(span: ast::Stmts) BlockFrame!FormatError {
-    let was: bool = f->bracketed()
-    var out: List<Doc> = f->stage()
-    try f->take(mut out, Tag.Lbrace, true)
-    return BlockFrame{ span: span, was: was, out: own out, body: f->stage(), .. }
-}
-
-fn (f: mut Formatter)->close_block(frame: own BlockFrame) Doc!FormatError {
-    f->own_line_comments(mut frame.body, f.next().start, frame.gap)
-    if frame.body.len() > 0 {
-        frame.out->push(f->save_stage(Layout.Indent, own frame.body))
-        frame.out->push(Doc.Hardline)
-    } else {
-        f->recycle(own frame.body)
-    }
-    try f->take(mut frame.out, Tag.Rbrace, true)
-    f.in_header = frame.was
-    return f->save_stage(Layout.FromLine, own frame.out)
-}
-
-fn (f: mut Formatter)->block(a: ast::Arena, root: ast::Stmts) Doc!FormatError {
+fn (f: mut Formatter)->block(a: ast::Arena, span: ast::Stmts) !FormatError {
     if host::stack_low() {
-        return try f->continue_format(a, FormatNode.Block{ stmts: root })
+        try f->continue_format(a, FormatNode.Block{ stmts: span })
+        return
     }
-    var work = List<BlockWork>.new()
-    work->push(BlockWork.Block{ frame: try f->open_block(root) })
-    var completed: ?Doc = null
-    for let task = work->pop() {
-        match task {
-            BlockWork.Block => {
-                var frame: BlockFrame = own task.frame
-                if completed != null {
-                    frame.body->push(completed)
-                    completed = null
-                }
-                let next: ?ast::ExprRef = try f->block_next(a, mut frame)
-                if next == null {
-                    completed = try f->close_block(own frame)
-                } else {
-                    work->push(BlockWork.Block{ frame: own frame })
-                    work->push(BlockWork.If{ expr: next, frame: IfFrame{ .. } })
-                }
-            }
-            BlockWork.If => {
-                var frame: IfFrame = own task.frame
-                if completed != null {
-                    frame.out->push(completed)
-                    completed = null
-                }
-                let k: ast::ExprKind = a.expr(task.expr).kind
-                match k {
-                    ast::ExprKind.If => {
-                        let body: ?ast::Stmts = try f->if_next(a, k.value, mut frame)
-                        if body == null {
-                            completed = f->list(own frame.out)
-                        } else {
-                            work->push(BlockWork.If{ expr: task.expr, frame: own frame })
-                            work->push(BlockWork.Block{ frame: try f->open_block(body) })
-                        }
-                    }
-                    _ => return FormatError.Mismatch
-                }
-            }
-        }
-    }
-    if completed == null {
-        return FormatError.Mismatch
-    }
-    return completed
-}
-
-fn (f: mut Formatter)->block_next(a: ast::Arena, frame: mut BlockFrame) ?ast::ExprRef!FormatError {
-    let stmts: []ast::Stmt = a.stmts(frame.span)
-    for frame.at < stmts.len() {
-        let s: ast::Stmt = stmts[frame.at]
-        frame.at += 1
+    let was: bool = f->bracketed()
+    let block: doc::Block = f.p->block()
+    try f->take(Tag.Lbrace, true)
+    f.p.indent += doc::INDENT_WIDTH
+    let ci: usize = f.ci
+    var gap = Gap.None
+    for s in a.stmts(span) {
         match s {
             ast::Stmt.Local => {
                 if s.value.go != null {
@@ -1664,94 +1449,109 @@ fn (f: mut Formatter)->block_next(a: ast::Arena, frame: mut BlockFrame) ?ast::Ex
             }
             _ => {}
         }
-        frame.gap = f->own_line_comments(mut frame.body, f.next().start, frame.gap)
-        f.line_before(mut frame.body, f.next().start, frame.gap)
-        frame.gap = Gap.Keep
-        match s {
-            ast::Stmt.Expr => {
-                match a.expr(s.value).kind {
-                    ast::ExprKind.If => return s.value
-                    _ => {}
-                }
+        gap = f->own_line_comments(f.next().start, gap)
+        f->line_before(f.next().start, gap)
+        gap = Gap.Keep
+        let mark: PrintMark = f.print_mark()
+        for {
+            try f->stmt(a, s)
+            if !f->again(mark) {
+                break
             }
-            _ => {}
         }
-        frame.body->push(try f->stmt(a, s))
     }
-    return null
+    f->own_line_comments(f.next().start, gap)
+    f.p.indent -= doc::INDENT_WIDTH
+    if span.count > 0 || ci != f.ci {
+        f.p->hard(f.src.text)
+    }
+    try f->take(Tag.Rbrace, true)
+    f.p->end_block(block)
+    f.in_header = was
 }
 
-fn (f: mut Formatter)->stmt(a: ast::Arena, s: ast::Stmt) Doc!FormatError {
-    var out: List<Doc> = f->stage()
+fn (f: mut Formatter)->stmt(a: ast::Arena, s: ast::Stmt) !FormatError {
     match s {
-        ast::Stmt.Expr => return try f->expr_stmt(a, s.value)
-        ast::Stmt.For => return try f->for_stmt(a, s.value)
-        ast::Stmt.Break => return try f->token(Tag.KwBreak)
-        ast::Stmt.Continue => return try f->token(Tag.KwContinue)
+        ast::Stmt.Expr => {
+            try f->expr_stmt(a, s.value)
+            return
+        }
+        ast::Stmt.For => {
+            try f->for_stmt(a, s.value)
+            return
+        }
+        ast::Stmt.Break => {
+            try f->take(Tag.KwBreak, true)
+            return
+        }
+        ast::Stmt.Continue => {
+            try f->take(Tag.KwContinue, true)
+            return
+        }
         ast::Stmt.Panic => {
             for tag in [Tag.KwPanic, Tag.Lparen, Tag.String, Tag.Rparen] {
-                out->push(try f->token(tag))
+                try f->take(tag, true)
             }
         }
         ast::Stmt.DebugPrint => {
-            out->push(try f->token(Tag.Keyword))
-            out->push(try f->arg_list(a, [s.value.value], false, s.value.end))
+            try f->take(Tag.Keyword, true)
+            try f->arg_list(a, [s.value.value], false, s.value.end)
         }
         ast::Stmt.Unsafe => {
-            out->push(try f->token(Tag.Keyword))
-            out->push(Doc.Byte{ value: ' ' })
-            out->push(try f->block(a, s.value.body.stmts))
+            try f->take(Tag.Keyword, true)
+            f->space()
+            try f->block(a, s.value.body.stmts)
         }
         ast::Stmt.Taskgroup => {
             let group: ast::TaskGroup = s.value
-            try f->take(mut out, Tag.Keyword, true)
-            out->push(Doc.Byte{ value: ' ' })
-            try f->take(mut out, Tag.Lparen, true)
+            try f->take(Tag.Keyword, true)
+            f->space()
+            try f->take(Tag.Lparen, true)
             let was: bool = f->bracketed()
-            out->push(try f->whole_value(a, group.cap, ValueLayout.Bare))
+            try f->whole_value(a, group.cap, ValueLayout.Bare)
             if group.limit != null {
-                try f->take(mut out, Tag.Comma, true)
-                out->push(Doc.Byte{ value: ' ' })
-                try f->take(mut out, Tag.Ident, true)
-                try f->take(mut out, Tag.Colon, true)
-                out->push(Doc.Byte{ value: ' ' })
-                out->push(try f->closed_value(a, group.limit))
+                try f->take(Tag.Comma, true)
+                f->space()
+                try f->take(Tag.Ident, true)
+                try f->take(Tag.Colon, true)
+                f->space()
+                try f->closed_value(a, group.limit)
             }
             f.in_header = was
-            try f->take(mut out, Tag.Rparen, true)
-            out->push(Doc.Byte{ value: ' ' })
-            out->push(try f->block(a, group.body.stmts))
+            try f->take(Tag.Rparen, true)
+            f->space()
+            try f->block(a, group.body.stmts)
         }
         ast::Stmt.Lock => {
-            try f->take(mut out, Tag.Keyword, true)
-            out->push(Doc.Byte{ value: ' ' })
+            try f->take(Tag.Keyword, true)
+            f->space()
             if s.value.mut_ != null {
-                try f->take(mut out, Tag.Keyword, true)
-                out->push(Doc.Byte{ value: ' ' })
+                try f->take(Tag.Keyword, true)
+                f->space()
             }
-            out->push(try f->header(a, s.value.mutex))
-            out->push(Doc.Byte{ value: ' ' })
-            out->push(try f->block(a, s.value.body.stmts))
+            try f->header(a, s.value.mutex)
+            f->space()
+            try f->block(a, s.value.body.stmts)
         }
         ast::Stmt.Hold => {
-            try f->take(mut out, Tag.Keyword, true)
-            out->push(Doc.Byte{ value: ' ' })
-            out->push(try f->hold_header(a, s.value.value))
-            out->push(Doc.Byte{ value: ' ' })
-            out->push(try f->block(a, s.value.body.stmts))
+            try f->take(Tag.Keyword, true)
+            f->space()
+            try f->hold_header(a, s.value.value)
+            f->space()
+            try f->block(a, s.value.body.stmts)
         }
-        ast::Stmt.Local => try f->local(a, mut out, s.value)
+        ast::Stmt.Local => try f->local(a, s.value)
         ast::Stmt.Assign => {
             let assign: ast::Assign = s.value
-            out->push(try f->expr(a, assign.target))
+            try f->expr(a, assign.target)
             if assign.go_more != null {
                 for t in a.go_more.get(assign.go_more).targets {
-                    try f->take(mut out, Tag.Comma, true)
-                    out->push(Doc.Byte{ value: ' ' })
-                    out->push(try f->expr(a, t))
+                    try f->take(Tag.Comma, true)
+                    f->space()
+                    try f->expr(a, t)
                 }
             }
-            out->push(Doc.Byte{ value: ' ' })
+            f->space()
             let tag: Tag
             if assign.op != null {
                 let op: ?lexer::Tag = assign.op.syntax().assignment
@@ -1762,42 +1562,41 @@ fn (f: mut Formatter)->stmt(a: ast::Arena, s: ast::Stmt) Doc!FormatError {
             } else {
                 tag = Tag.Equal
             }
-            try f->take(mut out, tag, true)
-            out->push(Doc.Byte{ value: ' ' })
-            out->push(try f->bracketed_value(a, assign.value))
+            try f->take(tag, true)
+            f->space()
+            try f->bracketed_value(a, assign.value)
             if assign.go_more != null {
                 for v in a.go_more.get(assign.go_more).values {
-                    try f->take(mut out, Tag.Comma, true)
-                    out->push(Doc.Byte{ value: ' ' })
-                    out->push(try f->bracketed_value(a, v))
+                    try f->take(Tag.Comma, true)
+                    f->space()
+                    try f->bracketed_value(a, v)
                 }
             }
         }
         ast::Stmt.Yield => {
-            try f->take(mut out, Tag.Keyword, true)
-            out->push(Doc.Byte{ value: ' ' })
-            out->push(try f->bracketed_value(a, s.value.value))
+            try f->take(Tag.Keyword, true)
+            f->space()
+            try f->bracketed_value(a, s.value.value)
         }
         ast::Stmt.Ret => {
             let r: ast::Return = s.value
-            try f->take(mut out, Tag.KwReturn, true)
+            try f->take(Tag.KwReturn, true)
             if r.value != null {
-                out->push(Doc.Byte{ value: ' ' })
-                out->push(try f->bracketed_value(a, r.value))
+                f->space()
+                try f->bracketed_value(a, r.value)
             }
             for v in r.go_more {
-                try f->take(mut out, Tag.Comma, true)
-                out->push(Doc.Byte{ value: ' ' })
-                out->push(try f->bracketed_value(a, v))
+                try f->take(Tag.Comma, true)
+                f->space()
+                try f->bracketed_value(a, v)
             }
         }
     }
-    return f->list(own out)
 }
 
-fn (f: mut Formatter)->local(a: ast::Arena, out: mut List<Doc>, l: ast::Local) !FormatError {
+fn (f: mut Formatter)->local(a: ast::Arena, l: ast::Local) !FormatError {
     if l.go != null {
-        try f->go_short(a, mut out, l)
+        try f->go_short(a, l)
         return
     }
     let tag: Tag
@@ -1806,26 +1605,26 @@ fn (f: mut Formatter)->local(a: ast::Arena, out: mut List<Doc>, l: ast::Local) !
     } else {
         tag = Tag.KwLet
     }
-    try f->take(mut out, tag, true)
-    out->push(Doc.Byte{ value: ' ' })
-    try f->take(mut out, Tag.Ident, true)
+    try f->take(tag, true)
+    f->space()
+    try f->take(Tag.Ident, true)
     let typed: ?Typed = f.typed_literal(a, l)
     if typed != null {
-        try f->typed_local(a, mut out, l, typed)
+        try f->typed_local(a, l, typed)
         return
     }
     if l.type_name != null {
-        try f->take(mut out, Tag.Colon, true)
-        out->push(Doc.Byte{ value: ' ' })
-        try f->place_type(mut out, l.type_name.spelling, l.place)
+        try f->take(Tag.Colon, true)
+        f->space()
+        try f->place_type(l.type_name.spelling, l.place)
     }
     if l.value == null {
         return
     }
-    out->push(Doc.Byte{ value: ' ' })
-    try f->take(mut out, Tag.Equal, true)
-    out->push(Doc.Byte{ value: ' ' })
-    out->push(try f->bracketed_value(a, l.value))
+    f->space()
+    try f->take(Tag.Equal, true)
+    f->space()
+    try f->bracketed_value(a, l.value)
 }
 
 fn (f: Formatter).typed_literal(a: ast::Arena, l: ast::Local) ?Typed {
@@ -1848,118 +1647,113 @@ fn (f: Formatter).typed_literal(a: ast::Arena, l: ast::Local) ?Typed {
     return typed
 }
 
-fn (f: mut Formatter)->typed_local(
-    a: ast::Arena,
-    out: mut List<Doc>,
-    l: ast::Local,
-    typed: Typed,
-) !FormatError {
-    var dropped = List<Doc>.new()
+fn (f: mut Formatter)->typed_local(a: ast::Arena, l: ast::Local, typed: Typed) !FormatError {
     if l.type_name != null {
-        try f->take(mut out, Tag.Colon, true)
+        try f->take(Tag.Colon, true)
     } else {
-        out->push(Doc.Byte{ value: ':' })
+        f.p->put(f.src.text, ':')
     }
-    out->push(Doc.Byte{ value: ' ' })
+    f->space()
     if l.type_name != null {
-        try f->type_name(mut out, l.type_name.spelling)
+        // The repeated type is identical, and typed_literal ruled out comments here.
+        for f.next().tag != Tag.Equal {
+            if f.next().tag == Tag.Eof {
+                return FormatError.Mismatch
+            }
+            f->advance()
+        }
     }
-    let eq: doc::Doc = try f->token(Tag.Equal)
+    try f->take(Tag.Equal, false)
     for _ in 0..<typed.depth {
-        try f->take(mut dropped, Tag.Lparen, false)
+        try f->take(Tag.Lparen, false)
     }
-    if l.type_name != null {
-        try f->type_name(mut dropped, typed.name.spelling)
-    } else {
-        try f->type_name(mut out, typed.name.spelling)
-    }
-    out->append([Doc.Byte{ value: ' ' }, eq, Doc.Byte{ value: ' ' }])
-    try f->take(mut dropped, Tag.Lparen, false)
-    out->push(try f->bracketed_value(a, typed.arg))
+    try f->type_name(typed.name.spelling)
+    f.p->materialize(f.src.text)
+    f.p->bytes(" = ")
+    try f->take(Tag.Lparen, false)
+    try f->bracketed_value(a, typed.arg)
     if f.next().tag == Tag.Comma {
-        try f->take(mut dropped, Tag.Comma, false)
+        try f->take(Tag.Comma, false)
     }
-    try f->take(mut dropped, Tag.Rparen, false)
+    try f->take(Tag.Rparen, false)
     for _ in 0..<typed.depth {
-        try f->take(mut dropped, Tag.Rparen, false)
+        try f->take(Tag.Rparen, false)
     }
 }
 
-fn (f: mut Formatter)->for_stmt(a: ast::Arena, l: ast::For) Doc!FormatError {
+fn (f: mut Formatter)->for_stmt(a: ast::Arena, l: ast::For) !FormatError {
     let was: bool = f.in_header
     f.in_header = true
-    var out: List<Doc> = f->stage()
-    try f->take(mut out, Tag.KwFor, true)
-    out->push(Doc.Byte{ value: ' ' })
+    try f->take(Tag.KwFor, true)
+    f->space()
     let head: ?ast::Local = l.pull(a)
     if head != null {
-        try f->local(a, mut out, head)
-        out->push(Doc.Byte{ value: ' ' })
+        try f->local(a, head)
+        f->space()
         f.in_header = false
         let body: ast::Stmts = l.body.stmts
-        out->push(try f->block(a, ast::Stmts{ start: body.start + 2, count: body.count - 2 }))
+        try f->block(a, ast::Stmts{ start: body.start + 2, count: body.count - 2 })
     } else {
         let h: ast::ForHeader = l.header
         match h {
             ast::ForHeader.Endless => {}
             ast::ForHeader.Cond => {
-                out->push(try f->bracketed_value(a, h.value))
-                out->push(Doc.Byte{ value: ' ' })
+                try f->bracketed_value(a, h.value)
+                f->space()
             }
             ast::ForHeader.Range => {
                 let r: ast::Range = h.value
-                try f->take(mut out, Tag.Ident, true)
-                out->push(Doc.Byte{ value: ' ' })
-                try f->take(mut out, Tag.KwIn, true)
-                out->push(Doc.Byte{ value: ' ' })
+                try f->take(Tag.Ident, true)
+                f->space()
+                try f->take(Tag.KwIn, true)
+                f->space()
                 let layout: BoundLayout
                 if r.reversed {
-                    try f->take(mut out, Tag.Lparen, true)
+                    try f->take(Tag.Lparen, true)
                     layout = BoundLayout.Enclosed
                 } else {
                     layout = BoundLayout.Value
                 }
-                out->push(try f->bound(a, r.start, layout))
+                try f->bound(a, r.start, layout)
                 let tag: Tag
                 if r.inclusive {
                     tag = Tag.DotDotEqual
                 } else {
                     tag = Tag.DotDotLess
                 }
-                try f->take(mut out, tag, true)
-                out->push(try f->bound(a, r.end, layout))
+                try f->take(tag, true)
+                try f->bound(a, r.end, layout)
                 if r.reversed {
                     for t in [Tag.Rparen, Tag.Dot, Tag.Ident, Tag.Lparen, Tag.Rparen] {
-                        try f->take(mut out, t, true)
+                        try f->take(t, true)
                     }
                 }
-                out->push(Doc.Byte{ value: ' ' })
+                f->space()
             }
-            ast::ForHeader.Each => try f->each(a, mut out, h.value)
+            ast::ForHeader.Each => try f->each(a, h.value)
         }
         f.in_header = was
-        out->push(try f->block(a, l.body.stmts))
+        try f->block(a, l.body.stmts)
     }
     f.in_header = was
-    return f->list(own out)
 }
 
-fn (f: mut Formatter)->each(a: ast::Arena, out: mut List<Doc>, x: ast::Each) !FormatError {
+fn (f: mut Formatter)->each(a: ast::Arena, x: ast::Each) !FormatError {
     if x.go_range != null {
         if x.item.start < x.go_range {
             if x.position != null {
-                try f->take(mut out, Tag.Ident, true)
-                try f->take(mut out, Tag.Comma, true)
-                out->push(Doc.Byte{ value: ' ' })
+                try f->take(Tag.Ident, true)
+                try f->take(Tag.Comma, true)
+                f->space()
             }
-            try f->take(mut out, Tag.Ident, true)
-            out->push(Doc.Byte{ value: ' ' })
-            try f->take(mut out, Tag.Colon, true)
-            try f->take(mut out, Tag.Equal, true)
-            out->push(Doc.Byte{ value: ' ' })
+            try f->take(Tag.Ident, true)
+            f->space()
+            try f->take(Tag.Colon, true)
+            try f->take(Tag.Equal, true)
+            f->space()
         }
-        try f->take(mut out, Tag.Ident, true)
-        out->push(Doc.Byte{ value: ' ' })
+        try f->take(Tag.Ident, true)
+        f->space()
     } else {
         let position: ?ast::Name = x.position
         let first: u32
@@ -1971,29 +1765,29 @@ fn (f: mut Formatter)->each(a: ast::Arena, out: mut List<Doc>, x: ast::Each) !Fo
         let lead_mut: bool = x.mut_ != null && x.mut_ < first
         let in_mut: bool = x.mut_ != null && x.mut_ > x.item.start
         if lead_mut {
-            try f->take(mut out, Tag.Keyword, true)
-            out->push(Doc.Byte{ value: ' ' })
+            try f->take(Tag.Keyword, true)
+            f->space()
         }
         if position != null {
-            try f->take(mut out, Tag.Ident, true)
-            try f->take(mut out, Tag.Comma, true)
-            out->push(Doc.Byte{ value: ' ' })
+            try f->take(Tag.Ident, true)
+            try f->take(Tag.Comma, true)
+            f->space()
         }
         if x.mut_ != null && !lead_mut && !in_mut {
-            try f->take(mut out, Tag.Keyword, true)
-            out->push(Doc.Byte{ value: ' ' })
+            try f->take(Tag.Keyword, true)
+            f->space()
         }
-        try f->take(mut out, Tag.Ident, true)
-        out->push(Doc.Byte{ value: ' ' })
-        try f->take(mut out, Tag.KwIn, true)
-        out->push(Doc.Byte{ value: ' ' })
+        try f->take(Tag.Ident, true)
+        f->space()
+        try f->take(Tag.KwIn, true)
+        f->space()
         if in_mut {
-            try f->take(mut out, Tag.Keyword, true)
-            out->push(Doc.Byte{ value: ' ' })
+            try f->take(Tag.Keyword, true)
+            f->space()
         }
     }
-    out->push(try f->bracketed_value(a, x.items))
-    out->push(Doc.Byte{ value: ' ' })
+    try f->bracketed_value(a, x.items)
+    f->space()
 }
 
 enum BoundLayout {
@@ -2007,40 +1801,51 @@ enum ValueLayout implements std::Equality {
     Enclosed,
 }
 
-fn (f: mut Formatter)->bound(a: ast::Arena, e: ast::ExprRef, layout: BoundLayout) Doc!FormatError {
+fn (f: mut Formatter)->bound(a: ast::Arena, e: ast::ExprRef, layout: BoundLayout) !FormatError {
     if range_bound_needs_parens(e, a) {
-        return try f->paren(a, e)
+        try f->paren(a, e)
+        return
     }
     match layout {
-        BoundLayout.Value => return try f->bracketed_value(a, e)
-        BoundLayout.Enclosed => return try f->value_layout(a, e)
-        BoundLayout.Pattern => return try f->closed_value(a, e)
+        BoundLayout.Value => {
+            try f->bracketed_value(a, e)
+            return
+        }
+        BoundLayout.Enclosed => {
+            try f->value_layout(a, e)
+            return
+        }
+        BoundLayout.Pattern => {
+            try f->closed_value(a, e)
+            return
+        }
     }
 }
 
-fn (f: mut Formatter)->header(a: ast::Arena, cond: ast::ExprRef) Doc!FormatError {
+fn (f: mut Formatter)->header(a: ast::Arena, cond: ast::ExprRef) !FormatError {
     let was: bool = f.in_header
     f.in_header = true
-    let result: Doc!FormatError = f->bracketed_value(a, cond)
+    let result: !FormatError = f->bracketed_value(a, cond)
     f.in_header = was
     if result.error != null {
         return result.error
     }
-    return result
 }
 
 // A `hold` takes its `try` bare, so a value that breaks gets its parentheses after it.
-fn (f: mut Formatter)->hold_header(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+fn (f: mut Formatter)->hold_header(a: ast::Arena, e: ast::ExprRef) !FormatError {
     let k: ast::ExprKind = a.expr(e).kind
     match k {
         ast::ExprKind.Try => {
             let was: bool = f.in_header
             f.in_header = true
-            let result: Doc = try f->bracketed_after(a, Tag.KwTry, k.value)
+            try f->bracketed_after(a, Tag.KwTry, k.value)
             f.in_header = was
-            return result
         }
-        _ => return try f->header(a, e)
+        _ => {
+            try f->header(a, e)
+            return
+        }
     }
 }
 
@@ -2050,72 +1855,91 @@ fn (f: mut Formatter)->bracketed() bool {
     return was
 }
 
-fn (f: mut Formatter)->bracketed_after(a: ast::Arena, word: Tag, e: ast::ExprRef) Doc!FormatError {
-    let prefix: Doc = try f->token(word)
-    let value: Doc = try f->bracketed_value(a, e)
-    return f.docs->save(Layout.List, [prefix, Doc.Byte{ value: ' ' }, value])
+fn (f: mut Formatter)->bracketed_after(a: ast::Arena, word: Tag, e: ast::ExprRef) !FormatError {
+    try f->take(word, true)
+    f->space()
+    try f->bracketed_value(a, e)
 }
 
-fn (f: mut Formatter)->bracketed_value(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+fn (f: mut Formatter)->bracketed_value(a: ast::Arena, e: ast::ExprRef) !FormatError {
     let k: ast::ExprKind = a.expr(e).kind
     match k {
         // No parentheses can go around `mut`, so a value that breaks gets them after it.
-        ast::ExprKind.BorrowMut => return try f->bracketed_after(a, Tag.Keyword, k.value)
+        ast::ExprKind.BorrowMut => {
+            try f->bracketed_after(a, Tag.Keyword, k.value)
+            return
+        }
         _ => {}
     }
     let inner: ast::ExprRef = e.strip_parens(a)
     if e != inner && f.comment_needs_parens(a, e, inner) {
-        return try f->paren(a, e)
+        try f->paren(a, e)
+        return
     }
-    return try f->value_layout(a, e)
+    try f->value_layout(a, e)
 }
 
-fn (f: mut Formatter)->value_layout(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
-    if (f.in_header || has_method_chain(a, e)) && f.comment_before_close(a, e) {
-        return try f->paren(a, e)
+fn (f: mut Formatter)->value_layout(a: ast::Arena, e: ast::ExprRef) !FormatError {
+    let inner: ast::ExprRef = e.strip_parens(a)
+    if e != inner {
+        if (
+            (f.in_header || has_method_chain(a, inner))
+            && f.comment_in(a.expr(inner).end, a.expr(e).end)
+        ) {
+            try f->paren(a, e)
+            return
+        }
     }
-    var inner: ast::ExprRef = e.strip_parens(a)
+    var group: ?doc::Group = null
+    if wraps_value(a, inner) {
+        group = f->open_wrap()
+    }
+    if inner == e {
+        try f->expr(a, e)
+    } else {
+        try f->whole_value(a, e, ValueLayout.Bare)
+    }
+    if group != null {
+        f->close_wrap(group)
+    }
+}
+
+fn wraps_value(a: ast::Arena, e: ast::ExprRef) bool {
+    var inner: ast::ExprRef = e
     for {
         let k: ast::ExprKind = a.expr(inner).kind
         match k {
             ast::ExprKind.Try => inner = k.value.strip_parens(a)
             ast::ExprKind.Spawn => inner = k.value.strip_parens(a)
-            _ => break
+            ast::ExprKind.Call,
+            ast::ExprKind.PathCall,
+            ast::ExprKind.MethodCall,
+            ast::ExprKind.StructLit,
+            ast::ExprKind.ArrayLit,
+            ast::ExprKind.Positional,
+            ast::ExprKind.Tuple,
+            ast::ExprKind.If,
+            ast::ExprKind.Match,
+            ast::ExprKind.Anon => return false
+            ast::ExprKind.Index => return !has_method_chain(a, k.index)
+            _ => return can_break(a, inner)
         }
     }
-    let k: ast::ExprKind = a.expr(inner).kind
-    match k {
-        ast::ExprKind.Call,
-        ast::ExprKind.PathCall,
-        ast::ExprKind.MethodCall,
-        ast::ExprKind.StructLit,
-        ast::ExprKind.ArrayLit,
-        ast::ExprKind.Positional,
-        ast::ExprKind.Tuple,
-        ast::ExprKind.If,
-        ast::ExprKind.Match,
-        ast::ExprKind.Anon => return try f->whole_value(a, e, ValueLayout.Bare)
-        ast::ExprKind.Index => {
-            if has_method_chain(a, k.index) {
-                return try f->whole_value(a, e, ValueLayout.Bare)
-            }
-        }
-        _ => {
-            if !can_break(a, inner) {
-                return try f->whole_value(a, e, ValueLayout.Bare)
-            }
-        }
-    }
-    let contents: doc::Doc = try f->whole_value(a, e, ValueLayout.Bare)
-    return f->wrap_broken(contents)
 }
 
-fn (f: mut Formatter)->wrap_broken(contents: Doc) Doc {
-    let nested: doc::Doc = f.docs->save(Layout.Indent, [Doc.Softline, contents])
-    return f.docs->save(
-        Layout.Group,
-        [Doc.IfBreak{ value: '(' }, nested, Doc.Softline, Doc.IfBreak{ value: ')' }],
-    )
+fn (f: mut Formatter)->open_wrap() doc::Group {
+    let group: doc::Group = f.p->begin(false)
+    f.p->broken('(')
+    f.p.indent += doc::INDENT_WIDTH
+    f.p->line(f.src.text, false)
+    return group
+}
+
+fn (f: mut Formatter)->close_wrap(group: doc::Group) {
+    f.p.indent -= doc::INDENT_WIDTH
+    f.p->line(f.src.text, false)
+    f.p->broken(')')
+    f.p->end(group)
 }
 
 // Whether a comment in `inner` needs the parentheses `e` has around it. One inside brackets
@@ -2185,11 +2009,12 @@ fn in_inner_chain(a: ast::Arena, e: ast::ExprRef, at: u32) bool {
     }
 }
 
-fn (f: mut Formatter)->closed_value(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+fn (f: mut Formatter)->closed_value(a: ast::Arena, e: ast::ExprRef) !FormatError {
     if f.comment_before_close(a, e) {
-        return try f->paren(a, e)
+        try f->paren(a, e)
+        return
     }
-    return try f->whole_value(a, e, ValueLayout.Bare)
+    try f->whole_value(a, e, ValueLayout.Bare)
 }
 
 fn (f: Formatter).comment_before_close(a: ast::Arena, e: ast::ExprRef) bool {
@@ -2201,106 +2026,95 @@ fn (f: mut Formatter)->whole_value(
     a: ast::Arena,
     e: ast::ExprRef,
     layout: ValueLayout,
-) Doc!FormatError {
-    var unused = List<Doc>.new()
+) !FormatError {
     var inner: ast::ExprRef = e
     var depth: usize = 0
     for {
         let k: ast::ExprKind = a.expr(inner).kind
         match k {
             ast::ExprKind.Paren => {
-                try f->take(mut unused, Tag.Lparen, false)
+                try f->take(Tag.Lparen, false)
                 inner = k.value
                 depth += 1
             }
             _ => break
         }
     }
-    let value: Doc
     let k: ast::ExprKind = a.expr(inner).kind
     if layout == ValueLayout.Enclosed && is_method_chain(a, inner) {
-        value = try f->method_chain(a, inner, ChainLayout.Enclosed)
+        try f->method_chain(a, inner, ChainLayout.Enclosed)
     } else {
         match k {
             ast::ExprKind.Try => {
                 if layout == ValueLayout.Enclosed {
-                    value = try f->try_expr(a, k.value, layout)
+                    try f->try_expr(a, k.value, layout)
                 } else {
-                    value = try f->expr(a, inner)
+                    try f->expr(a, inner)
                 }
             }
-            _ => value = try f->expr(a, inner)
+            _ => try f->expr(a, inner)
         }
     }
     for _ in 0..<depth {
-        try f->take(mut unused, Tag.Rparen, false)
+        try f->take(Tag.Rparen, false)
     }
     f->finish_skipped_closers(depth)
-    return value
 }
 
-struct Suffix {
-    ref: ast::ExprRef,
-    calls: usize = 0,
-    lead: ?Doc = null,
-}
-
-fn (f: mut Formatter)->expr(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
-    if host::stack_low() {
-        return try f->continue_format(a, FormatNode.Expr{ ref: e })
-    }
-    let base: ?ast::ExprRef = postfix_object(a.expr(e).kind)
-    if base == null {
-        return try f->expr_inner(a, e)
-    }
-    // A single suffix needs no stack. A method chain always has at least two.
-    if postfix_object(a.expr(base).kind) == null {
-        let receiver: doc::Doc = try f->expr_inner(a, base)
-        return try f->expr_suffix(a, e, receiver)
-    }
-    var suffixes = List<Suffix>.new()
-    var calls = List<ast::ExprRef>.new()
-    var inner: ast::ExprRef = e
-    for {
-        let kind: ast::ExprKind = a.expr(inner).kind
-        let object: ?ast::ExprRef = postfix_object(kind)
-        if object == null {
-            break
-        }
-        if is_method_chain(a, inner) {
-            let first: usize = calls.len()
-            let root: ast::ExprRef = inner
-            for {
-                let call: ast::ExprKind = a.expr(inner).kind
-                match call {
-                    ast::ExprKind.MethodCall => {
-                        calls->push(inner)
-                        inner = call.object
-                    }
-                    _ => break
-                }
+fn (f: mut Formatter)->expr(a: ast::Arena, e: ast::ExprRef) !FormatError {
+    let k: ast::ExprKind = a.expr(e).kind
+    match k {
+        ast::ExprKind.Name => {
+            if f.plain_name(k.text) {
+                try f->take(Tag.Ident, true)
+            } else if f.src.spelling(k.text) == "struct" {
+                try f->take(Tag.KwStruct, true)
+            } else {
+                try f->type_name(k.text)
             }
-            suffixes->push(Suffix{ ref: root, calls: calls.len() - first, lead: f->leading() })
-        } else {
-            suffixes->push(Suffix{ ref: inner, .. })
+            return
+        }
+        ast::ExprKind.Int => {
+            try f->number(Tag.Int, k.negative)
+            return
+        }
+        ast::ExprKind.Span => {
+            try f->number(Tag.Int, k.negative)
+            return
+        }
+        _ => {}
+    }
+    if host::stack_low() {
+        try f->continue_format(a, FormatNode.Expr{ ref: e })
+        return
+    }
+    let base: ?ast::ExprRef = postfix_object(k)
+    if base == null {
+        try f->expr_inner(a, e)
+    } else if postfix_object(a.expr(base).kind) == null {
+        try f->expr(a, base)
+        try f->expr_suffix(a, e)
+    } else {
+        // Postfix chains have no nesting limit. Peel off the suffixes in reverse order.
+        var suffixes = List<ast::ExprRef>.new()
+        var inner: ast::ExprRef = e
+        for {
+            let object: ?ast::ExprRef = postfix_object(a.expr(inner).kind)
+            if object == null {
+                try f->expr(a, inner)
+                break
+            }
+            if is_method_chain(a, inner) {
+                try f->method_chain(a, inner, ChainLayout.Bare)
+                break
+            }
+            suffixes->push(inner)
             inner = object
         }
-    }
-    var value: doc::Doc = try f->expr_inner(a, inner)
-    for let suffix = suffixes->pop() {
-        if suffix.calls == 0 {
-            value = try f->expr_suffix(a, suffix.ref, value)
-        } else {
-            let first: usize = calls.len() - suffix.calls
-            let lead: ?Doc = suffix.lead
-            if lead == null {
-                return FormatError.Mismatch
-            }
-            value = try f->finish_method_chain(a, calls[first..], lead, value, ChainLayout.Bare)
-            calls->keep_first(first)
+        for suffix in suffixes.reversed() {
+            try f->expr_suffix(a, suffix)
         }
     }
-    return value
 }
 
 fn postfix_object(k: ast::ExprKind) ?ast::ExprRef {
@@ -2321,40 +2135,36 @@ fn postfix_object(k: ast::ExprKind) ?ast::ExprRef {
     return null
 }
 
-fn (f: mut Formatter)->expr_suffix(a: ast::Arena, e: ast::ExprRef, object: Doc) Doc!FormatError {
+fn (f: mut Formatter)->expr_suffix(a: ast::Arena, e: ast::ExprRef) !FormatError {
     let k: ast::ExprKind = a.expr(e).kind
-    var out: List<Doc> = f->stage()
-    out->push(object)
     match k {
         ast::ExprKind.Index => {
             if has_method_chain(a, k.index) {
-                out->push(
-                    try f->bracket_list_of(
-                        a,
-                        Tag.Lbracket,
-                        Tag.Rbracket,
-                        [k.index],
-                        false,
-                        Formatter.arg_item,
-                        Layout.Group,
-                    ),
+                try f->bracket_list_of(
+                    a,
+                    Tag.Lbracket,
+                    Tag.Rbracket,
+                    [k.index],
+                    false,
+                    Formatter.arg_item,
+                    ArgMode.Group,
                 )
             } else {
                 let was: bool = f->bracketed()
-                try f->take(mut out, Tag.Lbracket, true)
-                out->push(try f->whole_value(a, k.index, ValueLayout.Bare))
-                try f->take(mut out, Tag.Rbracket, true)
+                try f->take(Tag.Lbracket, true)
+                try f->whole_value(a, k.index, ValueLayout.Bare)
+                try f->take(Tag.Rbracket, true)
                 f.in_header = was
             }
         }
         ast::ExprKind.Slice => {
             let was: bool = f->bracketed()
-            try f->take(mut out, Tag.Lbracket, true)
+            try f->take(Tag.Lbracket, true)
             if k.start != null {
                 if k.colon != null {
-                    out->push(try f->value_layout(a, k.start))
+                    try f->value_layout(a, k.start)
                 } else {
-                    out->push(try f->bound(a, k.start, BoundLayout.Enclosed))
+                    try f->bound(a, k.start, BoundLayout.Enclosed)
                 }
             }
             let tag: Tag
@@ -2367,23 +2177,23 @@ fn (f: mut Formatter)->expr_suffix(a: ast::Arena, e: ast::ExprRef, object: Doc) 
             } else {
                 tag = Tag.DotDotLess
             }
-            try f->take(mut out, tag, true)
+            try f->take(tag, true)
             if k.end != null {
                 if k.colon != null {
-                    out->push(try f->value_layout(a, k.end))
+                    try f->value_layout(a, k.end)
                 } else {
-                    out->push(try f->bound(a, k.end, BoundLayout.Enclosed))
+                    try f->bound(a, k.end, BoundLayout.Enclosed)
                 }
             }
-            try f->take(mut out, Tag.Rbracket, true)
+            try f->take(Tag.Rbracket, true)
             f.in_header = was
         }
         ast::ExprKind.Unary => {
-            out->push(try f->token(Tag.Dot))
-            out->push(try f->token(Tag.Star))
+            try f->take(Tag.Dot, true)
+            try f->take(Tag.Star, true)
         }
-        ast::ExprKind.MethodCall => try f->method_suffix(a, mut out, e)
-        ast::ExprKind.TypedValue => try f->type_args(a, mut out, k.type_args)
+        ast::ExprKind.MethodCall => try f->method_suffix(a, e)
+        ast::ExprKind.TypedValue => try f->type_args(a, k.type_args)
         ast::ExprKind.Field => {
             let sep: Tag
             if k.colons {
@@ -2393,69 +2203,52 @@ fn (f: mut Formatter)->expr_suffix(a: ast::Arena, e: ast::ExprRef, object: Doc) 
             } else {
                 sep = Tag.Dot
             }
-            out->push(try f->token(sep))
+            try f->take(sep, true)
             let name: lexer::Tag = f.next().tag
             if name.is_reserved() {
-                out->push(try f->token(name))
+                try f->take(name, true)
             } else {
-                out->push(try f->token(Tag.Ident))
+                try f->take(Tag.Ident, true)
             }
         }
-        ast::ExprKind.Question => out->push(try f->token(Tag.Question))
+        ast::ExprKind.Question => try f->take(Tag.Question, true)
         _ => return FormatError.Mismatch
     }
-    return f->list(own out)
 }
 
-fn (f: mut Formatter)->expr_inner(a: ast::Arena, ref: ast::ExprRef) Doc!FormatError {
+fn (f: mut Formatter)->expr_inner(a: ast::Arena, ref: ast::ExprRef) !FormatError {
     let e: ast::Expr = a.expr(ref)
     let k: ast::ExprKind = e.kind
-    // Take a bare name before borrowing a staging buffer, as it needs no list.
     match k {
-        ast::ExprKind.Name => {
-            if f.plain_name(k.text) {
-                return try f->token(Tag.Ident)
-            }
-        }
-        _ => {}
-    }
-    var out: List<Doc> = f->stage()
-    match k {
-        ast::ExprKind.Int => return try f->number(Tag.Int, k.negative)
-        ast::ExprKind.Float => return try f->number(Tag.Float, k.negative)
-        ast::ExprKind.Span => return try f->number(Tag.Int, k.negative)
+        ast::ExprKind.Float => try f->number(Tag.Float, k.negative)
         ast::ExprKind.Bool => {
             if k.value {
-                return try f->token(Tag.KwTrue)
+                try f->take(Tag.KwTrue, true)
+                return
             }
-            return try f->token(Tag.KwFalse)
+            try f->take(Tag.KwFalse, true)
+            return
         }
-        ast::ExprKind.String, ast::ExprKind.Interp => return try f->token(Tag.String)
-        ast::ExprKind.Char => return try f->token(Tag.Char)
-        ast::ExprKind.Name => {
-            if f.src.spelling(k.text) == "struct" {
-                return try f->token(Tag.KwStruct)
-            }
-            try f->type_name(mut out, k.text)
-        }
-        ast::ExprKind.Paren => return try f->paren(a, ref)
-        ast::ExprKind.Unary => return try f->unary(a, ref)
-        ast::ExprKind.Binary => return try f->chain(a, ref)
+        ast::ExprKind.String, ast::ExprKind.Interp => try f->take(Tag.String, true)
+        ast::ExprKind.Char => try f->take(Tag.Char, true)
+        ast::ExprKind.Paren => try f->paren(a, ref)
+        ast::ExprKind.Unary => try f->unary(a, ref)
+        ast::ExprKind.Binary => try f->chain(a, ref)
         ast::ExprKind.Call => {
-            let commas: bool = try f->call_head(a, mut out, ref)
-            out->push(try f->arg_list(a, a.operands.get(k.args), commas, e.end))
+            let commas: bool = try f->call_head(a, ref)
+            try f->arg_list(a, a.operands.get(k.args), commas, e.end)
         }
         ast::ExprKind.PathCall => {
-            try f->path_call_head(a, mut out, ref)
+            try f->path_call_head(a, ref)
             if !k.value {
-                out->push(try f->arg_list(a, a.operands.get(k.args), true, e.end))
+                try f->arg_list(a, a.operands.get(k.args), true, e.end)
             }
         }
-        ast::ExprKind.BorrowMut => try f->ownership_prefix(a, mut out, k.value, false)
-        ast::ExprKind.Give => try f->ownership_prefix(a, mut out, k.value, true)
+        ast::ExprKind.BorrowMut => try f->ownership_prefix(a, k.value, false)
+        ast::ExprKind.Give => try f->ownership_prefix(a, k.value, true)
         ast::ExprKind.StructLit => {
             let lit: ast::StructLit = k.value
-            return try f->struct_lit(
+            try f->struct_lit(
                 a,
                 lit.type_name.spelling,
                 lit.variant != null,
@@ -2464,91 +2257,90 @@ fn (f: mut Formatter)->expr_inner(a: ast::Arena, ref: ast::ExprRef) Doc!FormatEr
             )
         }
         ast::ExprKind.ArrayLit => {
-            return try f->bracket_list_of(
+            try f->bracket_list_of(
                 a,
                 Tag.Lbracket,
                 Tag.Rbracket,
                 a.operands.get(k.items),
                 true,
                 Formatter.arg_item,
-                Layout.Group,
+                ArgMode.Group,
             )
         }
         ast::ExprKind.Repeat => {
-            out->push(try f->token(Tag.Lbracket))
-            out->push(try f->expr(a, k.item))
-            out->push(try f->token(Tag.Semicolon))
-            out->push(Doc.Byte{ value: ' ' })
-            out->push(try f->expr(a, k.count))
-            out->push(try f->token(Tag.Rbracket))
+            try f->take(Tag.Lbracket, true)
+            try f->expr(a, k.item)
+            try f->take(Tag.Semicolon, true)
+            f->space()
+            try f->expr(a, k.count)
+            try f->take(Tag.Rbracket, true)
         }
         ast::ExprKind.Tuple => {
-            out->push(try f->token(Tag.Dot))
-            out->push(
-                try f->bracket_list_of(
-                    a,
-                    Tag.Lbrace,
-                    Tag.Rbrace,
-                    a.operands.get(k.items),
-                    true,
-                    Formatter.arg_item,
-                    Layout.Group,
-                ),
+            try f->take(Tag.Dot, true)
+            try f->bracket_list_of(
+                a,
+                Tag.Lbrace,
+                Tag.Rbrace,
+                a.operands.get(k.items),
+                true,
+                Formatter.arg_item,
+                ArgMode.Group,
             )
         }
         ast::ExprKind.DotVariant => {
-            out->push(try f->token(Tag.Dot))
-            out->push(try f->token(Tag.Ident))
+            try f->take(Tag.Dot, true)
+            try f->take(Tag.Ident, true)
         }
         ast::ExprKind.Spread => {
-            out->push(try f->token(Tag.Ellipsis))
-            out->push(try f->expr(a, k.value))
+            try f->take(Tag.Ellipsis, true)
+            try f->expr(a, k.value)
         }
-        ast::ExprKind.If => return try f->if_expr(a, k.value)
-        ast::ExprKind.Match => return try f->match_expr(a, k.value)
-        ast::ExprKind.Null => return try f->token(Tag.KwNull)
-        ast::ExprKind.Try => return try f->try_expr(a, k.value, ValueLayout.Bare)
+        ast::ExprKind.If => try f->if_expr(a, k.value)
+        ast::ExprKind.Match => try f->match_expr(a, k.value)
+        ast::ExprKind.Null => try f->take(Tag.KwNull, true)
+        ast::ExprKind.Try => try f->try_expr(a, k.value, ValueLayout.Bare)
         ast::ExprKind.Spawn => {
-            out->push(try f->token(Tag.Keyword))
-            out->push(Doc.Byte{ value: ' ' })
-            out->push(try f->expr(a, k.value))
+            try f->take(Tag.Keyword, true)
+            f->space()
+            try f->expr(a, k.value)
         }
-        ast::ExprKind.Anon => return try f->anon(a, k.value)
+        ast::ExprKind.Anon => try f->anon(a, k.value)
         ast::ExprKind.Positional => {
             if k.type_name != null {
-                try f->type_name(mut out, k.type_name.spelling)
+                try f->type_name(k.type_name.spelling)
             }
             if k.variant != null {
-                try f->take(mut out, Tag.Dot, true)
-                try f->take(mut out, Tag.Ident, true)
+                try f->take(Tag.Dot, true)
+                try f->take(Tag.Ident, true)
             }
-            out->push(
-                try f->bracket_list_of(
-                    a,
-                    Tag.Lbrace,
-                    Tag.Rbrace,
-                    a.operands.get(k.items),
-                    true,
-                    Formatter.arg_item,
-                    Layout.Group,
-                ),
+            try f->bracket_list_of(
+                a,
+                Tag.Lbrace,
+                Tag.Rbrace,
+                a.operands.get(k.items),
+                true,
+                Formatter.arg_item,
+                ArgMode.Group,
             )
         }
         ast::ExprKind.NamedArg => {
             if f.next().tag == Tag.Dot {
-                out->push(try f->token(Tag.Dot))
+                try f->take(Tag.Dot, true)
             }
-            out->push(try f->token(Tag.Ident))
+            try f->take(Tag.Ident, true)
             if f.next().tag == Tag.Colon {
-                out->push(try f->token(Tag.Colon))
+                try f->take(Tag.Colon, true)
             } else {
-                out->push(Doc.Byte{ value: ' ' })
-                out->push(try f->token(Tag.Equal))
+                f->space()
+                try f->take(Tag.Equal, true)
             }
-            out->push(Doc.Byte{ value: ' ' })
-            out->push(try f->expr(a, k.value))
+            f->space()
+            try f->expr(a, k.value)
         }
         ast::ExprKind.Bad,
+        ast::ExprKind.Int,
+        ast::ExprKind.Span,
+        ast::ExprKind.Name,
         ast::ExprKind.Index,
         ast::ExprKind.Slice,
         ast::ExprKind.MethodCall,
@@ -2556,11 +2348,9 @@ fn (f: mut Formatter)->expr_inner(a: ast::Arena, ref: ast::ExprRef) Doc!FormatEr
         ast::ExprKind.Field,
         ast::ExprKind.Question => return FormatError.Mismatch
     }
-    return f->list(own out)
 }
 
-fn (f: mut Formatter)->unary(a: ast::Arena, ref: ast::ExprRef) Doc!FormatError {
-    var out: List<Doc> = f->stage()
+fn (f: mut Formatter)->unary(a: ast::Arena, ref: ast::ExprRef) !FormatError {
     var inner: ast::ExprRef = ref
     for {
         let k: ast::ExprKind = a.expr(inner).kind
@@ -2574,7 +2364,7 @@ fn (f: mut Formatter)->unary(a: ast::Arena, ref: ast::ExprRef) Doc!FormatError {
                     ast::UnaryOp.Deref => {
                         if f.next().tag == Tag.StarStar {
                             // One token, two dereferences: its second is the operand.
-                            out->push(try f->token(Tag.StarStar))
+                            try f->take(Tag.StarStar, true)
                             let second: ast::ExprKind = a.expr(k.operand).kind
                             match second {
                                 ast::ExprKind.Unary => inner = second.operand
@@ -2586,82 +2376,67 @@ fn (f: mut Formatter)->unary(a: ast::Arena, ref: ast::ExprRef) Doc!FormatError {
                     }
                     ast::UnaryOp.DerefAfter => break
                 }
-                out->push(try f->token(tag))
+                try f->take(tag, true)
                 inner = k.operand
             }
             _ => break
         }
     }
-    out->push(try f->expr(a, inner))
-    return f->list(own out)
+    try f->expr(a, inner)
 }
 
-fn (f: mut Formatter)->number(tag: Tag, negative: bool) Doc!FormatError {
-    if !negative {
-        return try f->token(tag)
+fn (f: mut Formatter)->number(tag: Tag, negative: bool) !FormatError {
+    if negative {
+        try f->take(Tag.Minus, true)
     }
-    let minus: doc::Doc = try f->token(Tag.Minus)
-    let value: doc::Doc = try f->token(tag)
-    return f.docs->save(Layout.List, [minus, value])
+    try f->take(tag, true)
 }
 
-fn (f: mut Formatter)->ownership_prefix(
-    a: ast::Arena,
-    out: mut List<Doc>,
-    x: ast::ExprRef,
-    give: bool,
-) !FormatError {
-    try f->take(mut out, Tag.Keyword, true)
-    out->push(Doc.Byte{ value: ' ' })
+fn (f: mut Formatter)->ownership_prefix(a: ast::Arena, x: ast::ExprRef, give: bool) !FormatError {
+    try f->take(Tag.Keyword, true)
+    f->space()
     let inner: ast::ExprRef = x.strip_parens(a)
     if give && x != inner {
         // Without its parentheses a comment would end the line after `own`.
         if f.comment_needs_parens(a, x, inner) || f.comment_before_close(a, x) {
-            out->push(try f->paren(a, x))
+            try f->paren(a, x)
             return
         }
         match a.expr(inner).kind {
             ast::ExprKind.Binary, ast::ExprKind.If, ast::ExprKind.Match, ast::ExprKind.Anon => {
-                out->push(try f->expr(a, x))
+                try f->expr(a, x)
                 return
             }
             _ => {}
         }
     }
-    out->push(try f->whole_value(a, x, ValueLayout.Bare))
+    try f->whole_value(a, x, ValueLayout.Bare)
 }
 
-fn (f: mut Formatter)->try_expr(
-    a: ast::Arena,
-    x: ast::ExprRef,
-    layout: ValueLayout,
-) Doc!FormatError {
-    let prefix: doc::Doc = try f->token(Tag.KwTry)
-    let value: Doc
+fn (f: mut Formatter)->try_expr(a: ast::Arena, x: ast::ExprRef, layout: ValueLayout) !FormatError {
+    try f->take(Tag.KwTry, true)
+    f->space()
     if !is_method_chain(a, x.strip_parens(a)) {
-        value = try f->expr(a, x)
+        try f->expr(a, x)
     } else if layout == ValueLayout.Bare {
-        value = try f->bracketed_value(a, x)
+        try f->bracketed_value(a, x)
     } else {
-        value = try f->whole_value(a, x, ValueLayout.Enclosed)
+        try f->whole_value(a, x, ValueLayout.Enclosed)
     }
-    return f.docs->save(Layout.List, [prefix, Doc.Byte{ value: ' ' }, value])
 }
 
-fn (f: mut Formatter)->anon(a: ast::Arena, fun: ast::Anon) Doc!FormatError {
+fn (f: mut Formatter)->anon(a: ast::Arena, fun: ast::Anon) !FormatError {
     if fun.reported != null {
         return FormatError.Mismatch
     }
-    var out: List<Doc> = f->stage()
-    try f->take(mut out, Tag.KwFn, true)
-    out->push(try f->bracket_list(a, a.anon_params.get(fun.params), true, Formatter.param_item))
+    try f->take(Tag.KwFn, true)
+    try f->bracket_list(a, a.anon_params.get(fun.params), true, Formatter.param_item)
     if fun.ret != null {
-        out->push(Doc.Byte{ value: ' ' })
-        try f->type_name(mut out, fun.ret.spelling)
+        f->space()
+        try f->type_name(fun.ret.spelling)
     }
-    out->push(Doc.Byte{ value: ' ' })
-    out->push(try f->block(a, fun.body.stmts))
-    return f->list(own out)
+    f->space()
+    try f->block(a, fun.body.stmts)
 }
 
 fn (f: mut Formatter)->struct_lit(
@@ -2670,143 +2445,125 @@ fn (f: mut Formatter)->struct_lit(
     variant: bool,
     fields: []ast::FieldInit,
     rest: bool,
-) Doc!FormatError {
+) !FormatError {
     var count: usize = fields.len()
     if rest {
         count += 1
     }
-    let lead: Doc = f->leading()
-    var written: List<Doc> = f->stage()
-    try f->type_name(mut written, type_name)
-    if variant {
-        try f->take(mut written, Tag.Dot, true)
-        try f->take(mut written, Tag.Ident, true)
-    }
-    let name: Doc = f->list(own written)
+    f->pending()
     let parens: bool = count == 0 && f.in_header
+    if parens {
+        f.p->put(f.src.text, '(')
+    }
+    try f->type_name(type_name)
+    if variant {
+        try f->take(Tag.Dot, true)
+        try f->take(Tag.Ident, true)
+    }
     let was: bool = f->bracketed()
-    let open: doc::Doc = try f->token(Tag.Lbrace)
-    var body: List<Doc> = f->stage()
-    f->trailing(mut body)
+    if count == 0 {
+        try f->take(Tag.Lbrace, true)
+        f->trailing()
+        f->pending()
+        try f->take(Tag.Rbrace, true)
+        if parens {
+            f.p->put(f.src.text, ')')
+        }
+        f.in_header = was
+        return
+    }
+    let group: doc::Group = f.p->begin(false)
+    try f->take(Tag.Lbrace, true)
+    f.p.indent += doc::INDENT_WIDTH
+    f->trailing()
     for i in 0..<count {
-        body->push(Doc.Line)
+        f.p->line(f.src.text, true)
         if i == fields.len() {
-            try f->take(mut body, Tag.DotDot, true)
+            try f->take(Tag.DotDot, true)
             if f.next().tag == Tag.Comma {
-                try f->take(mut body, Tag.Comma, false)
+                try f->take(Tag.Comma, false)
             }
-            f->trailing(mut body)
+            f->trailing()
             break
         }
-        var field: List<Doc> = f->stage()
-        try f->take(mut field, Tag.Ident, true)
+        try f->take(Tag.Ident, true)
         // A pattern may name a field alone, as `{ value }`, which the checker refuses.
         if f.next().tag == Tag.Colon {
             // The value's own parentheses go, so a comment after their `(` follows the `:`.
             let start: u32 = a.expr(fields[i].value.strip_parens(a)).start
-            var value: AfterColon = try f->colon(mut field, start)
-            value.docs->push(try f->whole_value(a, fields[i].value, ValueLayout.Enclosed))
-            f->end_colon(mut field, own value)
+            let value: u32 = try f->colon(start)
+            try f->whole_value(a, fields[i].value, ValueLayout.Enclosed)
+            f.p.indent = value
         }
-        body->push(f->list(own field))
-        try f->item_comma(mut body, i + 1 < count, true)
+        try f->item_comma(i + 1 < count, true)
     }
-    f->pending(mut body)
-    let close: doc::Doc = try f->token(Tag.Rbrace)
-    let lit: Doc
-    if count == 0 {
-        let middle: Doc = f->list(own body)
-        lit = f.docs->save(Layout.List, [name, open, middle, close])
-    } else {
-        let middle: doc::Doc = f->save_stage(Layout.Indent, own body)
-        let group: doc::Doc = f.docs->save(Layout.Group, [open, middle, Doc.Line, close])
-        lit = f.docs->save(Layout.List, [name, group])
-    }
+    f->pending()
+    f.p.indent -= doc::INDENT_WIDTH
+    f.p->line(f.src.text, true)
+    try f->take(Tag.Rbrace, true)
+    f.p->end(group)
     f.in_header = was
-    if parens {
-        return f.docs->save(
-            Layout.List,
-            [lead, Doc.Byte{ value: '(' }, lit, Doc.Byte{ value: ')' }],
-        )
-    }
-    return f.docs->save(Layout.List, [lead, lit])
 }
 
-fn (f: mut Formatter)->if_expr(a: ast::Arena, i: ast::If) Doc!FormatError {
-    var frame = IfFrame{ .. }
-    for let body = try f->if_next(a, i, mut frame) {
-        frame.out->push(try f->block(a, body))
-    }
-    return f->list(own frame.out)
-}
-
-fn (f: mut Formatter)->if_next(
-    a: ast::Arena,
-    i: ast::If,
-    frame: mut IfFrame,
-) ?ast::Stmts!FormatError {
-    let k: usize = frame.branch
-    frame.branch += 1
-    if k < i.branches.len() {
-        let b: ast::Branch = a.branches.get(i.branches)[k]
+fn (f: mut Formatter)->if_expr(a: ast::Arena, i: ast::If) !FormatError {
+    for k, b in a.branches.get(i.branches) {
         if k > 0 {
-            frame.out->push(Doc.Byte{ value: ' ' })
-            try f->take(mut frame.out, Tag.KwElse, true)
-            frame.out->push(Doc.Byte{ value: ' ' })
+            f->space()
+            try f->take(Tag.KwElse, true)
+            f->space()
         }
-        try f->take(mut frame.out, Tag.KwIf, true)
-        frame.out->push(Doc.Byte{ value: ' ' })
+        try f->take(Tag.KwIf, true)
+        f->space()
         if b.go != null {
-            try f->go_short(a, mut frame.out, a.locals.get(b.go))
+            try f->go_short(a, a.locals.get(b.go))
         }
-        frame.out->push(try f->header(a, b.cond))
-        frame.out->push(Doc.Byte{ value: ' ' })
-        return b.block.stmts
+        try f->header(a, b.cond)
+        f->space()
+        try f->block(a, b.block.stmts)
     }
-    if k == i.branches.len() && i.else_block != null {
-        frame.out->push(Doc.Byte{ value: ' ' })
-        try f->take(mut frame.out, Tag.KwElse, true)
-        frame.out->push(Doc.Byte{ value: ' ' })
-        return i.else_block.stmts
+    if i.else_block != null {
+        f->space()
+        try f->take(Tag.KwElse, true)
+        f->space()
+        try f->block(a, i.else_block.stmts)
     }
-    return null
 }
 
-fn (f: mut Formatter)->match_expr(a: ast::Arena, m: ast::Match) Doc!FormatError {
-    var out: List<Doc> = f->stage()
+fn (f: mut Formatter)->match_expr(a: ast::Arena, m: ast::Match) !FormatError {
+    let block: doc::Block = f.p->block()
     let tag: Tag
     if m.go != null {
         tag = Tag.Ident
     } else {
         tag = Tag.KwMatch
     }
-    try f->take(mut out, tag, true)
-    out->push(Doc.Byte{ value: ' ' })
+    try f->take(tag, true)
+    f->space()
     if m.go != null {
-        try f->go_short(a, mut out, a.locals.get(m.go))
+        try f->go_short(a, a.locals.get(m.go))
     }
-    out->push(try f->header(a, m.subject))
-    out->push(Doc.Byte{ value: ' ' })
+    try f->header(a, m.subject)
+    f->space()
     let was: bool = f->bracketed()
-    try f->take(mut out, Tag.Lbrace, true)
-    var body: List<Doc> = f->stage()
+    try f->take(Tag.Lbrace, true)
+    f.p.indent += doc::INDENT_WIDTH
     for arm in a.arms.get(m.arms) {
-        f->own_line_comments(mut body, f.next().start, Gap.None)
-        body->push(Doc.Hardline)
-        var patterns: List<Doc> = f->stage()
+        f->own_line_comments(f.next().start, Gap.None)
+        f.p->hard(f.src.text)
+        let group: doc::Group = f.p->begin(false)
         for k, pat in a.patterns.get(arm.patterns) {
-            patterns->push(try f->pattern(a, pat))
+            try f->pattern(a, pat)
             if k + 1 < arm.patterns.len() {
-                try f->take(mut patterns, Tag.Comma, true)
-                f->own_line_comments(mut patterns, f.next().start, Gap.None)
-                patterns->push(Doc.Line)
+                try f->take(Tag.Comma, true)
+                f->own_line_comments(f.next().start, Gap.None)
+                f.p->line(f.src.text, true)
             }
         }
-        body->push(f->save_stage(Layout.Group, own patterns))
-        body->push(Doc.Byte{ value: ' ' })
-        try f->take(mut body, Tag.FatArrow, true)
-        body->push(Doc.Byte{ value: ' ' })
-        body->push(try f->arm_body(a, arm.body))
+        f.p->end(group)
+        f->space()
+        try f->take(Tag.FatArrow, true)
+        f->space()
+        try f->arm_body(a, arm.body)
     }
     let gap: Gap
     if m.arms.len() == 0 {
@@ -2814,57 +2571,68 @@ fn (f: mut Formatter)->match_expr(a: ast::Arena, m: ast::Match) Doc!FormatError 
     } else {
         gap = Gap.Keep
     }
-    f->own_line_comments(mut body, f.next().start, gap)
-    out->push(f->save_stage(Layout.Indent, own body))
-    out->push(Doc.Hardline)
-    try f->take(mut out, Tag.Rbrace, true)
+    f->own_line_comments(f.next().start, gap)
+    f.p.indent -= doc::INDENT_WIDTH
+    f.p->hard(f.src.text)
+    try f->take(Tag.Rbrace, true)
     f.in_header = was
-    return f->save_stage(Layout.FromLine, own out)
+    f.p->end_block(block)
 }
 
-fn (f: mut Formatter)->arm_body(a: ast::Arena, body: ast::Block) Doc!FormatError {
+fn (f: mut Formatter)->arm_body(a: ast::Arena, body: ast::Block) !FormatError {
     let braced: bool = f.next().tag == Tag.Lbrace
     let comments: bool = f.has_pending(body.end)
     let stmts: []ast::Stmt = a.stmts(body.stmts)
     if braced && (stmts.len() != 1 || !stmts[0].inline_in_arm(a) || comments) {
-        return try f->block(a, body.stmts)
+        try f->block(a, body.stmts)
+        return
     }
     if stmts.len() == 0 {
         return FormatError.Mismatch
     }
-    var unused = List<Doc>.new()
     if braced {
-        try f->take(mut unused, Tag.Lbrace, false)
+        try f->take(Tag.Lbrace, false)
     }
-    let start: usize = f.ti
-    let statement: doc::Doc = try f->stmt(a, stmts[0])
-    var lines = Doc.Softline
-    for t in f.lexed.tokens[start..<f.ti] {
+    let group: doc::Group = f.p->begin(false)
+    f.p->broken('{')
+    f.p.indent += doc::INDENT_WIDTH
+    var fenced = false
+    for t in f.lexed.tokens[f.ti..] {
+        if t.start >= body.end {
+            break
+        }
         if t.tag == Tag.String && f.src.text[usize(t.start)..<usize(t.end)].contains("\n") {
-            lines = Doc.Hardline
+            fenced = true
             break
         }
     }
+    if fenced {
+        f.p->hard(f.src.text)
+    } else {
+        f.p->line(f.src.text, false)
+    }
+    try f->stmt(a, stmts[0])
     if braced {
         f.last_end = f.next().end
-        try f->take(mut unused, Tag.Rbrace, false)
+        try f->take(Tag.Rbrace, false)
     }
-    let nested: doc::Doc = f.docs->save(Layout.Indent, [lines, statement])
-    return f.docs->save(
-        Layout.Group,
-        [Doc.IfBreak{ value: '{' }, nested, Doc.Softline, Doc.IfBreak{ value: '}' }],
-    )
+    f.p.indent -= doc::INDENT_WIDTH
+    f.p->line(f.src.text, false)
+    f.p->broken('}')
+    f.p->end(group)
 }
 
-fn (f: mut Formatter)->pattern(a: ast::Arena, p: ast::Pattern) Doc!FormatError {
+fn (f: mut Formatter)->pattern(a: ast::Arena, p: ast::Pattern) !FormatError {
     let k: ast::PatternKind = p.kind
     match k {
-        ast::PatternKind.Value => return try f->closed_value(a, k.value)
+        ast::PatternKind.Value => {
+            try f->closed_value(a, k.value)
+            return
+        }
         ast::PatternKind.Range => {
             let r: ast::PatternRange = k.value
-            var out: List<Doc> = f->stage()
             if r.start != null {
-                out->push(try f->bound(a, r.start, BoundLayout.Pattern))
+                try f->bound(a, r.start, BoundLayout.Pattern)
             }
             let tag: Tag
             if r.bare {
@@ -2874,11 +2642,10 @@ fn (f: mut Formatter)->pattern(a: ast::Arena, p: ast::Pattern) Doc!FormatError {
             } else {
                 tag = Tag.DotDotLess
             }
-            try f->take(mut out, tag, true)
+            try f->take(tag, true)
             if r.end != null {
-                out->push(try f->bound(a, r.end, BoundLayout.Pattern))
+                try f->bound(a, r.end, BoundLayout.Pattern)
             }
-            return f->list(own out)
         }
     }
 }
@@ -2888,119 +2655,85 @@ enum ParenLayout implements std::Equality {
     StatementReceiver,
 }
 
-fn (f: mut Formatter)->paren(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
-    return try f->paren_layout(a, e, ParenLayout.Value)
+fn (f: mut Formatter)->paren(a: ast::Arena, e: ast::ExprRef) !FormatError {
+    try f->paren_layout(a, e, ParenLayout.Value)
 }
 
 fn (f: mut Formatter)->paren_layout(
     a: ast::Arena,
     e: ast::ExprRef,
     layout: ParenLayout,
-) Doc!FormatError {
-    return try f->operator_tree(a, e, layout)
-}
-
-struct ParenFrame {
-    inner: ast::ExprRef,
-    lead: Doc,
-    open: Doc,
-    body: List<Doc>,
-    extra: usize,
-    written: bool,
-    was: bool,
-}
-
-fn (f: mut Formatter)->open_paren(a: ast::Arena, e: ast::ExprRef) ParenFrame!FormatError {
-    let lead: Doc = f->leading()
+) !FormatError {
+    f->pending()
     let was: bool = f->bracketed()
-    let open: Doc
-    var inner: ast::ExprRef = e
-    let written: bool
-    let k: ast::ExprKind = a.expr(e).kind
-    match k {
-        ast::ExprKind.Paren => {
-            written = true
-            open = try f->token(Tag.Lparen)
-            inner = k.value
-        }
-        _ => {
-            written = false
-            open = Doc.Byte{ value: '(' }
-        }
-    }
-    var body: List<Doc> = f->stage()
-    f->trailing(mut body)
-    body->push(Doc.Softline)
-    var extra: usize = 0
-    for {
-        let p: ast::ExprKind = a.expr(inner).kind
-        match p {
-            ast::ExprKind.Paren => {
-                try f->take(mut body, Tag.Lparen, false)
-                extra += 1
-                inner = p.value
-            }
-            _ => break
-        }
-    }
-    return ParenFrame{
-        inner: inner,
-        lead: lead,
-        open: open,
-        body: own body,
-        extra: extra,
-        written: written,
-        was: was,
-    }
-}
-
-fn (f: mut Formatter)->close_paren(
-    a: ast::Arena,
-    frame: own ParenFrame,
-    value: Doc,
-) Doc!FormatError {
-    var body: List<Doc> = own frame.body
-    body->push(value)
-    for _ in 0..<frame.extra {
-        try f->take(mut body, Tag.Rparen, false)
-    }
-    let close: Doc
-    if frame.written {
-        f->pending(mut body)
-        close = try f->token(Tag.Rparen)
-    } else {
-        close = Doc.Byte{ value: ')' }
-    }
-    f.in_header = frame.was
-    match a.expr(frame.inner).kind {
-        ast::ExprKind.If, ast::ExprKind.Match => {
-            body->drop_first(1)
-            let list: Doc = f->list(own body)
-            return f.docs->save(Layout.List, [frame.lead, frame.open, list, close])
-        }
+    let inner: ast::ExprRef = e.strip_parens(a)
+    var grouped = true
+    match a.expr(inner).kind {
+        ast::ExprKind.If, ast::ExprKind.Match => grouped = false
         _ => {}
     }
-    let indent: doc::Doc = f->save_stage(Layout.Indent, own body)
-    let group: doc::Doc = f.docs->save(Layout.Group, [frame.open, indent, Doc.Softline, close])
-    return f.docs->save(Layout.List, [frame.lead, group])
-}
-
-fn (f: mut Formatter)->leading() Doc {
-    if !f.has_pending(f.next().start) {
-        return Doc.empty()
+    var group: ?doc::Group = null
+    if grouped {
+        group = f.p->begin(false)
     }
-    var out: List<Doc> = f->stage()
-    f->pending(mut out)
-    return f->list(own out)
+    if e == inner {
+        f.p->put(f.src.text, '(')
+    } else {
+        try f->take(Tag.Lparen, true)
+    }
+    if grouped {
+        f.p.indent += doc::INDENT_WIDTH
+    }
+    f->trailing()
+    if grouped {
+        f.p->line(f.src.text, false)
+    }
+    var extra: usize = 0
+    var cur: ast::ExprRef = e
+    for cur != inner {
+        let k: ast::ExprKind = a.expr(cur).kind
+        match k {
+            ast::ExprKind.Paren => cur = k.value
+            _ => return FormatError.Mismatch
+        }
+        if cur != inner {
+            try f->take(Tag.Lparen, false)
+            extra += 1
+        }
+    }
+    if layout == ParenLayout.StatementReceiver || is_method_chain(a, inner) {
+        try f->method_chain(a, inner, ChainLayout.Grouped)
+    } else {
+        try f->expr(a, inner)
+    }
+    for _ in 0..<extra {
+        try f->take(Tag.Rparen, false)
+    }
+    if e != inner {
+        f->pending()
+    }
+    if grouped {
+        f.p.indent -= doc::INDENT_WIDTH
+        f.p->line(f.src.text, false)
+    }
+    if e == inner {
+        f.p->put(f.src.text, ')')
+    } else {
+        try f->take(Tag.Rparen, true)
+    }
+    if group != null {
+        f.p->end(group)
+    }
+    f.in_header = was
 }
 
 fn (f: mut Formatter)->bracket_list<T>(
     a: ast::Arena,
     items: []T,
     commas: bool,
-    item: fn(mut Formatter, ast::Arena, T) Doc!FormatError,
-) Doc!FormatError {
-    return try f->bracket_list_of(a, Tag.Lparen, Tag.Rparen, items, commas, item, Layout.Group)
+    item: fn(mut Formatter, ast::Arena, T) !FormatError,
+) !FormatError {
+    try f->bracket_list_of(a, Tag.Lparen, Tag.Rparen, items, commas, item, ArgMode.Group)
 }
 
 fn (f: mut Formatter)->bracket_list_of<T>(
@@ -3009,48 +2742,52 @@ fn (f: mut Formatter)->bracket_list_of<T>(
     close_tag: Tag,
     items: []T,
     commas: bool,
-    item: fn(mut Formatter, ast::Arena, T) Doc!FormatError,
-    kind: Layout,
-) Doc!FormatError {
-    let lead: Doc = f->leading()
+    item: fn(mut Formatter, ast::Arena, T) !FormatError,
+    kind: ArgMode,
+) !FormatError {
+    f->pending()
     let was: bool = f->bracketed()
-    let open: doc::Doc = try f->token(open_tag)
-    var body: List<Doc> = f->stage()
+    if items.len() == 0 {
+        try f->take(open_tag, true)
+        f->pending()
+        try f->take(close_tag, true)
+        f.in_header = was
+        return
+    }
+    let group: doc::Group = f.p->begin(kind == ArgMode.Head)
+    try f->take(open_tag, true)
+    f.p.indent += doc::INDENT_WIDTH
     for i, element in items {
         if i == 0 {
-            f->trailing(mut body)
-            body->push(Doc.Softline)
+            f->trailing()
+            f.p->line(f.src.text, false)
         } else {
-            body->push(Doc.Line)
+            f.p->line(f.src.text, true)
         }
-        body->push(try item(mut f, a, element))
-        try f->item_comma(mut body, i + 1 < items.len(), commas)
+        try item(mut f, a, element)
+        try f->item_comma(i + 1 < items.len(), commas)
     }
-    f->pending(mut body)
-    let close: doc::Doc = try f->token(close_tag)
+    f->pending()
+    f.p.indent -= doc::INDENT_WIDTH
+    f.p->line(f.src.text, false)
+    try f->take(close_tag, true)
+    f.p->end(group)
     f.in_header = was
-    if items.len() == 0 {
-        let list: Doc = f->list(own body)
-        return f.docs->save(Layout.List, [lead, open, list, close])
-    }
-    let indent: doc::Doc = f->save_stage(Layout.Indent, own body)
-    let group: doc::Doc = f.docs->save(kind, [open, indent, Doc.Softline, close])
-    return f.docs->save(Layout.List, [lead, group])
 }
 
-fn (f: mut Formatter)->item_comma(body: mut List<Doc>, more: bool, commas: bool) !FormatError {
+fn (f: mut Formatter)->item_comma(more: bool, commas: bool) !FormatError {
     if more {
-        body->push(Doc.Byte{ value: ',' })
-        try f->take(mut body, Tag.Comma, false)
+        f.p->put(f.src.text, ',')
+        try f->take(Tag.Comma, false)
     } else {
         if commas {
-            body->push(Doc.IfBreak{ value: ',' })
+            f.p->broken(',')
         }
         if f.next().tag == Tag.Comma {
-            try f->take(mut body, Tag.Comma, false)
+            try f->take(Tag.Comma, false)
         }
     }
-    f->trailing(mut body)
+    f->trailing()
 }
 
 fn (f: mut Formatter)->arg_list(
@@ -3058,19 +2795,20 @@ fn (f: mut Formatter)->arg_list(
     values: []ast::ExprRef,
     commas: bool,
     end: u32,
-) Doc!FormatError {
+) !FormatError {
     let mode: ArgMode = f.arg_mode(a, values, end)
-    let root: ArgFrame = try f->open_args(
-        null,
-        values.len(),
-        commas,
-        mode,
-        f->stage(),
-        Tag.Lparen,
-        Tag.Rparen,
-        0,
-    )
-    return try f->expr_lists(a, values, own root)
+    if mode == ArgMode.Hug {
+        let was: bool = f->bracketed()
+        try f->take(Tag.Lparen, true)
+        try f->whole_value(a, values[0], ValueLayout.Enclosed)
+        if f.next().tag == Tag.Comma {
+            try f->take(Tag.Comma, false)
+        }
+        try f->take(Tag.Rparen, true)
+        f.in_header = was
+    } else {
+        try f->bracket_list_of(a, Tag.Lparen, Tag.Rparen, values, commas, Formatter.arg_item, mode)
+    }
 }
 
 fn (f: Formatter).arg_mode(a: ast::Arena, values: []ast::ExprRef, end: u32) ArgMode {
@@ -3123,36 +2861,35 @@ fn (f: Formatter).hugs_array(a: ast::Arena, values: []ast::ExprRef, end: u32) bo
     return true
 }
 
-fn (f: mut Formatter)->expr_stmt(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
+fn (f: mut Formatter)->expr_stmt(a: ast::Arena, e: ast::ExprRef) !FormatError {
     let k: ast::ExprKind = a.expr(e).kind
     match k {
         ast::ExprKind.MethodCall => {
             let inner: ast::ExprRef = k.object.strip_parens(a)
             match a.expr(inner).kind {
                 ast::ExprKind.MethodCall => {
-                    let receiver: Doc
                     if inner != k.object {
-                        receiver = try f->paren_layout(a, k.object, ParenLayout.StatementReceiver)
+                        try f->paren_layout(a, k.object, ParenLayout.StatementReceiver)
                     } else {
-                        receiver = try f->method_chain(a, k.object, ChainLayout.Bare)
+                        try f->method_chain(a, k.object, ChainLayout.Bare)
                     }
-                    return try f->expr_suffix(a, e, receiver)
+                    try f->expr_suffix(a, e)
+                    return
                 }
                 _ => {}
             }
         }
         // Not a statement the checker takes, but its error needs the lines to parse.
-        ast::ExprKind.Binary => return try f->value_layout(a, e)
+        ast::ExprKind.Binary => {
+            try f->value_layout(a, e)
+            return
+        }
         _ => {}
     }
-    return try f->expr(a, e)
+    try f->expr(a, e)
 }
 
-fn (f: mut Formatter)->method_suffix(
-    a: ast::Arena,
-    out: mut List<Doc>,
-    e: ast::ExprRef,
-) !FormatError {
+fn (f: mut Formatter)->method_suffix(a: ast::Arena, e: ast::ExprRef) !FormatError {
     let x: ast::Expr = a.expr(e)
     let k: ast::ExprKind = x.kind
     match k {
@@ -3163,16 +2900,16 @@ fn (f: mut Formatter)->method_suffix(
             } else {
                 dot = Tag.Dot
             }
-            try f->take(mut out, dot, true)
+            try f->take(dot, true)
             let name: Tag
             if f.next().tag == Tag.Keyword {
                 name = Tag.Keyword
             } else {
                 name = Tag.Ident
             }
-            try f->take(mut out, name, true)
-            try f->type_args(a, mut out, k.type_args)
-            out->push(try f->arg_list(a, a.operands.get(k.args), true, x.end))
+            try f->take(name, true)
+            try f->type_args(a, k.type_args)
+            try f->arg_list(a, a.operands.get(k.args), true, x.end)
         }
         _ => return FormatError.Mismatch
     }
@@ -3188,7 +2925,7 @@ fn (f: mut Formatter)->method_chain(
     a: ast::Arena,
     e: ast::ExprRef,
     layout: ChainLayout,
-) Doc!FormatError {
+) !FormatError {
     var calls = List<ast::ExprRef>.new()
     var receiver: ast::ExprRef = e
     for {
@@ -3201,240 +2938,122 @@ fn (f: mut Formatter)->method_chain(
             _ => break
         }
     }
-    let lead: Doc = f->leading()
-    let value: doc::Doc = try f->expr(a, receiver)
-    return try f->finish_method_chain(a, calls, lead, value, layout)
-}
-
-fn (f: mut Formatter)->finish_method_chain(
-    a: ast::Arena,
-    calls: []ast::ExprRef,
-    lead: Doc,
-    receiver: Doc,
-    layout: ChainLayout,
-) Doc!FormatError {
-    var out: List<Doc> = f->stage()
-    out->push(receiver)
-    for e in calls.reversed() {
-        f->trailing(mut out)
-        out->push(Doc.Softline)
-        try f->method_suffix(a, mut out, e)
-    }
-    let joined: Doc
+    f->pending()
+    let group: ?doc::Group
     match layout {
-        ChainLayout.Bare => {
-            let list: Doc = f->list(own out)
-            joined = f->wrap_broken(list)
-        }
-        ChainLayout.Enclosed => joined = f->save_stage(Layout.Group, own out)
-        ChainLayout.Grouped => joined = f->list(own out)
+        ChainLayout.Bare => group = f->open_wrap()
+        ChainLayout.Enclosed => group = f.p->begin(false)
+        ChainLayout.Grouped => group = null
     }
-    return f.docs->save(Layout.List, [lead, joined])
-}
-
-fn (f: mut Formatter)->chain(a: ast::Arena, e: ast::ExprRef) Doc!FormatError {
-    return try f->operator_tree(a, e, null)
-}
-
-struct BinaryFrame {
-    lead: Doc,
-    first: ast::ExprRef,
-    rest: List<ast::ExprRef>,
-    out: List<Doc>,
-    tail: List<Doc>,
-    indent: bool,
-}
-
-enum OperatorWork {
-    Paren {
-        frame: ParenFrame,
-    },
-    Binary {
-        frame: BinaryFrame,
-    },
-}
-
-fn (f: mut Formatter)->open_chain(
-    a: ast::Arena,
-    e: ast::ExprRef,
-    indent: bool,
-) BinaryFrame!FormatError {
-    let kind: ast::ExprKind = a.expr(e).kind
-    let op: ast::BinOp
-    match kind {
-        ast::ExprKind.Binary => op = kind.op
-        _ => return FormatError.Mismatch
+    try f->expr(a, receiver)
+    for call in calls.reversed() {
+        f->trailing()
+        f.p->line(f.src.text, false)
+        try f->method_suffix(a, call)
     }
-    let group: ast::Group = op.group()
-    var rest = List<ast::ExprRef>.new()
-    var first: ast::ExprRef = e
-    for {
-        let b: ast::ExprKind = a.expr(first).kind
-        match b {
-            ast::ExprKind.Binary => {
-                if b.op != op && (group == ast::Group.Bitwise || b.op.group() != group) {
-                    break
-                }
-                rest->push(first)
-                first = b.lhs
-            }
-            _ => break
+    if group != null {
+        match layout {
+            ChainLayout.Bare => f->close_wrap(group)
+            _ => f.p->end(group)
         }
     }
-    let lead: Doc = f->leading()
-    var tail: List<Doc> = f->stage()
-    if rest.len() == 1 && f.null_first(a, e) {
-        let right: ast::ExprRef = try f->null_last(a, mut tail, e)
-        first = right
-        rest->clear()
-    }
-    return BinaryFrame{
-        lead: lead,
-        first: first,
-        rest: own rest,
-        out: f->stage(),
-        tail: own tail,
-        indent: indent,
-    }
 }
 
-fn (f: mut Formatter)->chain_next(a: ast::Arena, frame: mut BinaryFrame) ?ast::ExprRef!FormatError {
-    let step: ?ast::ExprRef = frame.rest->pop()
-    if step == null {
-        return null
-    }
-    let k: ast::ExprKind = a.expr(step).kind
+// Left operands in the same precedence class share one group. A tighter operand may break
+// separately, one level deeper. Keep the common two-operand case off the work list.
+fn (f: mut Formatter)->chain(a: ast::Arena, e: ast::ExprRef) !FormatError {
+    let k: ast::ExprKind = a.expr(e).kind
     match k {
         ast::ExprKind.Binary => {
-            f->trailing(mut frame.out)
-            frame.out->push(Doc.Line)
-            if k.catch {
-                try f->take(mut frame.out, Tag.Ident, true)
+            let op: ast::BinOp = k.op
+            let class: ast::Group = op.group()
+            var first: ast::ExprRef = k.lhs
+            var rest = List<ast::ExprRef>.new()
+            for {
+                let b: ast::ExprKind = a.expr(first).kind
+                match b {
+                    ast::ExprKind.Binary => {
+                        if b.op != op && (class == ast::Group.Bitwise || b.op.group() != class) {
+                            break
+                        }
+                        rest->push(first)
+                        first = b.lhs
+                    }
+                    _ => break
+                }
+            }
+            f->pending()
+            let group: doc::Group = f.p->begin(false)
+            if (
+                rest.len() == 0
+                && is_equality(k)
+                && is_null(a, k.lhs)
+                && !is_null(a, k.rhs.strip_parens(a))
+                && !f.has_pending(a.expr(k.rhs).end)
+            ) {
+                let nul: Token = f.next()
+                try f->take(Tag.KwNull, false)
+                let token: Token = f.next()
+                try f->take(op.syntax().first, false)
+                try f->operand(a, k.rhs)
+                f.p->line(f.src.text, true)
+                f.p->span(f.src.text, token.start, token.end)
+                f->space()
+                f.p->span(f.src.text, nul.start, nul.end)
             } else {
-                try f->take_binary_op(mut frame.out, k.op)
+                try f->operand(a, first)
+                for step in rest.reversed() {
+                    let b: ast::ExprKind = a.expr(step).kind
+                    match b {
+                        ast::ExprKind.Binary => try f->rhs(a, b.op, b.catch, b.rhs)
+                        _ => return FormatError.Mismatch
+                    }
+                }
+                try f->rhs(a, op, k.catch, k.rhs)
             }
-            let len: usize = frame.out.len()
-            f->trailing(mut frame.out)
-            if len == frame.out.len() {
-                frame.out->push(Doc.Byte{ value: ' ' })
-            }
-            return k.rhs
+            f.p->end(group)
         }
         _ => return FormatError.Mismatch
     }
 }
 
-fn (f: mut Formatter)->operator_tree(
-    a: ast::Arena,
-    e: ast::ExprRef,
-    paren: ?ParenLayout,
-) Doc!FormatError {
-    var work = List<OperatorWork>.new()
-    var next: ast::ExprRef = e
-    var requested: ?ParenLayout = paren
-    var nested = false
-    for {
-        let k: ast::ExprKind = a.expr(next).kind
-        match k {
-            ast::ExprKind.Paren => requested = requested ?? ParenLayout.Value
-            _ => {}
+fn (f: mut Formatter)->operand(a: ast::Arena, ref: ast::ExprRef) !FormatError {
+    match a.expr(ref).kind {
+        ast::ExprKind.Binary => {
+            f.p.indent += doc::INDENT_WIDTH
+            try f->expr(a, ref)
+            f.p.indent -= doc::INDENT_WIDTH
         }
-        var value = Doc.empty()
-        if requested != null {
-            let frame: ParenFrame = try f->open_paren(a, next)
-            let inner: ast::ExprRef = frame.inner
-            if requested == ParenLayout.StatementReceiver || is_method_chain(a, inner) {
-                let result: doc::Doc = try f->method_chain(a, inner, ChainLayout.Grouped)
-                value = try f->close_paren(a, own frame, result)
-            } else {
-                work->push(OperatorWork.Paren{ frame: own frame })
-                next = inner
-                requested = null
-                nested = false
-                continue
-            }
-        } else {
-            match k {
-                ast::ExprKind.Binary => {
-                    let frame: BinaryFrame = try f->open_chain(a, next, nested)
-                    next = frame.first
-                    work->push(OperatorWork.Binary{ frame: own frame })
-                    nested = true
-                    continue
-                }
-                _ => value = try f->expr(a, next)
-            }
-        }
-        for {
-            let task: ?OperatorWork = work->pop()
-            if task == null {
-                return value
-            }
-            match task {
-                OperatorWork.Paren => value = try f->close_paren(a, own task.frame, value)
-                OperatorWork.Binary => {
-                    var frame: BinaryFrame = own task.frame
-                    frame.out->push(value)
-                    let rhs: ?ast::ExprRef = try f->chain_next(a, mut frame)
-                    if rhs != null {
-                        next = rhs
-                        nested = true
-                        requested = null
-                        work->push(OperatorWork.Binary{ frame: own frame })
-                        break
-                    }
-                    let lead: Doc = frame.lead
-                    let indent: bool = frame.indent
-                    frame.out->append(frame.tail[0..])
-                    f->recycle(own frame.tail)
-                    let group: doc::Doc = f->save_stage(Layout.Group, own frame.out)
-                    value = f.docs->save(Layout.List, [lead, group])
-                    if indent {
-                        value = f.docs->save(Layout.Indent, [value])
-                    }
-                }
-            }
-        }
+        _ => try f->expr(a, ref)
     }
 }
 
-fn (f: mut Formatter)->take_binary_op(out: mut List<Doc>, op: ast::BinOp) !FormatError {
+fn (f: mut Formatter)->rhs(
+    a: ast::Arena,
+    op: ast::BinOp,
+    caught: bool,
+    ref: ast::ExprRef,
+) !FormatError {
+    f->trailing()
+    f.p->line(f.src.text, true)
+    if caught {
+        try f->take(Tag.Ident, true)
+    } else {
+        try f->take_binary_op(op)
+    }
+    let ci: usize = f.ci
+    f->trailing()
+    if ci == f.ci {
+        f->space()
+    }
+    try f->operand(a, ref)
+}
+
+fn (f: mut Formatter)->take_binary_op(op: ast::BinOp) !FormatError {
     let s: ast::Syntax = op.syntax()
-    try f->take(mut out, s.first, true)
+    try f->take(s.first, true)
     if s.second != null {
-        try f->take(mut out, s.second, true)
-    }
-}
-
-fn (f: Formatter).null_first(a: ast::Arena, e: ast::ExprRef) bool {
-    let b: ast::ExprKind = a.expr(e).kind
-    match b {
-        ast::ExprKind.Binary => {
-            return (
-                is_equality(b)
-                && is_null(a, b.lhs)
-                && !is_null(a, b.rhs.strip_parens(a))
-                && !f.has_pending(a.expr(b.rhs).end)
-            )
-        }
-        _ => return false
-    }
-}
-
-fn (f: mut Formatter)->null_last(
-    a: ast::Arena,
-    tail: mut List<Doc>,
-    e: ast::ExprRef,
-) ast::ExprRef!FormatError {
-    let b: ast::ExprKind = a.expr(e).kind
-    match b {
-        ast::ExprKind.Binary => {
-            let nul: doc::Doc = try f->token(Tag.KwNull)
-            let op: doc::Doc = try f->token(b.op.syntax().first)
-            tail->append([Doc.Line, op, Doc.Byte{ value: ' ' }, nul])
-            return b.rhs
-        }
-        _ => return FormatError.Mismatch
+        try f->take(s.second, true)
     }
 }
 
@@ -3584,6 +3203,7 @@ pub fn surface(
     var f = Formatter.init(own src, own lexed)
     f.lexed.comments->clear()
     f.flat_members = true
+    f.p.width = u32.MAX
     for d in file.decls {
         let at: ?u32 = surface_start(d, scope)
         if at == null {
@@ -3596,7 +3216,9 @@ pub fn surface(
             }
             // Recovery can leave one declaration out of step with its tokens. The next one seeks to
             // its own start, independent of this one.
-            f.docs->clear()
+            f.p->clear()
+            f.p->start()
+            f.in_header = false
         }
     }
 }
@@ -3624,34 +3246,25 @@ fn (f: mut Formatter)->surface_decl(
     }
     try f->seek(at, modifiers)
     let start: u32 = f.next().start
-    var head = List<Doc>.new()
-    try f->decl_prefix(mut head, decl_public(d), foreign, js)
+    try f->decl_prefix(decl_public(d), foreign, js)
     match d {
         ast::Decl.Struct => {
             let st: ast::Struct = d.value
-            try f->type_head(
-                mut head,
-                Tag.KwStruct,
-                st.params,
-                st.implements_,
-                st.conditions,
-                false,
-            )
-            let line: String = f->surface_line(own head)
+            try f->type_head(Tag.KwStruct, st.params, st.implements_, st.conditions, false)
+            let line: String = f->surface_line()
             try sink->add(SurfaceKind.Struct, null, st.name, start, st.end + 1, st.marks, line)
             try f->surface_fields(file.arena, st.name, st.fields, scope, mut sink)
         }
         ast::Decl.Enum => {
             let en: ast::Enum = d.value
-            try f->type_head(mut head, Tag.KwEnum, en.params, en.implements_, en.conditions, false)
-            let line: String = f->surface_line(own head)
+            try f->type_head(Tag.KwEnum, en.params, en.implements_, en.conditions, false)
+            let line: String = f->surface_line()
             try sink->add(SurfaceKind.Enum, null, en.name, start, en.end + 1, [], line)
             for variant in en.variants {
                 try f->seek(variant.name.start, 0)
-                head = List<Doc>.new()
                 let first: usize = f.ti
-                try f->variant_item(file.arena, mut head, variant)
-                let item: String = f->surface_line(own head)
+                try f->variant_item(file.arena, variant)
+                let item: String = f->surface_line()
                 try sink->add(
                     SurfaceKind.Variant,
                     en.name.text(f.src).clone(),
@@ -3669,14 +3282,13 @@ fn (f: mut Formatter)->surface_decl(
         }
         ast::Decl.Interface => {
             let it: ast::Interface = d.value
-            try f->interface_head(mut head, it)
-            let line: String = f->surface_line(own head)
+            try f->interface_head(it)
+            let line: String = f->surface_line()
             try sink->add(SurfaceKind.Interface, null, it.name, start, it.end + 1, [], line)
             for fun in it.fns {
                 try f->seek(fun.start, 0)
-                head = List<Doc>.new()
-                try f->fn_head(mut head, fun)
-                let item: String = f->surface_line(own head)
+                try f->fn_head(file.arena, fun)
+                let item: String = f->surface_line()
                 try sink->add(
                     SurfaceKind.Requirement,
                     it.name.text(f.src).clone(),
@@ -3689,18 +3301,18 @@ fn (f: mut Formatter)->surface_decl(
             }
         }
         ast::Decl.Alias => {
-            try f->alias_decl(mut head, d.value)
-            let line: String = f->surface_line(own head)
+            try f->alias_decl(d.value)
+            let line: String = f->surface_line()
             try sink->add(SurfaceKind.Alias, null, d.value.name, start, f.last_end, [], line)
         }
         ast::Decl.Const => {
-            head->push(try f->const_decl(file.arena, d.value))
-            let line: String = f->surface_line(own head)
+            try f->const_decl(file.arena, d.value)
+            let line: String = f->surface_line()
             try sink->add(SurfaceKind.Const, null, d.value.name, start, f.last_end, [], line)
         }
         ast::Decl.Builtin => {
-            try f->builtin_decl(mut head, d.value)
-            let line: String = f->surface_line(own head)
+            try f->builtin_decl(d.value)
+            let line: String = f->surface_line()
             try sink->add(SurfaceKind.Builtin, null, d.value.name, start, f.last_end, [], line)
         }
         ast::Decl.Func => {
@@ -3711,7 +3323,7 @@ fn (f: mut Formatter)->surface_decl(
             } else {
                 end = fun.end + 1
             }
-            let rendered: !FormatError = f->fn_head(mut head, fun)
+            let rendered: !FormatError = f->fn_head(file.arena, fun)
             if rendered.error != null {
                 // An incomplete signature still has a known prefix and body span.
                 if scope == Surface.All {
@@ -3719,7 +3331,7 @@ fn (f: mut Formatter)->surface_decl(
                 }
                 return rendered.error
             }
-            let line: String = f->surface_line(own head)
+            let line: String = f->surface_line()
             try sink->function(fun, start, end, line)
         }
         ast::Decl.Test => return FormatError.Mismatch
@@ -3742,9 +3354,8 @@ fn (f: mut Formatter)->surface_fields(
         }
         try f->seek(field.name.start, modifiers)
         let start: u32 = f.next().start
-        var head = List<Doc>.new()
-        try f->field_item(a, mut head, field)
-        let line: String = f->surface_line(own head)
+        try f->field_item(a, field)
+        let line: String = f->surface_line()
         try sink->add(
             SurfaceKind.Field,
             parent.text(f.src).clone(),
@@ -3793,11 +3404,11 @@ fn (f: mut Formatter)->seek(at: u32, modifiers: usize) !FormatError {
     f.last_end = f.next().start
 }
 
-fn (f: mut Formatter)->surface_line(parts: own List<Doc>) String {
-    let root: doc::Doc = f.docs->save(Layout.List, parts)
-    let line: String = f.docs.print(f.src.text, root, u32.MAX)
-    f.docs->clear()
-    return one_line(line)
+fn (f: mut Formatter)->surface_line() String {
+    let line: String = one_line(String.over(f.p.out))
+    f.p->clear()
+    f.p->start()
+    return line
 }
 
 pub enum Outcome {
@@ -3891,20 +3502,20 @@ pub fn format_checked_lexed(
     return workspace->checked(mut src, file, mut tokens)
 }
 
-// Checks formatting while retaining document and printer buffers for the next file.
+// Checks formatting while retaining printer buffers for the next file.
 pub fn (w: mut FormatWorkspace)->checked(
     src: mut diag::Source,
     file: ast::File,
     tokens: mut lexer::Lexed,
 ) Outcome {
-    let formatted: !FormatError = w->print(mut src, file, mut tokens)
+    let formatted: !FormatError = w->print(mut src, file, mut tokens, true)
     if formatted.error != null {
         return Outcome.Bug
     }
     if w.matches(src.text) {
         return Outcome.Unchanged
     }
-    let new_text = String.over(w.printer.out).clone()
+    let new_text = String.over(w.formatter.p.out).clone()
 
     var new_src = diag::Source.init(src.name.clone(), own new_text)
     new_src.in_std = src.in_std
@@ -3937,7 +3548,7 @@ pub fn (w: mut FormatWorkspace)->checked(
     if !same_comments(src.text, tokens.comments, new_src.text, new_lexed.comments) {
         return Outcome.Bug
     }
-    let again: !FormatError = w->print(mut new_src, new_file, mut new_lexed)
+    let again: !FormatError = w->print(mut new_src, new_file, mut new_lexed, true)
     if again.error != null || !w.matches(new_src.text) {
         return Outcome.Bug
     }
@@ -5400,26 +5011,7 @@ enum ArgMode implements std::Equality {
     Hug,
 }
 
-struct ArgFrame {
-    ref: ?ast::ExprRef,
-    count: usize,
-    at: usize = 0,
-    commas: bool,
-    mode: ArgMode,
-    was_header: bool,
-    close_tag: Tag,
-    parens: usize,
-    prefix: List<Doc>,
-    lead: Doc,
-    open: Doc,
-    body: List<Doc> = List<Doc>.new(),
-}
-
-fn (f: mut Formatter)->call_head(
-    a: ast::Arena,
-    out: mut List<Doc>,
-    ref: ast::ExprRef,
-) bool!FormatError {
+fn (f: mut Formatter)->call_head(a: ast::Arena, ref: ast::ExprRef) bool!FormatError {
     let e: ast::Expr = a.expr(ref)
     let k: ast::ExprKind = e.kind
     match k {
@@ -5428,250 +5020,33 @@ fn (f: mut Formatter)->call_head(
             let conversion: bool = checked::Type.from_name(name) != null || name.starts_with("[")
             if e.start < k.callee.start {
                 if f.next().tag == Tag.Dot {
-                    out->push(try f->token(Tag.Dot))
+                    try f->take(Tag.Dot, true)
                 } else {
-                    out->push(try f->token(Tag.Ident))
-                    out->push(Doc.Byte{ value: ' ' })
+                    try f->take(Tag.Ident, true)
+                    f->space()
                 }
             }
-            try f->type_name(mut out, k.callee.spelling)
-            try f->type_args(a, mut out, k.type_args)
+            try f->type_name(k.callee.spelling)
+            try f->type_args(a, k.type_args)
             return !conversion
         }
         _ => return FormatError.Mismatch
     }
 }
 
-fn (f: mut Formatter)->path_call_head(
-    a: ast::Arena,
-    out: mut List<Doc>,
-    ref: ast::ExprRef,
-) !FormatError {
+fn (f: mut Formatter)->path_call_head(a: ast::Arena, ref: ast::ExprRef) !FormatError {
     let k: ast::ExprKind = a.expr(ref).kind
     match k {
         ast::ExprKind.PathCall => {
-            out->push(try f->token(Tag.Ident))
+            try f->take(Tag.Ident, true)
             for _ in 0..<k.module.text(f.src).count("::") {
-                out->push(try f->token(Tag.ColonColon))
-                out->push(try f->token(Tag.Ident))
+                try f->take(Tag.ColonColon, true)
+                try f->take(Tag.Ident, true)
             }
-            out->push(try f->token(Tag.ColonColon))
-            out->push(try f->token(f.next().tag))
-            try f->type_args(a, mut out, k.type_args)
+            try f->take(Tag.ColonColon, true)
+            try f->take(f.next().tag, true)
+            try f->type_args(a, k.type_args)
         }
         _ => return FormatError.Mismatch
     }
-}
-
-fn (f: mut Formatter)->open_args(
-    ref: ?ast::ExprRef,
-    count: usize,
-    commas: bool,
-    mode: ArgMode,
-    prefix: own List<Doc>,
-    open_tag: Tag,
-    close_tag: Tag,
-    parens: usize,
-) ArgFrame!FormatError {
-    let lead: Doc
-    if mode == ArgMode.Hug {
-        lead = Doc.empty()
-    } else {
-        lead = f->leading()
-    }
-    let was: bool = f->bracketed()
-    let open: doc::Doc = try f->token(open_tag)
-    return ArgFrame{
-        ref: ref,
-        count: count,
-        commas: commas,
-        mode: mode,
-        was_header: was,
-        close_tag: close_tag,
-        parens: parens,
-        prefix: own prefix,
-        lead: lead,
-        open: open,
-        body: f->stage(),
-        ..
-    }
-}
-
-fn (f: mut Formatter)->open_nested_args(a: ast::Arena, e: ast::ExprRef) ?ArgFrame!FormatError {
-    let inner: ast::ExprRef = e.strip_parens(a)
-    let node: ast::Expr = a.expr(inner)
-    let k: ast::ExprKind = node.kind
-    let open_tag: Tag
-    let close_tag: Tag
-    match k {
-        ast::ExprKind.Call => {
-            open_tag = Tag.Lparen
-            close_tag = Tag.Rparen
-        }
-        ast::ExprKind.PathCall => {
-            if k.value {
-                return null
-            }
-            open_tag = Tag.Lparen
-            close_tag = Tag.Rparen
-        }
-        ast::ExprKind.ArrayLit => {
-            open_tag = Tag.Lbracket
-            close_tag = Tag.Rbracket
-        }
-        ast::ExprKind.Tuple, ast::ExprKind.Positional => {
-            open_tag = Tag.Lbrace
-            close_tag = Tag.Rbrace
-        }
-        _ => return null
-    }
-    var unused = List<Doc>.new()
-    var here: ast::ExprRef = e
-    var parens: usize = 0
-    for here != inner {
-        let p: ast::ExprKind = a.expr(here).kind
-        match p {
-            ast::ExprKind.Paren => {
-                try f->take(mut unused, Tag.Lparen, false)
-                parens += 1
-                here = p.value
-            }
-            _ => return FormatError.Mismatch
-        }
-    }
-    var prefix: List<Doc> = f->stage()
-    var commas = true
-    var mode = ArgMode.Group
-    match k {
-        ast::ExprKind.Call => {
-            commas = try f->call_head(a, mut prefix, inner)
-            mode = f.arg_mode(a, a.operands.get(k.args), node.end)
-        }
-        ast::ExprKind.PathCall => {
-            try f->path_call_head(a, mut prefix, inner)
-            mode = f.arg_mode(a, a.operands.get(k.args), node.end)
-        }
-        ast::ExprKind.Tuple => prefix->push(try f->token(Tag.Dot))
-        ast::ExprKind.Positional => {
-            if k.type_name != null {
-                try f->type_name(mut prefix, k.type_name.spelling)
-            }
-            if k.variant != null {
-                try f->take(mut prefix, Tag.Dot, true)
-                try f->take(mut prefix, Tag.Ident, true)
-            }
-        }
-        _ => {}
-    }
-    return try f->open_args(
-        inner,
-        args_for(a, inner).len(),
-        commas,
-        mode,
-        own prefix,
-        open_tag,
-        close_tag,
-        parens,
-    )
-}
-
-fn args_for(a: ast::Arena, ref: ast::ExprRef) []ast::ExprRef in a {
-    let k: ast::ExprKind = a.expr(ref).kind
-    match k {
-        ast::ExprKind.Call => return a.operands.get(k.args)
-        ast::ExprKind.PathCall => return a.operands.get(k.args)
-        ast::ExprKind.ArrayLit => return a.operands.get(k.items)
-        ast::ExprKind.Tuple => return a.operands.get(k.items)
-        ast::ExprKind.Positional => return a.operands.get(k.items)
-        _ => return []
-    }
-}
-
-fn (f: mut Formatter)->expr_lists(
-    a: ast::Arena,
-    root_values: []ast::ExprRef,
-    root: own ArgFrame,
-) Doc!FormatError {
-    var cur: ArgFrame = own root
-    var stack = List<ArgFrame>.new()
-    for {
-        if cur.at == cur.count {
-            let value: doc::Doc = try f->close_args(own cur)
-            let parent: ?ArgFrame = stack->pop()
-            if parent == null {
-                return value
-            }
-            cur = own parent
-            try f->push_arg(mut cur, value)
-            continue
-        }
-        if cur.mode != ArgMode.Hug {
-            if cur.at == 0 {
-                f->trailing(mut cur.body)
-                cur.body->push(Doc.Softline)
-            } else {
-                cur.body->push(Doc.Line)
-            }
-        }
-        let e: ast::ExprRef
-        if cur.ref != null {
-            e = args_for(a, cur.ref)[cur.at]
-        } else {
-            e = root_values[cur.at]
-        }
-        let opened: ?ArgFrame = try f->open_nested_args(a, e)
-        if opened != null {
-            stack->push(own cur)
-            cur = own opened
-        } else {
-            let value: doc::Doc = try f->whole_value(a, e, ValueLayout.Enclosed)
-            try f->push_arg(mut cur, value)
-        }
-    }
-}
-
-fn (f: mut Formatter)->push_arg(frame: mut ArgFrame, value: Doc) !FormatError {
-    frame.body->push(value)
-    frame.at += 1
-    if frame.mode == ArgMode.Hug {
-        if f.next().tag == Tag.Comma {
-            try f->take(mut frame.body, Tag.Comma, false)
-        }
-    } else {
-        try f->item_comma(mut frame.body, frame.at < frame.count, frame.commas)
-    }
-}
-
-fn (f: mut Formatter)->close_args(frame: own ArgFrame) Doc!FormatError {
-    let list: Doc
-    if frame.mode == ArgMode.Hug {
-        let close: doc::Doc = try f->token(frame.close_tag)
-        let body: Doc = f->list(own frame.body)
-        list = f.docs->save(Layout.List, [frame.open, body, close])
-    } else {
-        f->pending(mut frame.body)
-        let close: doc::Doc = try f->token(frame.close_tag)
-        if frame.count == 0 {
-            let body: Doc = f->list(own frame.body)
-            list = f.docs->save(Layout.List, [frame.lead, frame.open, body, close])
-        } else {
-            let layout: Layout
-            if frame.mode == ArgMode.Head {
-                layout = Layout.Head
-            } else {
-                layout = Layout.Group
-            }
-            let indent: doc::Doc = f->save_stage(Layout.Indent, own frame.body)
-            let group: doc::Doc = f.docs->save(layout, [frame.open, indent, Doc.Softline, close])
-            list = f.docs->save(Layout.List, [frame.lead, group])
-        }
-    }
-    f.in_header = frame.was_header
-    var prefix: List<Doc> = own frame.prefix
-    for _ in 0..<frame.parens {
-        try f->take(mut prefix, Tag.Rparen, false)
-    }
-    f->finish_skipped_closers(frame.parens)
-    prefix->push(list)
-    return f->list(own prefix)
 }

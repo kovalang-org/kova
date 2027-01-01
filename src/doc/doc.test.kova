@@ -1,151 +1,106 @@
-import std
 import std::testing
 
-test "a group breaks only when it doesn't fit" {
-    var arena = Arena{ .. }
-    let first_arg: Doc = arena->text("a,")
-    let opening: Doc = arena->text("f(")
-    let before_comment: Doc = arena->text("x:")
-    let inner: Doc = arena->save(
-        Layout.Indent,
-        [Doc.Softline, first_arg, Doc.Line, Doc.Byte{ value: 'b' }],
-    )
-    let doc: Doc = arena->save(Layout.Group, [opening, inner, Doc.Softline, Doc.Byte{ value: ')' }])
-    testing::expect(arena.print("", doc, 7) == "f(a, b)")
-    testing::expect(arena.print("", doc, 6) == "f(\n    a,\n    b\n)")
-    let group: Doc = arena->save(
-        Layout.Group,
-        [Doc.Byte{ value: 'x' }, Doc.Line, Doc.Comment{ start: 0, end: 4 }, Doc.Byte{ value: 'y' }],
-    )
-    let with_comment: Doc = arena->save(Layout.List, [group, Doc.Hardline])
-    testing::expect(arena.print("// c", with_comment, 100) == "x\n// c\ny\n")
-    let after_space: Doc = arena->save(
-        Layout.List,
-        [
-            before_comment,
-            Doc.Byte{ value: ' ' },
-            Doc.Comment{ start: 0, end: 4 },
-            Doc.Byte{ value: 'y' },
-        ],
-    )
-    testing::expect(arena.print("// c", after_space, 100) == "x:  // c\ny")
-}
-
-test "a group sees pending runs without consuming them" {
-    var arena = Arena{ .. }
-    let arg: Doc = arena->text("x()")
-    let opening: Doc = arena->text("f(")
-    let tail: Doc = arena->text("+tail")
-    let args: Doc = arena->save(
-        Layout.Indent,
-        [Doc.Softline, arg, Doc.empty(), Doc.IfBreak{ value: ',' }],
-    )
-    let call: Doc = arena->save(Layout.Group, [opening, args, Doc.Softline, Doc.Byte{ value: ')' }])
-    let list: Doc = arena->save(Layout.List, [call, Doc.empty(), tail])
-    let root: Doc = arena->save(
-        Layout.List,
-        [list, Doc.Comment{ start: 0, end: 16 }, call, Doc.Hardline],
-    )
-    testing::expect(
-        arena.print("// ends the line", root, 11) == "f(x())+tail  // ends the line\nf(x())\n",
-    )
-    testing::expect(
-        arena.print("// ends the line", root, 10)
-        == "f(\n    x(),\n)+tail  // ends the line\nf(x())\n",
-    )
-}
-
-test "a rejected fit discards nested continuations but prints the suffix" {
-    var arena = Arena.new()
-    var printer = Printer.new(4, 0)
-    let text: Doc = arena->text("nested")
-    let nested: Doc = arena->save(Layout.List, [text])
-    let group: Doc = arena->save(Layout.Group, [nested, Doc.Line])
-    let suffix: Doc = arena->text("suffix")
-    let root: Doc = arena->save(Layout.List, [group, suffix])
-    printer->write(arena, "", root)
-    testing::expect(printer.scratch.len() == 0)
-    testing::expect(printer.cmds.len() == 0)
-    testing::expect(String.from(own printer.out) == "nested\nsuffix")
-}
-
-test "synthesized text survives buffer growth and part resets" {
-    var arena = Arena.new()
-    var printer = Printer.new(3, 0)
-    let empty: Doc = arena->text("")
-    let initial: Doc = arena->save(Layout.List, [empty, Doc.Hardline])
-    printer->write(arena, "", initial)
-
-    let first: Doc = arena->text("é")
-    let padding: String = "z".repeat(64 * 1024)
-    let large: Doc = arena->text(padding)
-    let end: Doc = arena->text("")
-    let group: Doc = arena->save(Layout.Group, [first, Doc.Line, Doc.Byte{ value: '!' }, end])
-    let part: Doc = arena->save(Layout.List, [group, Doc.Hardline, large, Doc.Hardline])
-    printer->write(arena, "", part)
-    testing::expect(printer.cmds.len() == 0)
-    arena->clear()
-
-    let following: Doc = arena->text("next")
-    let next_part: Doc = arena->save(Layout.List, [following, Doc.Hardline])
-    printer->write(arena, "", next_part)
-    arena->clear()
-    let last: Doc = arena->text("last")
-    printer->write(arena, "", last)
-    testing::expect(String.from(own printer.out) == "\né\n!\n${padding}\nnext\nlast")
-}
-
-// Grow the byte and child stores past 64 KiB in alternating steps. The first saved runs must still
-// print correctly after both lists have grown.
-fn render_runs(label: String) String {
-    var arena = Arena.new()
-    var parts = List<Doc>.new()
-    let first: Doc = arena->text(label)
-    let opening: Doc = arena->save(Layout.List, [first, Doc.Byte{ value: ':' }])
-    parts->push(opening)
-    for i in 0..<4096 {
-        let text: Doc = arena->text("0123456789abcdef${i}")
-        parts->push(arena->save(Layout.List, [text, first]))
+fn call(width: u32) String {
+    var p = Printer.new(width, 0)
+    let mark: Mark = p.mark()
+    for {
+        let group: Group = p->begin(false)
+        p->bytes("f(")
+        p.indent += INDENT_WIDTH
+        p->line("", false)
+        p->bytes("x()")
+        p->broken(',')
+        p.indent -= INDENT_WIDTH
+        p->line("", false)
+        p->byte(')')
+        p->end(group)
+        p->bytes("+tail ")
+        p->comment("// ends the line", false)
+        if !p->again("", mark) {
+            break
+        }
     }
-    let root: Doc = arena->save(Layout.List, parts)
-    let result: String = arena.print("", root, 100)
-    arena->clear()
-    testing::expect(arena.docs.len() == 0 && arena.bytes.len() == 0)
-    let following: Doc = arena->text("next")
-    testing::expect(arena.print("", following, 100) == "next")
-    return result
+    return String.from(own p.out)
 }
 
-fn expected_runs(label: String) String {
-    var result = "${label}:"
-    for i in 0..<4096 {
-        result->append("0123456789abcdef${i}${label}")
+test "a group counts the suffix before trimming the space before a comment" {
+    testing::expect(call(12) == "f(x())+tail  // ends the line\n")
+    testing::expect(call(11) == "f(\n    x(),\n)+tail  // ends the line\n")
+}
+
+test "a broken-only comma belongs to the pending suffix of the nested group" {
+    var p = Printer.new(6, 0)
+    let mark: Mark = p.mark()
+    for {
+        let outer: Group = p->begin(false)
+        let inner: Group = p->begin(false)
+        p->bytes("abc")
+        p->line("", true)
+        p->bytes("de")
+        p->end(inner)
+        p->broken(',')
+        p->line("", true)
+        p->byte('f')
+        p->end(outer)
+        if !p->again("", mark) {
+            break
+        }
     }
-    return result
+    testing::expect(String.over(p.out) == "abc\nde,\nf")
 }
 
-test "concurrent document arenas keep their own runs through growth and reuse" (io: std::Io) {
-    let a: String
-    let b: String
-    let c: String
-    let d: String
-    taskgroup (io) {
-        a = spawn render_runs("one")
-        b = spawn render_runs("two")
-        c = spawn render_runs("III")
-        d = spawn render_runs("IV!")
+test "a head charges one column for its block, even when its body must break" {
+    var p = Printer.new(6, 0)
+    let mark: Mark = p.mark()
+    for {
+        let head: Group = p->begin(true)
+        p->bytes("f(")
+        p->line("", false)
+        p->bytes("fn ")
+        let b: Block = p->block()
+        p->byte('{')
+        p->hard("")
+        p->byte('}')
+        p->end_block(b)
+        p->byte(')')
+        p->end(head)
+        if !p->again("", mark) {
+            break
+        }
     }
-    testing::expect(a == expected_runs("one"))
-    testing::expect(b == expected_runs("two"))
-    testing::expect(c == expected_runs("III"))
-    testing::expect(d == expected_runs("IV!"))
+    testing::expect(String.over(p.out) == "f(fn {\n})")
 }
 
-test "document printing is iterative at 100000 levels" {
-    var arena = Arena{ .. }
-    var root = Doc.Byte{ value: 'x' }
+test "deep group widths survive growth and resolve at one break" {
+    var p = Printer.new(1, 0)
+    let mark: Mark = p.mark()
+    var groups = List<Group>.new()
     for _ in 0..<100000 {
-        root = arena->save(Layout.Group, [root])
+        groups->push(p->begin(false))
     }
-    testing::expect(arena.print("", root, 100) == "x")
+    p->byte('x')
+    for let group = groups->pop() {
+        p->end(group)
+    }
+    testing::expect(!p->again("", mark))
+    for m in p.widths {
+        testing::expect(m.width == 1)
+    }
+    p->start()
+    testing::expect(p.widths.len() == 0)
+}
+
+test "a rewritten line does not force matching lines into the output buffer" {
+    let source = "x\ny\nz\n"
+    var p = Printer.new(100, 0)
+    p->check()
+    p->put(source, 'a')
+    p->hard(source)
+    p->span(source, 2, 3)
+    p->hard(source)
+    testing::expect(String.over(p.out) == "a\n" && p.size() == 4)
+    p->put(source, 'b')
+    p->hard(source)
+    p->materialize(source)
+    testing::expect(String.over(p.out) == "a\ny\nb\n")
 }
