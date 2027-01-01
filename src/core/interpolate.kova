@@ -202,19 +202,14 @@ fn (w: BodyLowering).panics_next() bool {
     }
 }
 
-// Every operand is known before the first byte is written, so a new String of two or more pieces is
-// allocated once, at its exact length, where every piece's length is known without writing it: the
-// literal text, a plain string, integer or `bool`. A guess for any other piece could keep more
-// memory than growing piece by piece does, so a String with one grows.
+// Only count pieces whose length is known without writing them. In particular, a formatter can take
+// the whole destination, so it cannot run twice or write into borrowed scratch storage.
 fn (w: mut BodyLowering)->text_room(
     b: checked::Bodies,
     out: ValueId,
     pieces: []checked::Piece,
     base: usize,
 ) !LowerFault {
-    if pieces.len() < 2 {
-        return
-    }
     var fixed: u64 = 0
     var input: usize = base
     for piece in pieces {
@@ -223,12 +218,15 @@ fn (w: mut BodyLowering)->text_room(
             checked::Piece.Value => {
                 let value: TextInput = w.text_inputs[input]
                 input += 1
-                if piece.spec.width != 0 || value.width != null || piece.spec.plus {
-                    return
+                let padded: bool = piece.spec.width != 0 || value.width != null
+                if pieces.len() == 1 && !piece.spec.plus {
+                    if !padded || value.pads_in_one_write(piece.spec) {
+                        return
+                    }
                 }
                 match value.recipe {
                     TextRecipe.Bytes => {
-                        if value.value.address() == null {
+                        if padded || value.value.address() == null {
                             return
                         }
                     }
@@ -239,20 +237,17 @@ fn (w: mut BodyLowering)->text_room(
         }
     }
     var total: ?ValueId = null
-    for i in base..<input {
-        let value: TextInput = w.text_inputs[i]
-        let address: ?ValueId = value.value.address()
-        let count: ValueId
-        match value.recipe {
-            TextRecipe.Bytes => {
-                if address == null {
-                    return LowerFault.BadFacts
-                }
-                count = w->text_count(address)
+    input = base
+    for piece in pieces {
+        match piece {
+            checked::Piece.Value => {
+                let value: TextInput = w.text_inputs[input]
+                input += 1
+                let count: ValueId = try w->piece_room(value, piece.spec)
+                total = w->joined_count(total, count)
             }
-            _ => count = try w->scalar_room(try value.value.lane())
+            _ => {}
         }
-        total = w->joined_count(total, count)
     }
     if fixed != 0 {
         let count: ValueId = w.graph->integer(fixed)
@@ -266,6 +261,49 @@ fn (w: mut BodyLowering)->text_room(
         )
         w->runtime_value(null, runtime("string_reserve"), [out, total, at])
     }
+}
+
+// A decimal or Boolean takes one column per byte. Padding never cuts the value and writes one fill
+// per missing column. As with the sum of the lengths, overflow can only under-reserve: the writers
+// still check every append, including the terminator, and report out of memory.
+fn (w: mut BodyLowering)->piece_room(input: TextInput, spec: checked::Spec) ValueId!LowerFault {
+    match input.recipe {
+        TextRecipe.Bytes => {
+            let address: ?ValueId = input.value.address()
+            if address == null {
+                return LowerFault.BadFacts
+            }
+            return w->text_count(address)
+        }
+        _ => {}
+    }
+    let value: ValueId = try input.value.lane()
+    var count: ValueId = try w->scalar_room(value)
+    let word: Lane = w.graph.word()
+    if spec.plus {
+        let one: ValueId = w.graph->integer(1)
+        let signed: ValueId = w->arithmetic(word, Arithmetic.Add, [count, one])
+        if input.ty.source.is_signed() {
+            let zero: ValueId = w.graph->constant(w.graph.lane(value), 0)
+            let neg: ValueId = w.graph->compare(Comparison.Lt, value, zero)
+            count = w.graph->emit(word, Op.Select{ cond: neg, yes: count, no: signed })
+        } else {
+            count = signed
+        }
+    }
+    if spec.width == 0 && input.width == null {
+        return count
+    }
+    let width: ValueId = input.width ?? w.graph->integer(u64(spec.width))
+    let short: ValueId = w.graph->compare(Comparison.Lt, count, width)
+    var padded: ValueId = width
+    if spec.fill >= 128 {
+        let size: ValueId = w.graph->integer(u64(utf8_of(spec.fill).len()))
+        let missing: ValueId = w->arithmetic(word, Arithmetic.Sub, [width, count])
+        let extra: ValueId = w->arithmetic(word, Arithmetic.Mul, [missing, size])
+        padded = w->arithmetic(word, Arithmetic.Add, [count, extra])
+    }
+    return w.graph->emit(word, Op.Select{ cond: short, yes: padded, no: count })
 }
 
 // The length of a plain integer's or `bool`'s text.
@@ -333,7 +371,8 @@ fn (w: mut BodyLowering)->interpolate_piece(
             checked::Piece.Value => {
                 let value: TextInput = w.text_inputs[input]
                 input += 1
-                if try w->padded_integer(out, value, piece.spec) {
+                if value.pads_in_one_write(piece.spec) {
+                    try w->padded_integer(out, value, piece.spec)
                     continue
                 }
                 let scope: TextScope = w->text_scope_begin(out, piece.spec, value.width)
