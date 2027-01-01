@@ -6,7 +6,7 @@ A check of `cmd/` or `cmd/<name>/` has its own index, apart from the whole packa
 
 The indexes lie in `programs/`, beside the [other caches](build.md#machine-caches), and `KOVA_CACHE=0`, `KOVA_CACHE_MIB=0` and `--no-cache` turn all of this off. A check with `--release`, with `--fixes`, of a standalone file, of a selection under `src/`, or of less than 64 KiB of source never uses it, nor does one with a `KOVA_INTERNAL_` variable that isn't known to leave the result as it is (`HARMLESS` in `code_reuse.kova`).
 
-The 64 KiB threshold counts the source the command compiles from the root and all path dependencies together. A small root can have as much to rebuild as a large one. Below that size, a one-off command avoids [the cost of filling the cache](../build.md#costs-accepted). The file catalog gives an upper bound before lookup. For a selection by imports, the compiler checks the size again after discovery, using the package numbers of the selected files. Generated modules, Git dependencies and installed code do not count.
+The 64 KiB threshold counts the source the command compiles from the root and all dependencies, whether fetched from Git or read from a local path. A small root can have as much to rebuild as a large one. Below that size, a one-off command avoids [the cost of filling the cache](../build.md#costs-accepted). The file catalog gives an upper bound before lookup. For a selection by imports, the compiler checks the size again after discovery, counting only selected files. Generated modules and installed code do not count.
 
 ## The rule it rests on
 

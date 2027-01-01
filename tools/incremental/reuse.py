@@ -9,7 +9,7 @@ function. Reuse must also be real: a command that starts over, or a mode that re
 
 modes:
   receipts      Linux builds after an edit under cmd/ and with a dependency, at the usual reuse threshold
-  packages      small roots sharing a large path dependency and cache, at the usual reuse threshold
+  packages      small roots sharing large path and Git dependencies and a cache, at the usual reuse threshold
   directed      fixed build regressions for edits to dependencies and generated code
   written       the edits below, most of them made to one program that has every kind of generated code, and the small
                 programs of index_programs.py and far_programs.py, each with an edit whose effect elsewhere is hard to see
@@ -2192,13 +2192,15 @@ def cases(kova, only, work, blank=False, **_):
                       env={key: value for key, value in env.items() if os.environ.get(key) != value and key != 'XDG_CACHE_HOME'})
 
 
-def local_packages(lanes, command):
+def packages(lanes, command):
     """Two small roots at the normal threshold. Share the library and cache, not the program."""
     with tempfile.TemporaryDirectory(dir=lanes.work) as folder:
         root = Path(folder)
         project = root / 'project'
         env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_') and k != 'KOVA_TEST_FRESH'}
-        env.update(XDG_CACHE_HOME=str(root / 'cache'), KOVA_INTERNAL_REUSE_REPORT='1')
+        # Keep the normal size threshold but disable executable receipts: patching the previous
+        # executable bypasses the link whose definition count we check below.
+        env.update(XDG_CACHE_HOME=str(root / 'cache'), KOVA_INTERNAL_REUSE='yes', KOVA_INTERNAL_REUSE_REPORT='1')
         files = {}
         for app, bias in [('one', 1), ('two', 2)]:
             files[app + '/kova.toml'] = holes.TOML.format('app') + '\n[deps]\nlib = { path = "../lib" }\n'
@@ -2238,6 +2240,7 @@ pub fn answer() u8 {
 }
 '''
         files[source] = base
+        original = files.copy()
         pairs = 0
 
         def compare(name, app='one', *, fail=False, error=False, slice_required=False, target='.'):
@@ -2272,7 +2275,7 @@ pub fn answer() u8 {
                 wrong.append('counted an unselected module: ' + warm.report)
             if wrong:
                 lanes.failed += 1
-                lanes.say(f'FAIL local packages: {command} {app} {name}', *wrong)
+                lanes.say(f'FAIL packages: {command} {app} {name}', *wrong)
             pairs += 1
 
         compare('first')
@@ -2316,6 +2319,70 @@ pub fn answer() u8 {
         files['moved/src/spare/bulk.kova'] = files.pop('moved/src/bulk.kova')
         compare('unselected', target=target)
         lanes.say(f'local packages: {command}: {pairs} cached vs --no-cache')
+
+        project = root / 'apps'
+        files = original
+        pairs = 0
+        git_packages(lanes.kova, project, env, files, compare, target)
+        lanes.say(f'Git packages: {command}: {pairs} cached vs --no-cache')
+
+
+def git_packages(kova, project, env, files, compare, target):
+    """Only the fetched source is large enough. Change its pin without touching the caller."""
+    import case_files
+    root = project.parent
+    case = root / 'fixture'
+    library = {p[4:]: text for p, text in files.items() if p.startswith('lib/')}
+    # The two tags differ only in the version read by answer().
+    for version in ('0.1.0', '0.2.0'):
+        library['kova.toml'] = holes.TOML.format('lib').replace('0.1.0', version)
+        put(case / 'repos/lib' / version, library)
+    env.update((k, v) for k, v in case_files.environment(case, root, []).items() if k.startswith('GIT_'))
+    manifest = 'one/kova.toml'
+    local = files[manifest]
+    files[manifest] = holes.TOML.format('app')
+
+    def add(dep):
+        put(project, files)
+        subprocess.run([kova, 'add', dep], cwd=project / 'one', env=env, check=True, timeout=TIMEOUT)
+        files[manifest] = (project / manifest).read_text()
+        return files[manifest]
+
+    first = add('https://git.example/lib@0.1.0')
+    compare('first pin')
+    compare('repeat', slice_required=True)
+    second = add('lib@0.2.0')
+    compare('upgrade', fail=True)
+    files['two/kova.toml'] = second
+    files[manifest] = first
+    compare('restore pin')
+    compare('other pin', 'two', fail=True)
+    compare('first pin again', slice_required=True)
+    main = 'one/src/main.kova'
+    caller = files[main]
+    files[main] = caller.replace('+ 1', '+ 2')
+    compare('root edit', fail=True, slice_required=True)
+    files[main] = caller
+    compare('undo root edit')
+    files['lib/src/common/value.kova'] = files['lib/src/common/value.kova'].replace('40', '41')
+    files[manifest] = local
+    compare('switch to path', fail=True)
+    files[manifest] = first
+    compare('switch back')
+    files['bridge/kova.toml'] = first.replace('name = "app"', 'name = "bridge"')
+    files['bridge/src/lib.kova'] = 'import lib\n\npub fn value() u8 {\n    return lib::value()\n}\n'
+    files[manifest] = local.replace('lib', 'bridge')
+    files[main] = caller.replace('lib', 'bridge')
+    compare('transitive')
+    compare('transitive repeat', slice_required=True)
+    files['bridge/kova.toml'] = second.replace('name = "app"', 'name = "bridge"')
+    compare('transitive upgrade', fail=True)
+
+    # A focused build checks the size again after discovering imports.
+    if target == 'cmd/show':
+        files['one/cmd/show/main.kova'] = files[main]
+    compare('selected Git dependency', target=target, fail=True)
+    compare('selected Git repeat', target=target, fail=True, slice_required=True)
 
 
 def receipts(lanes):
@@ -2693,7 +2760,7 @@ def main(argv=None):
                 continue
             if name == 'packages':
                 for command in dict.fromkeys(FILLED_BY.get(c, c) for c in commands):
-                    local_packages(lanes, command)
+                    packages(lanes, command)
                 failed += lanes.failed
                 continue
             if name == 'receipts':
