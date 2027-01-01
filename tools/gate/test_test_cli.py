@@ -1064,10 +1064,15 @@ class Fast(unittest.TestCase):
                 self.assertIn('native-probes', t.gate_lanes(Diff((path,))))
         for route in t.ROUTES:
             # Those of the tables only read the source, a page's take seconds, those of the C are its only tests from
-            # outside, and the Windows lane's programs are built nowhere else on Linux.
-            if route.probes and route.why not in ('checker tables', 'how a page is made', 'C object cache', 'browser std',
+            # outside, and the Windows lane's programs are built nowhere else on Linux. The index probe checks
+            # that its writer and the tools reading the rows agree on the layout.
+            if route.probes and route.why not in ('checker tables', 'check index', 'how a page is made', 'C object cache', 'browser std',
                                                   'browser std imports', "the compiler's C", 'Windows programs', 'generated code'):
                 self.assertTrue(route.paths.startswith('tests/'), route.why)
+        for path in ('src/checker/index_rows.kova', 'src/checker/index_draft.kova', 'src/index/index.kova',
+                     'tools/incremental/index_dump.py'):
+            with self.subTest(path=path):
+                self.assertIn('--filter=check-index-file', steps(Diff((path,)))[0]['probes'].argv)
         for path in ('src/tables/answers.kova', 'src/cells/cells.kova', 'src/checker/reads.kova'):
             with self.subTest(path=path):
                 argv = steps(Diff((path,)))[0]['probes'].argv

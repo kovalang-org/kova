@@ -1,5 +1,6 @@
 """Checks small programs where KOVA_INTERNAL_INDEX_DIR names a directory, and compares the index written there with the
 sources on the disk and with that of the same program elsewhere."""
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -84,13 +85,13 @@ def mix(a, b):
     return (product & WORD) ^ (product >> 64)
 
 
-def digest(text, seed=0):
+def digest(text):
     """Wyhash, final version 4.2, as src/image/names.kova has it."""
     def word(at, size=8):
         return int.from_bytes(text[at:at + size], 'little')
 
     size = len(text)
-    state = seed ^ mix(seed ^ SECRET[0], SECRET[1])
+    state = mix(SECRET[0], SECRET[1])
     if size > 16:
         at = 0
         lanes = [state] * 3
@@ -149,22 +150,27 @@ def main(kova, top):
     # Beside the files on the disk stands the module that the compiler makes of `kova.toml`.
     texts.append(b'// The `version` in `kova.toml`.\npub const VERSION: String = "0.1.0"\n')
     files, decls = rows(FILE, index['files']), rows(DECLARATION, index['decls'])
-    assert [f[2] for f in files[:-1]] == [len(text) for text in texts]
-    for i, text in enumerate(texts):
+    assert files[0][3] == 0 and files[-1][3] == len(decls) - 1
+    by_line = {}
+    for text, file, after in zip(texts, files[:-1], files[1:], strict=True):
+        _, size, _, first, _, _, _, sha = file
+        assert size == len(text) and sha == hashlib.sha256(text).digest()
+        # In these sources only imports, comments and whitespace lie outside declarations.
         at = 0
-        rest = 0
-        for _, head, body, start, brace, end, *_ in decls[files[i][4]:files[i + 1][4]]:
+        assert first <= after[3]
+        for k in range(first, after[3]):
+            _, head, body, start, brace, end, *_ = decls[k]
             assert at <= start < brace <= end <= len(text)
+            for line in text[at:start].splitlines():
+                assert not line.strip() or line.startswith((b'import ', b'//')), line
             assert digest(text[start:brace]) == head and (digest(text[brace:end]) if brace < end else 0) == body
-            rest = digest(text[at:start], rest)
+            by_line[text[start:].split(b'\n')[0].decode()] = k
             at = end
-        assert digest(text[at:], rest) == files[i][1] and digest(text) == files[i][8]
+        assert not text[at:].strip(), text[at:]
     assert index['headers']
 
     # What each says of the others.
     lines = '\n'.join(dump(index))
-    by_line = {text[start:].split(b'\n')[0].decode(): k for i, text in enumerate(texts)
-               for k, (_, _, _, start, *_) in enumerate(decls[files[i][4]:files[i + 1][4]], files[i][4])}
 
     def row(begins):
         (k,) = [k for line, k in by_line.items() if line.startswith(begins)]

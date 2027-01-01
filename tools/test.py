@@ -317,6 +317,7 @@ ROUTES = (
     Route('Git dependencies', r'src/(?:package|command_line|add\.)',
           cases=('deps', 'err_manifest', 'doc_deps', 'doc_written_deps', 'doc_written_partial_deps'),
           gate=frozenset({'native-probes'})),
+    Route('check index', r'src/(?:checker/index|index/)|tools/incremental/index_dump\.py$', probes=('check-index-file',)),
     Route('reuse file', r'src/reuse/', gate=frozenset({'native-probes'})),
     Route('native probe', r'tests/probes/([^/]+)/', probes=(r'\1',)),
     # They read these files, for what the compiler doesn't refuse: an answer that leaves something out, an open table.
