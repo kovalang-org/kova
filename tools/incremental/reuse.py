@@ -1146,7 +1146,7 @@ def elsewhere_with_c():
     other = at('x/y/three')
     other['x/y/three/src/pair.h'] = files['src/pair.h'].replace('int32_t left;', 'int64_t left;')
     yield Program('worktrees with C', at('one'), [Edit('another worktree of a package with C', at('x/y/two'), 'x/y/two')],
-                  cwd='one', must_build=True, least=3 / 4, least_built=False)  # code that calls the inline wrapper is always made
+                  cwd='one', must_build=True, least=3 / 4)
     yield Program('worktrees with other C', at('one'), [
         Edit('another worktree, where a struct with no name has another member', other, 'x/y/three')], cwd='one')
 
@@ -1592,9 +1592,25 @@ def callback():
              'src/main.kova': 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${result()}\\n", io)\n}\n'}
     yield Program('callback', files, [Edit('keep the call', replaced(files, ('src/result.kova', '+ 1', '+ 2')), sliced=True, looks=1),
                                       Edit('make the call', replaced(files, (call, 'read, count)', 'read, count) + 1')))], must_build=True)
-    # Its function is made again each time, for the note that names it and the I/O it chooses.
     bound = replaced(files, (call, '#c(blocks)', '#c(thread_bound)'))
     yield Program('thread-bound callback', bound, [Edit('beside the call', replaced(bound, ('src/result.kova', '+ 1', '+ 2')))], must_build=True)
+
+
+def threaded_sites():
+    """Only kept code calls the large marked function. The other site leaves the image on the second edit."""
+    call, result = 'src/call.kova', 'src/result.kova'
+    lines = ''.join(f'    if n == {i} {{\n        return c::read_number({i})\n    }}\n' for i in range(5))
+    files = {'kova.toml': 'name = "app"\nversion = "0.1.0"\n',
+             'c.h': '#include <stdint.h>\nstatic inline int32_t read_number(int32_t n) { return n; }\n',
+             call: 'import c\n\n#c(thread_bound)\nfn first(n: i32) i32 {\n' + lines + '    return c::read_number(n)\n}\n\n'
+             '#c(thread_bound)\nfn second() i32 {\n    return c::read_number(2)\n}\n\nfn kept() i32 {\n    return first(1)\n}\n',
+             result: 'fn result() i32 {\n    return kept() + second() + 1\n}\n',
+             'src/main.kova': 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${result()}\\n", io)\n}\n'}
+    return Program('threaded sites', files, [
+        Edit('keep both sites', replaced(files, (result, '+ 1', '+ 2')), sliced=True, looks=1),
+        Edit('only the indirect call remains', replaced(files, (result, ' + second()', ''))),
+        Edit('move the marks', replaced(files, (call, 'import c\n', 'import c\n\n// Calls.\n'))),
+    ], limits=True, must_build=True)
 
 
 def marked_for_code():
@@ -1770,6 +1786,7 @@ def directed(kova, **_):
     edits = [Edit(key, wire_programs.sources({key})) for key in ('import4', 'read5', 'write0', 'alias', 'module', 'field', 'key2')]
     edits.append(Edit('a default', replaced(files, ('src/leaf/leaf.kova', 'a: u32 = 1', 'a: u32 = 9'))))
     yield Program('wire', files, edits, must_build=True)
+    yield threaded_sites()
     yield marked_for_code()
     yield dropped_hash()
 
@@ -1791,6 +1808,7 @@ def written(kova, commands=('check',), **_):
     yield large_file()
     yield named_by_edited()
     yield from callback()
+    yield threaded_sites()
     yield marked_for_code()
     yield passes()
     yield from needs()

@@ -98,7 +98,7 @@ After an edit of a C header all code is made again. The same if headers are look
 
 A relative `#include` through `..` from a local header ties the read to its checkout even if it stays in the package. The reader reports only that the read cannot move, just as for a local `#include_next` whose search may have skipped every directory. The list of files cannot tell the two apart. The compiler keeps `kova_cread.h` beside `reader.h` so its own builds can share code.
 
-A body that calls an external C function can be kept. A body that imports a wrapper from a header's side file cannot, even if it only takes the function's address. The store sees the import in the code. The index records direct C calls even in a build, so a later check can prove a `#c` mark without the body. A `#c(thread_bound)` function is made again for the site the I/O note names.
+A body that calls C can be kept, even if it imports a wrapper from a header’s side file or takes its address. The side file must still match in full. The index records direct C calls even in a build, so a later check can prove a `#c` mark without the body. For the I/O note the slice reads the heads of `#c(thread_bound)` functions in declaration order. Their names and places are current even when only kept code calls them. Only sites in the finished image count. Generic instances still need their bodies: their order depends on discovery.
 
 The adapter that lets a C function call back into the program takes its name from the header, the C prototype and the target, not from a slot in the image. Its code goes with the target's declaration and place: these give the private signature and the checks on entry. Only taking the address makes the adapter, so if it goes stale so does the code that takes the address. A new use reads the target whole: the entry checks need parameter names, which the calling convention alone leaves out.
 
@@ -107,7 +107,7 @@ The adapter that lets a C function call back into the program takes its name fro
 | C sources and libraries, their order | the manifests of the packages that the program's files are in | the same: all files are listed before the slice is cut |
 | C headers, their order | the files that import `c`, by package (`attach_headers`) | the first import of each package, in the same order |
 | What a header defines, a clash of two, names it takes from generated code | the headers' tables | no such program keeps code; if an edit brings one, a clean build tells |
-| Which header's object is linked | whether the image imports a wrapper of it, or it defines something | the first alone, of the same image: the body that calls the wrapper is in the slice |
+| Which header's object is linked | whether the image imports a wrapper of it, or it defines something | the first alone, from the finished image including imports in kept code |
 | The wrappers in that object | those that the image imports; others are `static inline`, so in no object | the same |
 | Whether the C compiler agrees with the reader: assertions, and wrappers that compile | the side file | for a package, the same bytes, checked against today’s inputs; otherwise a whole build |
 | `std`'s C and the runtime | what the image imports, and the package's C objects | the same |
