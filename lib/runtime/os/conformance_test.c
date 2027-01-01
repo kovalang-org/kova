@@ -1939,7 +1939,7 @@ static void test_last_words_unread(void) {
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
 #endif
     const uint64_t took = kova_sys_monotonic() - stop;
-    CHECK(took >= 900 * MS && took < 2500 * MS);
+    CHECK(took >= 900 * MS && took < 10000 * (uint64_t)MS);  // the child's alarm is the limit
     CHECK(!nonblocking(ends[1]));
     pipe_close(ends[0]);
     pipe_close(ends[1]);

@@ -180,11 +180,12 @@ def check(kova, work, target, route, cc, args, *, written=False, runs=True, mixe
     env = dict(os.environ, XDG_CACHE_HOME=str(cache.parent), KOVA_CACHE_MIB='5120', CC=cc)
     cmd = [kova, *args[:1], *(['--out-dir=.'] if args[0] == 'build' else []), *args[1:], target]
     product = out / ('cache_probe' if mixed else target.stem)
+    library_files = ('libcache_probe.a', SHARED_LIBRARY, 'cache_probe.h')
 
     def run():
         subprocess.run(cmd, cwd=out, env=env, check=True)
         if library:
-            for name in ('libcache_probe.a', SHARED_LIBRARY, 'cache_probe.h'):
+            for name in library_files:
                 assert (out / name).is_file(), f'{route}: missing {name}'
         elif written and runs:
             subprocess.run([product], cwd=out, env=env, check=True)
@@ -212,9 +213,12 @@ def check(kova, work, target, route, cc, args, *, written=False, runs=True, mixe
         if p.suffix == '.o':
             os.utime(p, ns=(st.st_mtime_ns + 60_000_000_000, st.st_mtime_ns))
             untouched[p] = p.stat().st_atime_ns
-    # Force a new link: an unchanged executable can bypass the object cache entirely.
+    # Force a new link: an unchanged executable or library can bypass the object cache entirely.
     if written:
         product.unlink()
+    elif library:
+        for name in library_files:
+            (out / name).unlink()
     run()
     warm = entries(cache)
     # What the warm build skipped changes no code the compiler writes.
