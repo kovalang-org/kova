@@ -344,21 +344,28 @@ static void kova_sim_proc_free(struct kova_sim_proc *p);
 // The simulated world whose turns the thread runs in: that of a task's own thread, and the
 // root's while the turns last; NULL elsewhere. A wait that names no `io`, such as a
 // mutex wait, finds its world here.
-KOVA_STATE _Thread_local struct kova_world *kova_sim_now;
+#define kova_sim_now (kova_state_here()->sim_now)
 
 // The world the thread's task made last, which it holds until a group on it starts a task:
 // a `std::Stop` requested by a test's body counts on its clock (`turns.h`,
 // `kova_stop_requester`). NULL once that world is dropped.
-KOVA_STATE _Thread_local struct kova_world *kova_sim_held;
+#define kova_sim_held (kova_state_here()->sim_held)
 
 // The worlds made so far, which numbers each.
 KOVA_STATE uint64_t kova_sim_worlds;
 
-// The ids given out to tasks and to native fs::Lock openers outside a task.
+// The ids given out to tasks and to native lock holders outside a task.
 KOVA_STATE uint64_t kova_task_ids;
 
 KOVA_FN uint64_t kova_task_id_new(void) {
     return __atomic_add_fetch(&kova_task_ids, 1, __ATOMIC_RELAXED);
+}
+
+// Native callers outside tasks need distinct ids even if a later thread
+// reuses a TLS address. Use the same sequence as for task records.
+KOVA_FN uint64_t kova_root_id(struct kova_thread_state *state) {
+    if (state->root_id == 0) state->root_id = kova_task_id_new();
+    return state->root_id;
 }
 
 // The number of `task`, a `struct kova_task`, from 1, which no other task has: given at its

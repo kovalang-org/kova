@@ -236,9 +236,11 @@ static void stop_batch(void) {
            limit.waits == NULL && other_grace.waits == NULL && g.stop.waits == NULL);
 }
 
+static _Thread_local bool precise_poll;
 static _Thread_local struct kova_stop *stop_before_poll;
 int __real_epoll_wait(int, struct epoll_event *, int, int);
 int __wrap_epoll_wait(int fd, struct epoll_event *events, int count, int ms) {
+    assert(!precise_poll); // A finite deadline on a kernel with epoll_pwait2.
     if (stop_before_poll != NULL && ms != 0) {
         // The dispatcher didn't know the cutoff when it decided to sleep.
         // Request it off-worker, as a stop arriving during a kernel wait would.
@@ -249,6 +251,26 @@ int __wrap_epoll_wait(int fd, struct epoll_event *events, int count, int ms) {
         stop_before_poll = NULL;
     }
     return __real_epoll_wait(fd, events, count, ms);
+}
+
+// Check which wait handles a timer without relying on how promptly the OS
+// schedules us. An event already in the queue must beat the deadline.
+static void timer_poll(void) {
+    struct kova_io_worker w;
+    kova_io_init_worker(&w, NULL, 4096, site);
+#ifdef SYS_epoll_pwait2
+    const struct timespec zero = {0};
+    precise_poll = syscall(SYS_epoll_pwait2, w.epoll, w.events, 1, &zero, NULL, sizeof(uint64_t)) == 0;
+#endif
+    kova_sys_wakeup_post(&w.wake.wakeup);
+    kova_io_poll(&w, kova_sys_monotonic() + 1000000001);
+    precise_poll = false;
+    assert(w.event_count == 1 && w.events[0].data.u64 == 0);
+    kova_sys_wakeup_take(&w.wake.wakeup);
+    kova_io_poll(&w, 1); // Already past, no unsigned wrap to a long delay.
+    assert(w.event_count == 0);
+    kova_sys_wakeup_close(&w.wake.wakeup);
+    assert(close(w.epoll) == 0);
 }
 
 static void late_grace(void) {
@@ -922,6 +944,7 @@ int main(void) {
     notified();
     simulated_stop_set();
     stop_batch();
+    timer_poll();
     late_grace();
     ready_work();
     local_handoff();

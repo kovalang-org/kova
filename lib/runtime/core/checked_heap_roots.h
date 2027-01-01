@@ -17,7 +17,7 @@ static void kova_heap_lock_take(void) {
 }
 
 static void kova_heap_lock_release(void) {
-    kova_word_unlock(&kova_heap_lock);
+    kova_word_unlock(&kova_heap_lock, kova_state_here());
 }
 
 // The work that goes on once a job's owner may know it ended, under the heap's lock, and what the

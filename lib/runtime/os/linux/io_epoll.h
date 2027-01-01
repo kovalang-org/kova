@@ -112,13 +112,14 @@ struct kova_io_wait {
 };
 
 // Runtime helpers on this thread share the worker and its current fiber.
-KOVA_STATE _Thread_local struct kova_io_fiber *kova_io_current;
-KOVA_STATE _Thread_local struct kova_io_worker *kova_io_owner;
+#define kova_io_current (kova_state_here()->io_current)
+#define kova_io_owner (kova_state_here()->io_owner)
 static const size_t kova_io_remote_staging = 16;
 static void kova_io_boot(struct kova_group *g, const char *at);
 
 static inline bool kova_wake_is_local(const struct kova_wait_wake *wake) {
-    return kova_io_owner != NULL && wake == &kova_io_owner->wake;
+    const struct kova_io_worker *w = kova_io_owner;
+    return w != NULL && wake == &w->wake;
 }
 
 KOVA_FN void kova_io_open(struct kova_group *g, bool real_io, const char *at) {
@@ -398,7 +399,8 @@ static bool kova_io_defer_cpu_start(struct kova_task *t) {
 // So every signal stays blocked across both. Blocking runs what is queued
 // (`pthread_sigmask` is intercepted), and a signal that comes meanwhile waits in the
 // kernel until the fiber switched to puts the mask back.
-static __thread sigset_t kova_io_signal_mask;
+KOVA_LOCAL(sigset_t, kova_io_signal_mask)
+#define kova_io_signal_mask (*kova_io_signal_mask_here())
 
 static void kova_io_block_signals(void) {
     sigset_t all;
@@ -423,16 +425,20 @@ static void kova_io_swap(struct kova_fiber_context *from, const struct kova_fibe
 }
 
 static void kova_io_run(struct kova_io_fiber *f) {
-    const struct kova_io_locals root = kova_io_save();
-    kova_io_current = f;
-    kova_io_restore(f->locals);
+    // Every entry to the dispatcher from program code saves errno on its
+    // own stack and restores it on return. Only a fresh stack needs it set.
+    struct kova_thread_state *state = kova_state_here();
+    const struct kova_io_locals root = kova_io_save_state(state);
+    state->io_current = f;
+    kova_io_restore_state(state, f->locals);
     // Keep kova_stack_top for the native stack and use just this exact guard
     // in the fault handler while on the fiber. The alt stack stays native.
-    kova_io_guard = &f->guard;
+    state->io_guard = &f->guard;
     kova_io_swap(&f->owner->native, &f->context, false);
-    kova_io_guard = NULL;
-    kova_io_current = NULL;
-    kova_io_restore(root);
+    state = kova_state_here();
+    state->io_guard = NULL;
+    state->io_current = NULL;
+    kova_io_restore_state(state, root);
     struct kova_io_worker *w = f->owner;
     if (w->cpu_first != NULL) {
         // The fiber closed its watchdog turn before swapping back here.
@@ -444,7 +450,6 @@ static void kova_io_run(struct kova_io_fiber *f) {
             kova_thread_go(kova_cpu_worker, t, t->at);
             t = next;
         } while (t != NULL);
-        kova_sys_c_error_restore(root.error);
     }
     if (!f->done) return; // Parked; its stack and stop chain are still live.
 
@@ -455,9 +460,9 @@ static void kova_io_run(struct kova_io_fiber *f) {
 #endif
     kova_io_cache_stack(w, (void *)f->guard.lo);
     free(f);
-    kova_word_lock_take(&w->pool->lock);
+    state = kova_word_lock_take(&w->pool->lock);
     w->load--;
-    kova_word_lock_drop(&w->pool->lock);
+    kova_word_lock_drop_on(&w->pool->lock, state);
 }
 
 static void kova_io_yield(struct kova_io_fiber *f, bool done) {
@@ -489,11 +494,12 @@ __attribute__((noreturn)) KOVA_FIBER_NO_SANITIZE static void kova_io_entry(void)
     __sanitizer_finish_switch_fiber(NULL, &root->bottom, &root->size);
 #endif
     kova_io_unblock_signals();
+    errno = 0;
     kova_io_run_job(f);
 }
 
 static struct kova_task *kova_io_take(struct kova_io_worker *w) {
-    kova_word_lock_take(&w->pool->lock);
+    struct kova_thread_state *state = kova_word_lock_take(&w->pool->lock);
     struct kova_task *t = w->first;
     if (t != NULL) {
         w->first = t->queued;
@@ -501,7 +507,7 @@ static struct kova_task *kova_io_take(struct kova_io_worker *w) {
         w->queued--;
         t->queued = NULL;
     }
-    kova_word_lock_drop(&w->pool->lock);
+    kova_word_lock_drop_on(&w->pool->lock, state);
     return t;
 }
 
@@ -693,8 +699,25 @@ static void kova_io_retire(struct kova_io_worker *w, struct kova_io_wait *wait) 
     if (wait->fiber != NULL) kova_io_run(wait->fiber);
 }
 
+// Keep sub-millisecond timers when the kernel supports them (Linux 5.11).
+// Use the syscall so a newer libc is not required either. Older kernels
+// and syscall filters can refuse it; recompute the remaining time then.
+static int kova_io_poll_events(struct kova_io_worker *w, uint64_t until) {
+    const int count = sizeof w->events / sizeof w->events[0];
+    if (until == 0 || until == UINT64_MAX)
+        return epoll_wait(w->epoll, w->events, count, until == 0 ? 0 : -1);
+#ifdef SYS_epoll_pwait2
+    const uint64_t now = kova_sys_monotonic();
+    const uint64_t ns = until > now ? until - now : 0;
+    const struct timespec delay = {.tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000};
+    const int n = (int)syscall(SYS_epoll_pwait2, w->epoll, w->events, count, &delay, NULL, sizeof(uint64_t));
+    if (n >= 0 || (errno != ENOSYS && errno != EPERM)) return n;
+#endif
+    return epoll_wait(w->epoll, w->events, count, kova_poll_ms(until));
+}
+
 static void kova_io_poll(struct kova_io_worker *w, uint64_t until) {
-    const int n = epoll_wait(w->epoll, w->events, sizeof w->events / sizeof w->events[0], kova_poll_ms(until));
+    const int n = kova_io_poll_events(w, until);
     if (n < 0 && errno != EINTR) kova_panic("can't wait on internal epoll", "a block's wait");
     w->event_next = 0;
     w->event_count = n > 0 ? (size_t)n : 0;
@@ -733,14 +756,14 @@ static void kova_io_init_worker(struct kova_io_worker *w, struct kova_io_pool *p
 // known to the worker are represented by one timer per operation.
 static bool kova_io_dispatch_wait(struct kova_io_worker *w) {
     for (;;) {
-        kova_word_lock_take(&w->wake.lock);
+        struct kova_thread_state *state = kova_word_lock_take(&w->wake.lock);
         struct kova_waiter *hint = w->wake.pending;
         bool notified = false;
         if (hint != NULL) {
             kova_wake_unlink(hint);
             notified = hint->notified;
         }
-        kova_word_lock_drop(&w->wake.lock);
+        kova_word_lock_drop_on(&w->wake.lock, state);
         if (hint == NULL) break;
         struct kova_io_wait *wait = (void *)((char *)hint - offsetof(struct kova_io_wait, waiter));
         if (notified || kova_stop_reason(hint->stop) != 0) kova_io_make_ready(w, wait);
@@ -788,10 +811,10 @@ static bool kova_io_step(struct kova_io_worker *w, bool block) {
         // Only another thread can publish between that drain and the poll's
         // return, and the first to do so rings the eventfd. Stop.on's signal
         // handler only writes to the signal reader's pipe.
-        kova_word_lock_take(&w->pool->lock);
+        struct kova_thread_state *state = kova_word_lock_take(&w->pool->lock);
         const bool quit = w->pool->quit;
         const bool idle = w->first == NULL;
-        kova_word_lock_drop(&w->pool->lock);
+        kova_word_lock_drop_on(&w->pool->lock, state);
         if (quit) return false;
         kova_io_poll(w, block && !woke && idle ? until : 0);
     }
@@ -875,7 +898,7 @@ static void kova_io_suspend(struct kova_io_worker *w, struct kova_io_wait *wait,
     else kova_io_set_timer(w, wait);
 
     if (wait->fiber != NULL) {
-        wait->fiber->locals = kova_io_save();
+        wait->fiber->locals = kova_io_save_state(kova_state_here());
         kova_io_yield(wait->fiber, false);
     } else {
         while (wait->armed) kova_io_step(w, true);
@@ -929,7 +952,8 @@ static bool kova_io_park_source(struct kova_waiter *me, const struct kova_stop *
 // stack (or its worker's wakeup) goes away.
 static void kova_io_park_notified(struct kova_word_lock *lock, struct kova_waiter **subscription, const struct kova_stop *stop, const char *at) {
     const int saved = errno;
-    struct kova_io_wait wait = {.fiber = kova_io_current, .waiter = {.owner = &kova_io_owner->wake, .active = true}, .until = UINT64_MAX};
+    const struct kova_thread_state *state = kova_state_here();
+    struct kova_io_wait wait = {.fiber = state->io_current, .waiter = {.owner = &state->io_owner->wake, .active = true}, .until = UINT64_MAX};
     kova_park_source(lock, subscription, &wait.waiter, stop, kova_io_park_source, at);
     errno = saved;
 }

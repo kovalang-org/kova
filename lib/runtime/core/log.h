@@ -1,15 +1,18 @@
+struct kova_log_second { int64_t second; uint8_t text[20]; };
+KOVA_LOCAL(struct kova_log_second, kova_stamp)
+
 // Keep each thread's last whole second. Simulated and real clocks can displace each
 // other but never share a result unless their timestamps agree to the second.
 KOVA_RT bool kova_os_log_stamp(const struct kova_native_mut_bytes *buf, int64_t second, bool save, const char *at) {
     (void)at;
-    static _Thread_local struct { int64_t second; uint8_t text[20]; } last;
-    if (buf->count < sizeof last.text) return false;
+    struct kova_log_second *last = kova_stamp_here();
+    if (buf->count < sizeof last->text) return false;
     if (save) {
-        last.second = second;
-        memcpy(last.text, buf->items, sizeof last.text);
+        last->second = second;
+        memcpy(last->text, buf->items, sizeof last->text);
     } else {
-        if (last.second != second || !last.text[0]) return false;
-        memcpy(buf->items, last.text, sizeof last.text);
+        if (last->second != second || !last->text[0]) return false;
+        memcpy(buf->items, last->text, sizeof last->text);
     }
     return true;
 }

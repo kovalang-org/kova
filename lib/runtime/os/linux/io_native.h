@@ -167,7 +167,8 @@ static void kova_io_release(void *data) {
 
 // A disk call made on the worker doesn't park, as one that a helper makes does. So that a task
 // with only such calls doesn't keep the worker, every 16th gives the others a turn.
-static _Thread_local unsigned kova_io_disk_calls;
+KOVA_LOCAL(unsigned, kova_io_disk_calls)
+#define kova_io_disk_calls (*kova_io_disk_calls_here())
 static void kova_io_disk_turn(const char *at) {
     if (++kova_io_disk_calls % 16 == 0) kova_io_after_accept(at);
 }

@@ -19,7 +19,14 @@
 
 // A thread's shared holds of a `std::ReadWriteMutex` (`mutex.h`), whose list a world's turns
 // keep for its root.
-KOVA_STATE _Thread_local struct kova_rw_hold *kova_rw_holds;
+#define kova_rw_holds (kova_state_here()->rw_holds)
+
+// The pointer-sized name in a lock record: an aligned task address for its
+// lifetime, or an odd number outside a task. Zero means free. Only the
+// single-threaded browser has narrower pointers than the id counter.
+static inline uintptr_t kova_lock_id(void *task) {
+    return task != NULL ? (uintptr_t)task : ((uintptr_t)kova_root_id(kova_state_here()) << 1) | 1;
+}
 
 // One task's place in its world's turns.
 struct kova_turn {
@@ -53,8 +60,9 @@ struct kova_turns {
     size_t groups;
     // `kova_sim_now` on the root's thread before the turns began.
     struct kova_world *outer;
-    // The root's shared holds, held from before the turns began (`kova_rwmutex_check_world`).
-    struct kova_rw_hold *const *root_holds;
+    // The root's lock identity and shared holds from before the turns began (`kova_rwmutex_check_world`).
+    uintptr_t root_id;
+    const struct kova_rw_hold *root_holds;
 };
 
 // Every task of the world waits, and none is left to wake another: on a real `io` they
@@ -171,6 +179,9 @@ static bool kova_sim_pass(struct kova_world *w, struct kova_turns *s) {
         if (s->all[i]->ready && k-- == 0) next = s->all[i];
     }
     const bool same = next == s->now;
+    // Only the root changes its list. Publish the current head, not a pointer
+    // into the thread that happened to start the turns.
+    if (!same && s->now == &s->root) s->root_holds = kova_rw_holds;
     s->now = next;
     __atomic_store_n(&w->holder, kova_task_id(next->task), __ATOMIC_RELAXED);
     if (!same) kova_baton_give(&next->go);
@@ -288,7 +299,7 @@ static struct kova_turns *kova_sim_turns(struct kova_world *w, const char *at) {
     kova_sim_join(s, &s->root, at);
     s->now = &s->root;
     s->outer = kova_sim_now;
-    s->root_holds = &kova_rw_holds;
+    s->root_id = kova_lock_id(s->root.task);
     kova_sim_now = w;
     w->turns = s;
     return s;

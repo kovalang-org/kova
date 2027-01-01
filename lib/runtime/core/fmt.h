@@ -220,7 +220,8 @@ KOVA_FN void kova_fmt_radix(kova_string *o, uint64_t v, unsigned base, int how) 
 // `x?` and `X?`: while it isn't 0, an integer in a literal form is written in hex, a signed
 // one as its bits, as Rust's `{:x?}`: 4, with what `kova_fmt_radix` takes, 1 for uppercase and
 // 2 for `0x` (`#x?`). One for each thread, as each formats on its own.
-KOVA_STATE _Thread_local int kova_lit_hex;
+KOVA_LOCAL(int, kova_lit_hex)
+#define kova_lit_hex (*kova_lit_hex_here())
 
 // A new line and `depth` levels of four spaces.
 KOVA_FN void kova_indent(kova_string *o, size_t depth) {

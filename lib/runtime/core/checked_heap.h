@@ -325,8 +325,10 @@ static void *kova_heap_checked_alloc(size_t n, const char *site_text, size_t ali
 
 // Looking at a foreign pointer's tag can fault before we know it isn't ours. Record just
 // that load so the signal handler can diagnose it instead of mistaking it for stack overflow.
-static _Thread_local uintptr_t kova_heap_reading_tag;
-static _Thread_local const char *kova_heap_tag_op;
+KOVA_LOCAL(uintptr_t, kova_heap_reading_tag)
+#define kova_heap_reading_tag (*kova_heap_reading_tag_here())
+KOVA_LOCAL(const char *, kova_heap_tag_op)
+#define kova_heap_tag_op (*kova_heap_tag_op_here())
 
 __attribute__((noreturn)) static void kova_heap_bad_block(const char *what, void *p) {
     char text[160];

@@ -18,3 +18,7 @@ static inline unsigned kova_registers_size(void) {
     unsigned a, size, c, d;
     return __get_cpuid_count(13, 0, &a, &size, &c, &d) ? size : 0;
 }
+
+// Local-exec TLS: read the thread pointer anew for this access (arch/thread.h).
+#define KOVA_LOCAL_EXEC(p, name) \
+    __asm__ volatile("movq %%fs:0, %0\n\tleaq " #name "@tpoff(%0), %0" : "=r"(p))

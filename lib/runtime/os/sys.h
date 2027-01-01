@@ -89,6 +89,11 @@ KOVA_SYS void kova_sys_address_wake(uint32_t *word, int n) {
     kova_sys_address_release(word, n);
 }
 
+#if defined(KOVA_TASKS_SUSPEND) && !defined(KOVA_SYS_THREAD_NEVER_SLEEPS)
+// True if a kernel sleeper received the wake instead of a suspended task.
+KOVA_SYS bool kova_sys_address_wake_one(uint32_t *word);
+#endif
+
 // ── A thread's wakeup, and the wait beside it ───────────────────────────────────────────────
 // A thread that waits for the OS (bytes, a child's end, a time) sleeps in `kova_sys_wait`, which
 // another thread ends through the sleeper's wakeup. Under a task's park, that and the address wait

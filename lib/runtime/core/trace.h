@@ -276,7 +276,7 @@ static uintptr_t kova_trace_record(const struct kova_pc *t, uintptr_t lo, uintpt
 // Starts at the caller of the runtime function that asks, or where an overflow faulted.
 __attribute__((noinline)) static struct kova_cursor kova_cursor_start(void) {
     struct kova_cursor c = {.pc = kova_pc_table(), .rec = kova_top};
-    const struct kova_sys_fault *fault = kova_fault.regs;
+    const struct kova_sys_fault *fault = kova_fault_record.regs;
 #ifdef KOVA_SYS_UNWINDS
     kova_sys_walk_start(&c.walk, fault);
     if (fault == NULL) return c;
@@ -284,7 +284,7 @@ __attribute__((noinline)) static struct kova_cursor kova_cursor_start(void) {
     // left to add is the call that faulted as it pushed its return. No address is above this floor.
     const uintptr_t floor = UINTPTR_MAX, hi = 0;
 #else
-    const uintptr_t floor = kova_fault.floor;
+    const uintptr_t floor = kova_fault_record.floor;
     if (fault == NULL) {
         // From the caller's frame, which outlives this one.
         c.fp = *(const uintptr_t *)__builtin_frame_address(0);
@@ -363,10 +363,12 @@ static void kova_trace_frame(struct kova_diag *d, size_t width, const char *fn, 
 }
 
 // The body an inlined call's panic is in, which has no frame of its own (`kova_inline_panic`).
-KOVA_STATE _Thread_local const char *kova_trace_inlined;
+KOVA_LOCAL(const char *, kova_trace_inlined)
+#define kova_trace_inlined (*kova_trace_inlined_here())
 
 // Whether the panic is a stack overflow (`kova_trace_overflow`).
-KOVA_STATE _Thread_local bool kova_trace_overflowing;
+KOVA_LOCAL(bool, kova_trace_overflowing)
+#define kova_trace_overflowing (*kova_trace_overflowing_here())
 
 // Leaves out a stack overflow's frames that have made no call yet: a fault in one, or
 // ThreadSanitizer's depth count as one enters.
@@ -454,7 +456,7 @@ static const char *kova_trace_latest(const struct kova_pc_call *calls, uint32_t 
 // it; else, as where it interrupted C, that of the innermost call of a Kova function that has
 // one: a copy or a C string's read before a body's first located call has none.
 static const char *kova_trace_line_now(void) {
-    const struct kova_sys_fault *fault = kova_fault.regs;
+    const struct kova_sys_fault *fault = kova_fault_record.regs;
     if (fault != NULL) {
         const struct kova_pc t = kova_pc_table();
         const struct kova_pc_func *f = kova_pc_row(&t, fault->ip);

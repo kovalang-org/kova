@@ -203,11 +203,17 @@ static struct {
 } rally;
 
 static bool rally_serve(struct job *j) {
+#ifdef KOVA_INTERNAL_IO_EPOLL
+    errno = EDOM;
+#endif
     for (size_t k = 0; k < VOLLEYS; k++) {
         struct rec *r = &rally.ball[k % 2];
         fill(r, rally.seed + 2 * k);
         CHECK(send_rec(rally.there, rally.ring_there, r, stop_of(j)));
         struct rec *back = receive_rec(rally.back, rally.ring_back, stop_of(j));
+#ifdef KOVA_INTERNAL_IO_EPOLL
+        CHECK(errno == EDOM);
+#endif
         CHECK(back == r && whole(back, rally.seed + 2 * k + 1));
     }
     drop_end(rally.there, true);
@@ -216,8 +222,14 @@ static bool rally_serve(struct job *j) {
 }
 
 static bool rally_return(struct job *j) {
+#ifdef KOVA_INTERNAL_IO_EPOLL
+    errno = ERANGE;
+#endif
     struct rec *r;
     for (size_t k = 0; (r = receive_rec(rally.there, rally.ring_there, stop_of(j))) != NULL; k++) {
+#ifdef KOVA_INTERNAL_IO_EPOLL
+        CHECK(errno == ERANGE);
+#endif
         CHECK(whole(r, rally.seed + 2 * k));
         fill(r, rally.seed + 2 * k + 1);
         CHECK(send_rec(rally.back, rally.ring_back, r, stop_of(j)));
@@ -530,6 +542,40 @@ static void test_mutex(bool io) {
     kova_os_mutex_free(guarded.mutex, here);
 }
 
+// The first holder fails with the others at the lock. The next may be
+// woken before cancellation reaches it, or afterwards. Half the tasks
+// have deadlines that expire at the lock. All must enter and leave in turn.
+static bool mutex_cancel(struct job *j) {
+    unsigned *arrived = j->test;
+    void *deadline = j->index % 2 ? kova_os_deadline(NULL, NULL, 100000, here) : NULL;
+    __atomic_add_fetch(arrived, 1, __ATOMIC_RELAXED);
+    kova_mutex_lock(guarded.mutex, here);
+    const bool first = guarded.n++ == 0;
+    if (first) {
+        while (__atomic_load_n(arrived, __ATOMIC_RELAXED) != LOCKERS)
+            CHECK(kova_os_sleep(NULL, NULL, 100000, here) == 0);
+        CHECK(kova_os_sleep(NULL, NULL, 200000, here) == 0);
+    } else if (deadline != NULL) {
+        CHECK(kova_stop_reason(deadline) == KOVA_TIMED_OUT);
+    } else {
+        CHECK(kova_os_sleep(NULL, stop_of(j), UINT64_C(60000000000), here) == KOVA_CANCELLED);
+    }
+    kova_mutex_unlock(guarded.mutex);
+    if (deadline != NULL) kova_os_stop_drop(deadline, here);
+    return first;
+}
+
+static void test_mutex_cancel(bool io) {
+    unsigned arrived = 0;
+    guarded.mutex = kova_os_mutex_new(here);
+    guarded.n = 0;
+    struct kova_group *g = open_group(io);
+    for (size_t i = 0; i < LOCKERS; i++) spawn(g, mutex_cancel, &arrived, i);
+    CHECK(end_group(g));
+    CHECK(guarded.n == LOCKERS);
+    kova_os_mutex_free(guarded.mutex, here);
+}
+
 // Even tasks write, odd ones read.
 static bool rwmutex_use(struct job *j) {
     for (int k = 0; k < LOCKS; k++) {
@@ -579,6 +625,7 @@ static const struct {
     {"bytes, stop and time", test_race},
 #endif
     {"mutex", test_mutex},
+    {"mutex cancellation", test_mutex_cancel},
     {"rwmutex", test_rwmutex},
 };
 

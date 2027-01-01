@@ -14,7 +14,8 @@ struct kova_error_log {
     struct kova_error_trace slots[KOVA_ERROR_LOG_SLOTS];
 };
 
-static _Thread_local struct kova_error_log kova_root_errors;
+KOVA_LOCAL(struct kova_error_log, kova_root_errors)
+#define kova_root_errors (*kova_root_errors_here())
 
 static struct kova_error_log *kova_error_log(void) {
     const struct kova_task *t = kova_task_now;

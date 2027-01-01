@@ -15,6 +15,14 @@
 #include <sys/syscall.h>
 #include <ucontext.h>
 
+// libc declares the function behind errno constant. Like a direct TLS
+// reference, its result must not be reused after a call that can suspend.
+#ifdef KOVA_TASKS_SUSPEND
+KOVA_FRESH_LOCAL(kova_errno, errno)
+#undef errno
+#define errno (*kova_errno_here())
+#endif
+
 // Linux's, which the C library names only under `_GNU_SOURCE`.
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 1U

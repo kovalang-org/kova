@@ -10,6 +10,7 @@ import os
 import platform
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -220,6 +221,60 @@ def std_c():
     return std, sources, dict.fromkeys(f'-I{std / d}' for s in sources for d in (s.parent, s.parts[0]))
 
 
+def fresh_tls(data, at, kind):
+    # Match the whole local-exec sequence in arch/*/cpu.h, including
+    # register operands. The only compiler choice is the output register.
+    if kind == 'R_X86_64_TPOFF32':
+        # mov %fs:0, reg; lea offset(reg), reg. r12 needs a SIB byte.
+        for r in range(16):
+            low, high = r % 8, r // 8
+            mov = bytes([0x64, 0x48 + 4 * high, 0x8b, 4 + 8 * low, 0x25]) + bytes(4)
+            lea = bytes([0x48 + 5 * high, 0x8d, 0x80 + 9 * low])
+            if data.endswith(mov + lea + (b'\x24' if low == 4 else b''), 0, at):
+                return True
+    if kind in ('R_AARCH64_TLSLE_ADD_TPREL_HI12', 'R_AARCH64_TLSLE_ADD_TPREL_LO12_NC'):
+        # mrs reg, tpidr_el0; add hi12; add lo12.
+        start = at - (4 if kind.endswith('_HI12') else 8)
+        r = data[start] & 31
+        return struct.unpack_from('<III', data, start) == (0xd53bd040 + r, 0x91400000 + 33 * r, 0x91000000 + 33 * r)
+    return False
+
+
+def check_fiber_tls(path, *, pic=False):
+    # Every local-exec address must start with a fresh thread pointer, not
+    # one kept across a call. In PIC, and for libc's errno on both paths,
+    # only the out-of-line accessor may resolve the thread-local address.
+    data = None if pic else path.read_bytes()
+    listing = subprocess.check_output(['readelf', '-WSr', path], text=True, env=C_ENV)
+    offsets, seen = {}, set()
+    for line in listing.splitlines():
+        if line.lstrip().startswith('[') and ' PROGBITS ' in line:
+            fields = line.split(']', 1)[1].split()
+            offsets[fields[0]] = int(fields[3], 16)
+            continue
+        if line.startswith('Relocation section '):
+            section = line.split("'")[1].removeprefix('.rela')
+            continue
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        kind, symbol = fields[2], fields[4]
+        if symbol == '__errno_location':
+            fresh = section == '.text.kova_errno_here'
+        elif 'TPOFF' in kind or 'TLS' in kind:
+            if pic:
+                fresh = section == f'.text.{symbol}_here'
+            else:
+                fresh = fresh_tls(data, offsets[section] + int(fields[0], 16), kind)
+        else:
+            continue
+        if not fresh:
+            raise ValueError(f'{path}: {section} may reuse a thread-local address: {line}')
+        seen.add(symbol)
+    if not {'kova_state', '__errno_location'} <= seen:
+        raise ValueError(f'{path}: missing thread-local relocations for the fiber runtime')
+
+
 def build_musl(runtime, obj, headers, triple, host_linker, full):
     target = runtime / triple
     cc = [*musl_cc(runtime, headers, triple), '-c']
@@ -245,6 +300,8 @@ def build_musl(runtime, obj, headers, triple, host_linker, full):
                  [*flags, std / s.parts[0] / f'{s.parts[0]}_names.h']) for s in sources]
     archives = {}
     for (name, *_), path in zip(objects, parallel([partial(compile_one, *args) for _, *args in objects])):
+        if sys.platform == 'linux' and name in ('runtime-dev', 'runtime-release'):
+            check_fiber_tls(path)
         archives.setdefault(name, []).append(path)
     for name, paths in archives.items():
         subprocess.run(['ar', 'rcsD', target / f'libkova-{name}.a', *paths], check=True, env=C_ENV)
@@ -277,6 +334,8 @@ def build_host(runtime, obj, base, std, sources, flags, host_linker):
     def private(name, *options):
         combined, host = gnu / f'{name}.o', obj / f'{name}.o'
         clang(*base, *options, '-DKOVA_LINK_PRIVATE_HEAP=1', '-c', 'lib/runtime/object.c', '-o', host)
+        if name in ('kova-runtime-dev', 'kova-runtime-release'):
+            check_fiber_tls(host, pic=True)
         subprocess.run([host_linker, '-r', host, heap, '-o', combined], env=C_ENV, check=True)
         return combined
 

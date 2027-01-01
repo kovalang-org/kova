@@ -58,14 +58,10 @@ KOVA_STATE struct {
     size_t waiting_capacity;
 } kova_fslocks;
 
-// Native callers outside tasks also need distinct ids: a thread can end, and a
-// later one can reuse its TLS address. Use the same ids as for task records.
-KOVA_STATE _Thread_local uint64_t kova_fslock_thread_id;
-
 static uint64_t kova_fslock_holder_id(void) {
-    if (kova_task_now != NULL) return kova_task_id(kova_task_now);
-    if (kova_fslock_thread_id == 0) kova_fslock_thread_id = kova_task_id_new();
-    return kova_fslock_thread_id;
+    struct kova_thread_state *state = kova_state_here();
+    if (state->task != NULL) return kova_task_id(state->task);
+    return kova_root_id(state);
 }
 
 // The first conflicting lock in `kova_fslocks.held` on `dev`, `ino` of `world`, or

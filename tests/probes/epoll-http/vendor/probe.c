@@ -1,6 +1,7 @@
 #include "../c.h"
 #include <assert.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
@@ -66,16 +67,36 @@ int __wrap_close(int fd) {
     return result;
 }
 
-int __real_epoll_wait(int, struct epoll_event *, int, int);
-int __wrap_epoll_wait(int fd, struct epoll_event *ev, int max, int ms) {
+static void retry_wait(int64_t ns) {
     if (gettid() == root_tid && accepts == 1) {
         // The listener hasn't reached an EAGAIN yet. The sole wait is the
         // real timeout of stock serve's retry sleep through its shutdown io.
-        assert(ms > 0 && ms <= 10);
+        assert(ns > 0 && ns <= 10000000);
         retry_parked = true;
     }
+}
+
+int __real_epoll_wait(int, struct epoll_event *, int, int);
+int __wrap_epoll_wait(int fd, struct epoll_event *ev, int max, int ms) {
+    retry_wait((int64_t)ms * 1000000);
     return __real_epoll_wait(fd, ev, max, ms);
 }
+
+#ifdef SYS_epoll_pwait2
+long fixture_pwait2(long number, ...) {
+    va_list args;
+    va_start(args, number);
+    int fd = va_arg(args, int);
+    struct epoll_event *events = va_arg(args, struct epoll_event *);
+    int count = va_arg(args, int);
+    const struct timespec *delay = va_arg(args, const struct timespec *);
+    void *mask = va_arg(args, void *);
+    size_t size = va_arg(args, size_t);
+    va_end(args);
+    retry_wait(delay->tv_sec * INT64_C(1000000000) + delay->tv_nsec);
+    return (syscall)(number, fd, events, count, delay, mask, size);
+}
+#endif
 
 int __real_mprotect(void *, size_t, int);
 int __wrap_mprotect(void *addr, size_t len, int prot) {

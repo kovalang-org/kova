@@ -26,13 +26,64 @@
 // `KOVA_FN`, `KOVA_STATE`, `KOVA_COLD`, `static`. `KOVA_RT_COLD` is `KOVA_COLD` for an entry.
 #define KOVA_RT_COLD __attribute__((noreturn, cold, noinline, unused)) KOVA_RT void
 
+// Publish under the lock, wake after the outermost unlock. In particular, dropping
+// an inbox lock inside a channel or stop notification is too early. One thread
+// owns the list throughout: no task can switch stacks or park inside these locks.
+struct kova_due {
+    void (*send)(void *);
+    void *arg;
+};
+
+struct kova_pending_wakes {
+    struct kova_due first[4], *more;
+    size_t count, capacity;
+};
+
+// A task can suspend in a callee. Never carry a pointer into this state across
+// such a call: look it up again on the thread that resumes the stack. The
+// native waiter, panic records and the ABI's caller slot have their own storage.
+struct kova_thread_state {
+    void *task;
+    uint64_t root_id;
+    struct kova_rw_hold *rw_holds;
+    struct kova_world *sim_now, *sim_held;
+#ifndef KOVA_LIBRARY
+    struct kova_cpu_slots *cpu_slot, *foreign_cpu;
+#endif
+#ifdef KOVA_TASKS_SUSPEND
+#ifndef KOVA_SYS_THREAD_NEVER_SLEEPS
+    struct kova_group *io_group;
+    struct kova_io_fiber *io_current;
+    struct kova_io_worker *io_owner;
+#endif
+    const struct kova_fiber_guard *volatile io_guard;
+    const struct kova_io_c_work *io_c_current;
+#endif
+#ifdef KOVA_TRACE
+    struct kova_frame *top;
+#endif
+#if __has_feature(thread_sanitizer)
+    unsigned call_depth;
+#endif
+    unsigned locks_held;
+#ifndef KOVA_SYS_THREAD_NEVER_SLEEPS
+    struct kova_pending_wakes wakes;
+#endif
+};
+KOVA_LOCAL(struct kova_thread_state, kova_state)
+#define kova_locks_held (kova_state_here()->locks_held)
+#ifndef KOVA_SYS_THREAD_NEVER_SLEEPS
+#define kova_wakes (kova_state_here()->wakes)
+#endif
+
 // Whether a panic is under way. A task panics on a thread of its own, and the first to
 // panic ends the process: another that panics meanwhile waits for that, so one panic is
 // printed.
 KOVA_STATE uint32_t kova_panicking;
 
 // The panics this thread has begun, while it is the one that prints.
-KOVA_STATE _Thread_local uint8_t kova_panics;
+KOVA_LOCAL(uint8_t, kova_panics)
+#define kova_panics (*kova_panics_here())
 
 // Before a panic's first word: a thread that isn't the first sleeps here for the process's end.
 // The first may panic again as it prints, as by a fault in the reason's bytes or in a signal
@@ -49,9 +100,12 @@ KOVA_FN void kova_panic_begin(void) {
 // The panic this thread prints, if any, at `kova_panic_at`, and its reason until its line is
 // printed: one met near the end of the stack may overflow it as it prints, and `kova_on_fault`
 // then prints the rest on the alternate stack, as `kova_panic` can't be entered twice.
-KOVA_STATE _Thread_local const char *kova_panic_at;
-KOVA_STATE _Thread_local struct kova_sys_part kova_panic_reason;
-KOVA_STATE _Thread_local struct kova_diag kova_panic_diag;
+KOVA_LOCAL(const char *, kova_panic_at)
+#define kova_panic_at (*kova_panic_at_here())
+KOVA_LOCAL(struct kova_sys_part, kova_panic_reason)
+#define kova_panic_reason (*kova_panic_reason_here())
+KOVA_LOCAL(struct kova_diag, kova_panic_diag)
+#define kova_panic_diag (*kova_panic_diag_here())
 
 // Where a test's panic writes its message (`test "…" panics "…"`), separate from standard
 // error so ordinary output cannot pass the test. NULL when no panic is expected.
@@ -80,7 +134,7 @@ struct kova_trace_jump {
 };
 // One chain per native thread; the internal fiber slice saves it on suspension. Native code
 // never reads it.
-KOVA_STATE _Thread_local struct kova_frame *kova_top;
+#define kova_top (kova_state_here()->top)
 __attribute__((unused)) static void kova_trace(struct kova_diag *d, const char *at);
 __attribute__((noreturn, unused)) static void kova_trace_overflow(void);
 static uintptr_t kova_trace_hi(uintptr_t lo, bool overflow);
@@ -98,11 +152,13 @@ struct kova_fault {
     const struct kova_sys_fault *regs;
     uintptr_t floor;
 };
-KOVA_STATE _Thread_local struct kova_fault kova_fault;
+KOVA_LOCAL(struct kova_fault, kova_fault)
+#define kova_fault_record (*kova_fault_here())
 // The top of this thread's stack, above every frame of it, with all below mapped down to its
 // frames (`kova_sys_stack`), noted as it first runs the program's code or a lookup; 0 on
 // a thread the runtime didn't start, or where the system won't say.
-KOVA_STATE _Thread_local uintptr_t kova_stack_hi;
+KOVA_LOCAL(uintptr_t, kova_stack_hi)
+#define kova_stack_hi (*kova_stack_hi_here())
 
 KOVA_FN void kova_stack_hi_set(void) {
     const struct kova_stack s = kova_sys_stack();
@@ -192,10 +248,12 @@ KOVA_RT_COLD kova_panic(const char *reason, const char *at) { kova_panic_here(re
 // which a function of `std` reached so panics at: the mistake is the caller's. A call by name
 // passes its line instead. Each thread has its own slot.
 KOVA_EXPORT _Thread_local const char *kova_caller = "(unknown)";
+KOVA_LOCAL_ACCESS(kova_caller)
+#define kova_caller (*kova_caller_here())
 
 // The task the thread runs, its record; NULL outside every task, as in `main` or a test
 // (see `kova_sim_here`).
-KOVA_STATE _Thread_local void *kova_task_now;
+#define kova_task_now (kova_state_here()->task)
 
 struct kova_group;
 struct kova_world;
@@ -209,7 +267,7 @@ struct kova_fiber_guard {
     uintptr_t lo;
     size_t size;
 };
-KOVA_STATE _Thread_local const struct kova_fiber_guard *volatile kova_io_guard;
+#define kova_io_guard (kova_state_here()->io_guard)
 #endif
 
 // A CPU runnable is either an unstarted task or a suspended stack waiting for a slot.
@@ -590,10 +648,12 @@ KOVA_EXPORT bool kova_testing;
 
 // The top of this thread's stack, near enough: where its frames were as it first ran the
 // program's code or a lookup (start-up, `kova_stack_start`); 0 on a thread that hasn't.
-KOVA_STATE _Thread_local uintptr_t kova_stack_top;
+KOVA_LOCAL(uintptr_t, kova_stack_top)
+#define kova_stack_top (*kova_stack_top_here())
 
 // A worker may run both tasks and lookups. This names only the active lookup (`net.h`).
-KOVA_STATE _Thread_local volatile int kova_in_dns_lookup;
+KOVA_LOCAL(volatile int, kova_in_dns_lookup)
+#define kova_in_dns_lookup (*kova_in_dns_lookup_here())
 
 // How far below its top a fault is on a thread's stack: the larger of the main thread's stack
 // and `KOVA_STACK_SIZE` (another's), and 1 MiB below it, the most a kernel leaves free below the
@@ -602,7 +662,8 @@ KOVA_STATE uintptr_t kova_stack_reach;
 
 // A compiler worker has a larger stack than the runtime creates. Include its guard
 // page in the reach, without widening the fault range on any other thread.
-KOVA_STATE _Thread_local uintptr_t kova_worker_reach;
+KOVA_LOCAL(uintptr_t, kova_worker_reach)
+#define kova_worker_reach (*kova_worker_reach_here())
 
 KOVA_FN uintptr_t kova_native_reach(void) {
     return kova_worker_reach != 0 ? kova_worker_reach : kova_stack_reach;
@@ -655,7 +716,7 @@ __attribute__((noreturn, unused)) static void kova_panic_overflow(void) {
 // C's and the sanitizer's own entries. A fiber keeps its own count (`kova_io_save`).
 #if __has_feature(thread_sanitizer)
 #define KOVA_CALL_DEPTH_MAX 32768u
-KOVA_STATE _Thread_local unsigned kova_call_depth;
+#define kova_call_depth (kova_state_here()->call_depth)
 #endif
 
 // The least room `stack::is_low` calls enough.
@@ -671,7 +732,8 @@ struct kova_stack_room {
     uintptr_t low;
     size_t room;
 };
-KOVA_STATE _Thread_local struct kova_stack_room kova_stack_asked;
+KOVA_LOCAL(struct kova_stack_room, kova_stack_asked)
+#define kova_stack_asked (*kova_stack_asked_here())
 
 // Notes the stack that holds `at`; false where that is one C switched to itself, or none the
 // system knows.
@@ -763,7 +825,7 @@ __attribute__((unused)) static void kova_on_fault(const struct kova_sys_fault *f
 #ifdef KOVA_TRACE
     // A panic's trace starts where the fault interrupted the thread: in the program, or, as
     // the thread printed a panic, in the runtime's own frames, which a trace walks past.
-    if (kova_fault.regs == NULL) kova_fault = (struct kova_fault){fault, 0};
+    if (kova_fault_record.regs == NULL) kova_fault_record = (struct kova_fault){fault, 0};
 #endif
 #ifdef KOVA_CHECKED_HEAP
     kova_heap_fault(addr);
@@ -785,7 +847,7 @@ __attribute__((unused)) static void kova_on_fault(const struct kova_sys_fault *f
         // reads nothing below the lowest readable page above the fault, every frame and the
         // rest of the stack being above it: the page just above, where the frame was of a page
         // or less or probed each page, else one the system says can be read.
-        if (kova_fault.regs == fault) {
+        if (kova_fault_record.regs == fault) {
             const uintptr_t page = kova_sys_page(), hi = kova_trace_hi(addr, true);
             uintptr_t floor = (addr | (page - 1)) + 1;
             // If even the handler's own stack can't be probed, don't try every page of the stack.
@@ -796,7 +858,7 @@ __attribute__((unused)) static void kova_on_fault(const struct kova_sys_fault *f
                 }
                 floor += page;
             }
-            kova_fault.floor = floor;
+            kova_fault_record.floor = floor;
         }
 #endif
         if (kova_panic_at == NULL) kova_panic_overflow();
@@ -812,7 +874,7 @@ __attribute__((unused)) static void kova_on_fault(const struct kova_sys_fault *f
         kova_sys_abort();
     }
 #ifdef KOVA_TRACE
-    kova_fault.regs = NULL;
+    kova_fault_record.regs = NULL;
 #endif
 }
 

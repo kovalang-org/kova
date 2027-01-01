@@ -20,3 +20,7 @@ static inline void kova_clock_after_stores(void) {
 static inline unsigned kova_registers_size(void) {
     return 0;
 }
+
+// Local-exec TLS: read the thread pointer anew for this access (arch/thread.h).
+#define KOVA_LOCAL_EXEC(p, name) \
+    __asm__ volatile("mrs %0, tpidr_el0\n\tadd %0, %0, :tprel_hi12:" #name "\n\tadd %0, %0, :tprel_lo12_nc:" #name : "=r"(p))

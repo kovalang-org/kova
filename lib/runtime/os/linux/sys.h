@@ -19,6 +19,11 @@ KOVA_SYS void kova_sys_address_release(uint32_t *word, int n) {
     syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0);
 }
 
+KOVA_SYS bool kova_sys_address_wake_one(uint32_t *word) {
+    kova_wake_check();
+    return syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0) > 0;
+}
+
 KOVA_SYS int kova_sys_wakeup_new(void) {
     return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 }

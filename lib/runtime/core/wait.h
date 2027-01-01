@@ -47,7 +47,8 @@ struct kova_waiter {
 #endif
 };
 
-KOVA_STATE _Thread_local struct kova_waiter kova_me;
+KOVA_LOCAL(struct kova_waiter, kova_me)
+#define kova_me (*kova_me_here())
 
 // Owns the intrusive links. The wait's caller keeps its stop chain alive;
 // the publisher holds this lock until it is done with each linked waiter.
@@ -62,7 +63,7 @@ KOVA_STATE struct kova_word_lock kova_stop_wait_lock = KOVA_WORD_LOCK_INIT;
 // Every wait does, which the C compiler knows: a program has nothing of a thread's own waits.
 static struct kova_group *const kova_io_group = (struct kova_group *)-1;
 #else
-KOVA_STATE _Thread_local struct kova_group *kova_io_group;
+#define kova_io_group (kova_state_here()->io_group)
 #endif
 static inline void kova_no_native_wait(const char *at) {
     if (kova_io_group != NULL) kova_panic("a thread's own wait where tasks suspend", at);
@@ -93,10 +94,10 @@ static void kova_wake_unlink(struct kova_waiter *w) {
 }
 
 static void kova_wake_retire(struct kova_waiter *w) {
-    kova_word_lock_take(&w->owner->lock);
+    struct kova_thread_state *state = kova_word_lock_take(&w->owner->lock);
     w->active = false;
     kova_wake_unlink(w);
-    kova_word_lock_drop(&w->owner->lock);
+    kova_word_lock_drop_on(&w->owner->lock, state);
 }
 #endif
 
@@ -129,7 +130,7 @@ static void kova_wake(struct kova_waiter *w, bool source) {
 #ifdef KOVA_TASKS_SUSPEND
     struct kova_wait_wake *owner = w->owner;
     if (owner != NULL) {
-        kova_word_lock_take(&owner->lock);
+        struct kova_thread_state *state = kova_word_lock_take(&owner->lock);
         if (w->active && !w->notified) {
             if (source) w->notified = true;
             if (w->pending_link == NULL) {
@@ -142,7 +143,7 @@ static void kova_wake(struct kova_waiter *w, bool source) {
                 if (first && !kova_wake_is_local(owner)) kova_post_after_drop(&owner->wakeup);
             }
         }
-        kova_word_lock_drop(&owner->lock);
+        kova_word_lock_drop_on(&owner->lock, state);
         return;
     }
 #else
@@ -219,16 +220,16 @@ static void kova_wait_link_chain(struct kova_waiter *me, const struct kova_stop 
 __attribute__((unused)) static int kova_wait_begin(struct kova_waiter *me, const struct kova_stop *stop) {
     if (stop == NULL) return 0;
     me->stop = stop;
-    kova_word_lock_take(&kova_stop_wait_lock);
+    struct kova_thread_state *state = kova_word_lock_take(&kova_stop_wait_lock);
     kova_wait_link_chain(me, stop);
-    kova_word_lock_drop(&kova_stop_wait_lock);
+    kova_word_lock_drop_on(&kova_stop_wait_lock, state);
     return kova_stop_reason(stop);
 }
 
 __attribute__((unused)) static void kova_wait_end(struct kova_waiter *me) {
     me->stop = NULL;
     if (me->links.used == 0) return;
-    kova_word_lock_take(&kova_stop_wait_lock);
+    struct kova_thread_state *state = kova_word_lock_take(&kova_stop_wait_lock);
     for (struct kova_wait_links *block = &me->links; block != NULL; block = block->more) {
         for (size_t i = 0; i < block->used; i++) {
             struct kova_stop_wait *entry = &block->entries[i];
@@ -236,7 +237,7 @@ __attribute__((unused)) static void kova_wait_end(struct kova_waiter *me) {
             if (entry->next != NULL) entry->next->link = entry->link;
         }
     }
-    kova_word_lock_drop(&kova_stop_wait_lock);
+    kova_word_lock_drop_on(&kova_stop_wait_lock, state);
     while (me->links.more != NULL) {
         struct kova_wait_links *block = me->links.more;
         me->links.more = block->more;
@@ -359,10 +360,10 @@ __attribute__((unused)) static void kova_stop_cancel(struct kova_stop *s, int re
     // of a reason above 0 (`kova_stop_at`), so relaxed.
     __atomic_store_n(&s->at, kova_stop_clock(w), __ATOMIC_RELAXED);
     __atomic_store_n(&s->reason, reason, __ATOMIC_RELEASE);
-    kova_word_lock_take(&kova_stop_wait_lock);
+    struct kova_thread_state *state = kova_word_lock_take(&kova_stop_wait_lock);
     for (struct kova_stop_wait *entry = s->waits; entry != NULL; entry = entry->next)
         kova_wake(entry->waiter, false);
-    kova_word_lock_drop(&kova_stop_wait_lock);
+    kova_word_lock_drop_on(&kova_stop_wait_lock, state);
 }
 
 // `os::sleep(world, stop, ns)` on the real OS: a park until the time, or the stop. Without a stop

@@ -99,9 +99,8 @@ struct kova_cpu_slots {
 
 #ifndef KOVA_LIBRARY
 KOVA_STATE struct kova_cpu_slots kova_program_cpu = {.lock = KOVA_WORD_LOCK_INIT};
-// Separate TLS sections let a program with no foreign calls discard the saved slot.
-KOVA_STATE _Thread_local struct kova_cpu_slots *kova_cpu_slot;
-KOVA_STATE _Thread_local struct kova_cpu_slots *kova_foreign_cpu;
+#define kova_cpu_slot (kova_state_here()->cpu_slot)
+#define kova_foreign_cpu (kova_state_here()->foreign_cpu)
 #else
 // In a shared library each separate TLS address can cost a resolver call.
 #define kova_cpu_slot kova_library.slot

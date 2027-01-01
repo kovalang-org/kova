@@ -993,6 +993,46 @@ static void test_wake_coalesce(void) {
     }
 }
 
+// Two unlocks before either waiter can resume must reach two different
+// subscriptions, and never the unrelated word in the same bucket.
+static void test_mutex_wakes(void) {
+    uint32_t words[65] = {0};
+    struct kova_word_waits *b = kova_word_bucket(words);
+    CHECK(b == kova_word_bucket(words + 64));
+    struct kova_wait_wake inbox = {0};
+    CHECK(kova_sys_wakeup_open(&inbox.wakeup) == 0);
+    struct kova_waiter waiters[4];
+    struct kova_word_wait links[4];
+    kova_word_lock_take(&b->lock);
+    CHECK(b->first == NULL);
+    for (int i = 0; i < 4; i++) {
+        waiters[i] = (struct kova_waiter){.owner = &inbox, .active = true};
+        links[i] = (struct kova_word_wait){.waiter = &waiters[i], .key = i == 2 ? words + 64 : words};
+        kova_word_enqueue(b, &links[i]);
+    }
+    kova_word_lock_drop(&b->lock);
+    for (int n = 1; n <= 3; n++) {
+        kova_futex_wake(words, 1);
+        CHECK(waiters[0].notified); // New arrivals must not hide the oldest waiter.
+        CHECK(!waiters[2].notified);
+        CHECK(waiters[1].notified == (n >= 2));
+        CHECK(waiters[3].notified == (n == 3));
+    }
+    kova_word_lock_take(&b->lock);
+    CHECK(b->first == &links[2] && links[2].next == NULL);
+    kova_word_unlink(b, &links[2]);
+    kova_word_lock_drop(&b->lock);
+    // A delayed wake can outlive the mapping containing the word.
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint32_t *gone = mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(gone != MAP_FAILED);
+    CHECK(munmap(gone, page) == 0);
+    kova_futex_wake(gone, 1);
+    for (int i = 0; i < 4; i++) kova_wait_retire(&waiters[i]);
+    CHECK(inbox.pending == NULL);
+    kova_sys_wakeup_close(&inbox.wakeup);
+}
+
 static void test_wake_order(void) {
     const int fd = eventfd(0, EFD_CLOEXEC);
     const uint64_t full = UINT64_MAX - 1;
@@ -1533,15 +1573,15 @@ static void test_faults(void) {
     // ends before reading a frame or even the faulting instruction.
     const uintptr_t hi = kova_trace_hi(kova_stack_top, true);
     struct kova_sys_fault fault = {.sp = hi - 16};
-    kova_fault = (struct kova_fault){&fault, hi};
+    kova_fault_record = (struct kova_fault){&fault, hi};
     struct kova_cursor c = kova_cursor_start();
     struct kova_trace_line line;
     CHECK(!kova_cursor_peek(&c, &line));
     fault.sp = hi;
-    kova_fault.floor = hi - 16;
+    kova_fault_record.floor = hi - 16;
     c = kova_cursor_start();
     CHECK(!kova_cursor_peek(&c, &line));
-    kova_fault = (struct kova_fault){0};
+    kova_fault_record = (struct kova_fault){0};
 #endif
     for (int kind = 0; kind < FAULT_KINDS; kind++) {
         const pid_t pid = fork();
@@ -2132,6 +2172,22 @@ static void test_last_words_unread(void) {
 }
 #endif
 
+// A panic does not unwind a lock or join its waiters: the whole process
+// must end even with another caller asleep on the holder's mutex.
+static void *panic_waiter(void *arg) {
+    kova_mutex_lock(arg, here);
+    kova_panic("waiter entered", here);
+}
+
+static void panic_holder_main(const char *reason) {
+    struct kova_mutex m = {0};
+    kova_mutex_lock(&m, here);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, panic_waiter, &m) != 0) return;
+    while (__atomic_load_n(&m.state, __ATOMIC_RELAXED) != 2) pause_ms(1);
+    kova_panic(reason, "there");
+}
+
 static void panic_twice_main(const char *note) {
     kova_panic_path = note;
     pthread_t other;
@@ -2182,6 +2238,9 @@ static void test_panics(void) {
     kova_sys_note(none, kova_diag_text("a note"));
     CHECK(file_holds(note, got, sizeof got) && strcmp(got, "a note") == 0);
     CHECK(!file_holds(none, got, sizeof got));
+
+    CHECK(in_child(panic_holder_main, "holder", got, sizeof got) == CHILD_ABORTED);
+    CHECK(strncmp(got, "panic: holder at there\n", 23) == 0);
 
     // Two threads panic at once: one speaks, its note the same, and the process ends as an abort.
     CHECK(in_child(panic_twice_main, note, got, sizeof got) == CHILD_ABORTED);
@@ -2933,7 +2992,7 @@ static const struct {
     POSIX_TEST(sleep_signals, "no signal interrupts a call"),
     POSIX_TEST(sleep_no_descriptors, "no limit on handles"),
 #ifdef KOVA_INTERNAL_IO_EPOLL
-    TEST(wake_order), TEST(wake_coalesce),
+    TEST(wake_order), TEST(wake_coalesce), TEST(mutex_wakes),
 #endif
     TEST(threads), TEST(thread_joins), TEST(thread_held), TEST(thread_leaves), TEST(thread_refused),
     POSIX_TEST(thread_limit, "no limit on threads: threads_refused is by memory"),

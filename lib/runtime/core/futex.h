@@ -43,20 +43,6 @@ struct kova_word_lock {
 
 #define KOVA_WORD_LOCK_INIT {0}
 
-// Publish under the lock, wake after the outermost unlock. In particular, dropping
-// an inbox lock inside a channel or stop notification is too early. One thread
-// owns the list throughout: no task can switch stacks or park inside these locks.
-struct kova_due {
-    void (*send)(void *);
-    void *arg;
-};
-
-KOVA_STATE _Thread_local unsigned kova_locks_held;
-KOVA_STATE _Thread_local struct {
-    struct kova_due first[4], *more;
-    size_t count, capacity;
-} kova_wakes;
-
 static inline void kova_wake_check(void) {
 #if defined(KOVA_TRACE) && !defined(KOVA_SYS_THREAD_NEVER_SLEEPS)
     if (kova_locks_held != 0) kova_panic("a thread woken under a runtime lock", kova_caller);
@@ -67,7 +53,12 @@ static inline void kova_wake_check(void) {
 // Contention on an inner lock is different: its owner needs no notification.
 static inline void kova_park_check(void) {
 #ifdef KOVA_TRACE
-    if (kova_locks_held != 0 || kova_wakes.count != 0) kova_panic("a task parked before unlock", kova_caller);
+    const struct kova_thread_state *state = kova_state_here();
+    bool pending = state->locks_held != 0;
+#ifndef KOVA_SYS_THREAD_NEVER_SLEEPS
+    pending |= state->wakes.count != 0;
+#endif
+    if (pending) kova_panic("a task parked before unlock", kova_caller);
 #endif
 }
 
@@ -88,39 +79,41 @@ static void kova_post_after_drop(struct kova_sys_wakeup *w) {
 }
 #else
 static void kova_after_drop(void (*send)(void *), void *arg) {
-    if (kova_locks_held == 0) {
+    struct kova_thread_state *state = kova_state_here();
+    if (state->locks_held == 0) {
         send(arg);
         return;
     }
+    struct kova_pending_wakes *w = &state->wakes;
     struct kova_due due = {send, arg};
-    size_t i = kova_wakes.count++;
-    const size_t n = sizeof kova_wakes.first / sizeof *kova_wakes.first;
-    if (i < n) kova_wakes.first[i] = due;
+    size_t i = w->count++;
+    const size_t n = sizeof w->first / sizeof *w->first;
+    if (i < n) w->first[i] = due;
     else {
         i -= n;
-        if (i == kova_wakes.capacity) {
+        if (i == w->capacity) {
 #ifdef KOVA_CHECKED_HEAP
             // A service thread can wake the last task before freeing this list.
             if (i == 0) kova_heap_finish_begin();
 #endif
-            kova_wakes.capacity = i == 0 ? 8 : 2 * i;
-            kova_wakes.more = kova_resize(kova_wakes.more, kova_wakes.capacity, sizeof due, "pending wakes");
+            w->capacity = i == 0 ? 8 : 2 * i;
+            w->more = kova_resize(w->more, w->capacity, sizeof due, "pending wakes");
         }
-        kova_wakes.more[i] = due;
+        w->more[i] = due;
     }
 }
 
-__attribute__((noinline)) static void kova_wakes_flush(void) {
-    const size_t n = sizeof kova_wakes.first / sizeof *kova_wakes.first;
-    for (size_t i = 0; i < kova_wakes.count; i++) {
-        struct kova_due due = i < n ? kova_wakes.first[i] : kova_wakes.more[i - n];
+__attribute__((noinline)) static void kova_wakes_flush(struct kova_pending_wakes *w) {
+    const size_t n = sizeof w->first / sizeof *w->first;
+    for (size_t i = 0; i < w->count; i++) {
+        struct kova_due due = i < n ? w->first[i] : w->more[i - n];
         due.send(due.arg);
     }
-    kova_wakes.count = 0;
-    if (kova_wakes.more != NULL) {
-        free(kova_wakes.more);
-        kova_wakes.more = NULL;
-        kova_wakes.capacity = 0;
+    w->count = 0;
+    if (w->more != NULL) {
+        free(w->more);
+        w->more = NULL;
+        w->capacity = 0;
 #ifdef KOVA_CHECKED_HEAP
         kova_heap_finish_end();
 #endif
@@ -177,35 +170,47 @@ __attribute__((noinline)) static void kova_word_lock_wait(struct kova_word_lock 
     kova_sys_c_error_restore(saved);
 }
 
-static inline void kova_word_lock_take(struct kova_word_lock *l) {
+static inline struct kova_thread_state *kova_word_lock_take(struct kova_word_lock *l) {
     uint32_t s = 0;
     if (!__atomic_compare_exchange_n(&l->state, &s, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) kova_word_lock_wait(l);
-    kova_locks_held++;
+    struct kova_thread_state *state = kova_state_here();
+    state->locks_held++;
+    return state;
 }
 
-static inline void kova_word_unlock(struct kova_word_lock *l) {
-    kova_locks_held--;
+static inline void kova_word_unlock(struct kova_word_lock *l, struct kova_thread_state *state) {
+    state->locks_held--;
     // A lock sleeper takes this word first, not an outer lock. Let it contend
     // immediately, even on a nested unlock (including the checking allocator).
     if (__atomic_exchange_n(&l->state, 0, __ATOMIC_RELEASE) == 2) kova_sys_address_release(&l->state, 1);
 }
 
-static inline void kova_word_lock_release(struct kova_word_lock *l) {
-    kova_word_unlock(l);
+static inline void kova_word_lock_release_on(struct kova_word_lock *l, struct kova_thread_state *state) {
+    kova_word_unlock(l, state);
 #ifndef KOVA_SYS_THREAD_NEVER_SLEEPS
-    if (kova_wakes.count != 0 && kova_locks_held == 0) kova_wakes_flush();
+    if (state->wakes.count != 0 && state->locks_held == 0) kova_wakes_flush(&state->wakes);
 #endif
 }
 
-// A test that includes the runtime source can define `KOVA_WORD_LOCK_DROP(l)` first to
-// observe an unlock: the hook calls
-// `kova_word_lock_release(l)` and does what it checks before or after.
-#ifndef KOVA_WORD_LOCK_DROP
-#define KOVA_WORD_LOCK_DROP(l) kova_word_lock_release(l)
+// A test that defines KOVA_WORD_LOCK_DROP observes each unlock and calls
+// kova_word_lock_release to perform it.
+KOVA_FN void kova_word_lock_release(struct kova_word_lock *l) {
+    kova_word_lock_release_on(l, kova_state_here());
+}
+
+// A leaf critical section can reuse the lookup from take. A park drops
+// the lock and can resume elsewhere: use the ordinary drop in that case.
+static inline void kova_word_lock_drop_on(struct kova_word_lock *l, struct kova_thread_state *state) {
+#ifdef KOVA_WORD_LOCK_DROP
+    (void)state;
+    KOVA_WORD_LOCK_DROP(l);
+#else
+    kova_word_lock_release_on(l, state);
 #endif
+}
 
 static inline void kova_word_lock_drop(struct kova_word_lock *l) {
-    KOVA_WORD_LOCK_DROP(l);
+    kova_word_lock_drop_on(l, kova_state_here());
 }
 
 // What one thread at a time sleeps on until another hands it something: an idle thread its next

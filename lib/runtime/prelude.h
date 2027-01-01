@@ -23,10 +23,12 @@
 #include "arch/x86_64/find_byte.h"
 #include "arch/x86_64/compare.h"
 #include "arch/x86_64/fill.h"
+#include "arch/x86_64/cpu.h"
 #elif defined(__aarch64__)
 #include "arch/arm64/find_byte.h"
 #include "arch/arm64/compare.h"
 #include "arch/arm64/fill.h"
+#include "arch/arm64/cpu.h"
 #elif defined(__wasm__)
 #include "arch/wasm/find_byte.h"
 #include "arch/wasm/compare.h"
@@ -34,6 +36,8 @@
 #elif !defined(KOVA_INTERFACE_ONLY)
 #error "the runtime has no arch/ files for this processor"
 #endif
+
+#include "arch/thread.h"
 
 // ── What declares the system ────────────────────────────────────────────────────────────────
 // Its last is the heap of the runtime's own blocks, where it isn't the C library's. Under a
@@ -89,6 +93,30 @@
 #endif
 
 // ── The runtime on every system ─────────────────────────────────────────────────────────────
+// Native fibers must not keep TLS addresses across calls. The static Linux
+// runtime can inline the lookup; other builds leave the TLS model to C.
+#if !defined(KOVA_TASKS_SUSPEND) || defined(KOVA_SYS_THREAD_NEVER_SLEEPS)
+#define KOVA_LOCAL_ACCESS(name) \
+    static inline __attribute__((unused)) __typeof__(&(name)) name##_here(void) { return &(name); }
+#elif defined(KOVA_BUNDLED_HEAP) && defined(KOVA_LOCAL_EXEC) && !defined(KOVA_INTERFACE_ONLY)
+// The assembler names the variable directly, so C must emit it.
+#define KOVA_LOCAL_USED __attribute__((used))
+#define KOVA_LOCAL_ACCESS(name)                                                           \
+    static inline __attribute__((unused)) __typeof__(&(name)) name##_here(void) {        \
+        __typeof__(&(name)) p;                                                           \
+        KOVA_LOCAL_EXEC(p, name);                                                        \
+        return p;                                                                        \
+    }
+#else
+#define KOVA_LOCAL_ACCESS(name) KOVA_FRESH_LOCAL(name, name)
+#endif
+#ifndef KOVA_LOCAL_USED
+#define KOVA_LOCAL_USED
+#endif
+#define KOVA_LOCAL(type, name) \
+    static _Thread_local type name KOVA_LOCAL_USED; \
+    KOVA_LOCAL_ACCESS(name)
+
 #include "core/diagnostic.h"
 // `object.c`'s heaps, which take the C heap's names once the system's headers have declared
 // them, before any runtime file allocates.
@@ -112,10 +140,8 @@
 #include "core/teddy.h"
 #if defined(__x86_64__)
 #include "arch/x86_64/fault.h"
-#include "arch/x86_64/cpu.h"
 #elif defined(__aarch64__)
 #include "arch/arm64/fault.h"
-#include "arch/arm64/cpu.h"
 #elif defined(__wasm__)
 #include "arch/wasm/fault.h"
 #include "arch/wasm/cpu.h"
