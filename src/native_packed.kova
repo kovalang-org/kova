@@ -1,9 +1,10 @@
 //! The optimised code of the development packs. Development code calls it and is called by it, so
-//! it keeps development's convention, checks and trace. Each body takes release's passes alone.
+//! it keeps development's convention, checks and trace. Two fixed sets of leaves feed the passes.
 //! Selection can then splice the same frame-free leaves that a program can use.
 
 import std
 import std::mem
+import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::core
 import kova_compiler::image
@@ -29,6 +30,7 @@ fn (s: mut NativeSettings)->optimise_as_pack() {
     var config: core::Config = core::Config.release().image(false, false)
     config.passes->remove(core::Pass.Inline)
     config.passes->remove(core::Pass.PromoteAfterInline)
+    s.plan.pack_leaves = true
     s.pack_passes = config
     s.split_record_init = config.passes.has(core::Pass.Memory)
     s.open_array_copies = config.passes.has(core::Pass.Memory)
@@ -50,6 +52,45 @@ fn (out: mut ImageBuild)->begin_packed(plan: core::Plan, m: checked::Module) {
             out.demand.homes->add(u32(i))
         }
     }
+}
+
+// A hidden frame has no line of its own for another call to observe. A frameless intrinsic uses the
+// same inherited site before and after the splice.
+fn (b: mut NativeBackend)->splice_packed(
+    job: mut ReleaseJob,
+    leaves: opt::Leaves,
+    variants: cells::Numbered<opt::VariantId>,
+    store: opt::Store,
+    demand: mut ReleaseDemand,
+) bool!NativeFault {
+    let shape: core::Shape = b.inputs.shapes.shape(job.id)
+    if shape.foreign || opt::pipeline_frame_limit(job.graph) != null {
+        return false
+    }
+    let caller = opt::Caller{ inputs: u32(shape.inputs()), formals: shape.params.count, .. }
+    try job.index(caller.inputs, mut b.index)
+    var next = core::Graph.new(b.inputs.width)
+    var splice = opt::Inline.new()
+    var counts = opt::InlineCounts{ .. }
+    if splice->operators(
+        job.graph,
+        mut job.payloads,
+        b.index,
+        caller,
+        job.calls,
+        variants,
+        store,
+        mut demand,
+        mut next,
+        mut counts,
+        leaves,
+    ) {
+        mem::swap(mut job.graph, mut next)
+        job.edited = true
+        try job.verify_edit(mut b.inputs, demand.layouts)
+        return true
+    }
+    return false
 }
 
 // Runs the pack's passes over one body. The passes learn nothing of the functions it calls
@@ -77,7 +118,7 @@ fn (b: mut NativeBackend)->optimise_packed(
     }
 }
 
-fn (b: mut NativeBackend)->packed_effort(job: ReleaseJob, out: ImageBuild) Effort!NativeFault {
+fn (b: mut NativeBackend)->packed_effort(job: ReleaseJob, out: mut ImageBuild) Effort!NativeFault {
     let shape: core::Shape = b.inputs.shapes.shape(job.id)
     let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
     let previous: core::GraphStage = b.inputs.rules.stage
@@ -95,6 +136,26 @@ fn (b: mut NativeBackend)->packed_effort(job: ReleaseJob, out: ImageBuild) Effor
         return NativeFault.Verify{ row: job.row, fault: verified.error }
     }
     b.index->analyse(job.graph, job.payloads)
+    if (
+        job.space == core::BindingSpace.Private
+        && usize(job.row) < out.packed_fragments.len()
+        && job.graph.trace.hidden()
+        && !b.bindings.features.contains(job.row)
+    ) {
+        let kept: ?opt::VariantId = out.operator_store->keep_leaf(
+            job.graph,
+            job.payloads,
+            b.index,
+            sig,
+            b.inputs.shapes.result_lanes(shape),
+            shape,
+            b.inputs,
+            true,
+        )
+        if kept != null {
+            out.packed_leaves->add(u64(job.row), kept)
+        }
+    }
     if !job.edited && job.graph.block_rows().len() == 1 {
         return Effort.Least
     }
@@ -105,7 +166,7 @@ fn (b: mut NativeBackend)->packed_effort(job: ReleaseJob, out: ImageBuild) Effor
 }
 
 fn (b: mut NativeBackend)->emit_packed(job: ReleaseJob, out: mut ImageBuild) !NativeFault {
-    let effort: Effort = try b->packed_effort(job, out)
+    let effort: Effort = try b->packed_effort(job, mut out)
     try b->emit_selected(job.graph, job.payloads, job.id, job.space, job.row, effort, mut out)
 }
 
@@ -139,11 +200,27 @@ fn (b: mut NativeBackend)->emit_pack_callers(
             b.bindings->set_splice(count, i, pack.splice(m.text(f.identity)))
         }
     }
+    // An instance with program types can call a packed leaf without its graph. Only splice into
+    // plain definitions, which the pack always compiles with their callees.
+    let plain: Set<u32> = pack_offers(plan, m)
     out.packed_fragments->clear()
-    let callers: List<ReleaseJob> = mem::replace(mut out.packed_callers, List<ReleaseJob>.new())
-    for job in callers {
+    var callers: List<ReleaseJob> = mem::replace(mut out.packed_callers, List<ReleaseJob>.new())
+    for job in mut callers {
         let mark = ShapeMark.at(b.inputs)
         job.bind_calls(mut b.inputs)
+        if (
+            job.graph.trace.hidden()
+            && plain.contains(job.row)
+            && try b->splice_packed(
+                mut job,
+                opt::Leaves.LoopCalls,
+                out.packed_leaves,
+                out.operator_store,
+                mut out.demand,
+            )
+        ) {
+            try b->optimise_packed(mut job, core::BindingSpace.Private, mut out)
+        }
         try b->emit_packed(job, mut out)
         mark.restore(mut b.inputs)
     }

@@ -497,8 +497,14 @@ pub fn has_operator_candidate(
     return found
 }
 
-// Development spends the caller's budget in reverse postorder, without loop placement, nested calls
-// or callback specialisation.
+pub enum Leaves implements std::Equality {
+    Operators,
+    Intrinsics,
+    LoopCalls,
+}
+
+// Development spends the caller's budget in reverse postorder, without nested calls or callback
+// specialisation. Only the pack's second round restricts placement to loops.
 pub fn (s: mut Inline)->operators(
     g: core::Graph,
     p: mut core::Payloads,
@@ -510,11 +516,22 @@ pub fn (s: mut Inline)->operators(
     resolver: mut Resolver,
     out: mut core::Graph,
     counts: mut InlineCounts,
+    leaves: Leaves,
 ) bool {
     s->reset(calls)
     s.frames->push(Frame{ variant: VariantId{ index: UNSET, .. }, args: core::Run<ValueId>{ .. } })
     var budget = Budget{ .. }
+    var loops = List<bool>.new()
+    if leaves == Leaves.LoopCalls {
+        loops = loop_blocks(g, p, ix)
+        if loops.len() == 0 {
+            return false
+        }
+    }
     for b in ix.rpo() {
+        if loops.len() != 0 && !loops[usize(b.index)] {
+            continue
+        }
         let basic: Basic = g.basic(b)
         for at in usize(basic.insts.start)..<basic.insts.end() {
             let op: Op = g.inst_rows()[at].op
@@ -526,9 +543,16 @@ pub fn (s: mut Inline)->operators(
             if callee == null {
                 continue
             }
+            if leaves == Leaves.Intrinsics && store.variant(callee).g.traced() {
+                continue
+            }
             let call: ?Call = s->call_at(g, p, ix, calls, op)
             if call == null {
                 panic("a direct operator call has no call row")
+            }
+            // A hidden leaf's panic must inherit the same line after the splice.
+            if leaves == Leaves.LoopCalls && explicit(p, call.site) {
+                continue
             }
             counts.calls += 1
             var admission = Admission{
@@ -2265,6 +2289,12 @@ fn (s: mut Inline)->splice(
                     core::Trace.Linked => {
                         let name: ?core::Run<u8> = trace.name
                         let reason: core::PanicReason = row.reason
+                        // An innermost run of hidden std frames is not printed. The leaf cannot
+                        // call back out, so a panic still has the same run and inherited site.
+                        if name == null && g.trace.hidden() {
+                            g->end(term)
+                            continue
+                        }
                         if name == null || site == null {
                             panic("a spliced operator lacks its trace frame")
                         }

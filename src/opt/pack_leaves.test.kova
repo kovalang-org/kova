@@ -1,0 +1,99 @@
+import std::testing
+import kova_compiler::cells
+import kova_compiler::core
+
+test "a hidden checked leaf splices only in the loop and keeps the inherited panic site" {
+    var leaf: PassGraph = entry_body([Lane.Bool], null)
+    leaf.g.trace = core::Trace.Linked{ name: null }
+    let pass: BlockId = leaf.g->block([])
+    let fail: BlockId = leaf.g->block([])
+    leaf->branch(FIRST, pass, fail)
+    leaf->begin(pass)
+    leaf->ret(null)
+    leaf->begin(fail)
+    let reason = core::PanicReason.Message{ text: leaf.p->add_data("bad input") }
+    let row = core::PanicRow{ site: leaf->site(30, true), reason: reason }
+    leaf.g->end(Term.Panic{ payload: leaf.p->add_panic(row) })
+    var ix = Index.new()
+    try leaf.g.verify_local(leaf.p, leaf.sig, [], mut ix)
+    var calls = core::VerifyInputs.new(NATIVE)
+    calls.shapes.lanes->push(Lane.Bool)
+    let shape = core::Shape{ params: core::Run<Lane>{ start: 0, count: 1 }, .. }
+    var store = Store.new()
+    let id: ?VariantId = store->keep_leaf(leaf.g, leaf.p, ix, leaf.sig, [], shape, calls, true)
+    if id == null {
+        panic("missing checked leaf")
+    }
+    var variants = cells::Numbered<VariantId>.covered()
+    variants->add(0, id)
+    var b: PassGraph = entry_body([Lane.Bool], null)
+    b.g.trace = core::Trace.Linked{ name: null }
+    // Outside, inside with an inherited site, inside with a line of its own.
+    for line in [u32(10), 20, 21] {
+        let at = core::CallRow{
+            callee: 0,
+            args: b.p->add_values([FIRST]),
+            site: b->site(line, line != 21),
+            ..
+        }
+        b.g->effect(Op.Call{ call: b.p->add_call(at) })
+        if line == 10 {
+            b->next_block()
+        }
+    }
+    let done: BlockId = b.g->block([])
+    let head: BlockId = b.at
+    b->branch(FIRST, head, done)
+    b->begin(done)
+    b->ret(null)
+    try b.g.verify_local(b.p, b.sig, [], mut ix)
+    var splice = Inline.new()
+    var counts = InlineCounts{ .. }
+    var kept = Kept{ .. }
+    var out = Graph.new(NATIVE)
+    let caller = Caller{ inputs: 2, formals: 1, .. }
+    testing::expect(
+        splice->operators(
+            b.g,
+            mut b.p,
+            ix,
+            caller,
+            calls,
+            variants,
+            store,
+            mut kept,
+            mut out,
+            mut counts,
+            Leaves.LoopCalls,
+        ),
+    )
+    b.g = own out
+    try b.g.verify_local(b.p, b.sig, [], mut ix)
+    testing::expect(b.calls_left() == [10, 21])
+    for block in ix.rpo() {
+        let term: Term = b.g.term_at(block)
+        match term {
+            Term.Panic => {
+                testing::expect(b.p.site(b.p.panic_payload(term.payload).site).inherited)
+                return
+            }
+            _ => {}
+        }
+    }
+    panic("missing panic edge")
+}
+
+test "neither side of a hidden call cycle is a leaf" {
+    var store = Store.new()
+    var ix = Index.new()
+    let calls = core::VerifyInputs.new(NATIVE)
+    let shape = core::Shape{ .. }
+    for callee in [u32(1), 0] {
+        var b: PassGraph = entry_body([], null)
+        b.g.trace = core::Trace.Linked{ name: null }
+        b->call(callee, [], 10)
+        b->ret(null)
+        try b.g.verify_local(b.p, b.sig, [], mut ix)
+        testing::expect(store->keep_leaf(b.g, b.p, ix, b.sig, [], shape, calls, true) == null)
+    }
+}
