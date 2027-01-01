@@ -28,11 +28,6 @@ pub fn memory_candidate(g: core::Graph, all: bool) bool {
         let op: Op = row.op
         match op {
             Op.MemCopy => return true
-            Op.Load => {
-                if g.lane(result_of(row)) == Lane.Vec {
-                    return true
-                }
-            }
             _ => {}
         }
     }
@@ -390,15 +385,6 @@ fn MemoryPass.init(
     for row in g.inst_rows() {
         let op: Op = row.op
         match op {
-            // A vector read can overlap two scalar stores. Promotion leaves such mixed homes alone.
-            Op.Load => {
-                if g.lane(result_of(row)) == Lane.Vec {
-                    let slot: ?u32 = ix.slot_root(op.pointer)
-                    if slot != null {
-                        promoted[usize(slot)] = false
-                    }
-                }
-            }
             Op.MemCopy => {
                 for v in [op.dest, op.source] {
                     let slot: ?u32 = ix.slot_root(v)
@@ -821,55 +807,6 @@ fn (m: mut MemoryPass)->lookup(g: Graph, at: MemRoot, ty: Lane, depth: u32) ?Mem
     return null
 }
 
-// Loading a vector made of two consecutive words need not go through the temporary array. Both
-// source reads must still be current at this point, not just at their original loads.
-fn (m: mut MemoryPass)->adjacent_words(g: Graph, ix: Index, at: MemRoot) ?MemAct!MemoryLimit {
-    let low: ?WordRead = try m->current_word(g, ix, at)
-    if low == null {
-        return null
-    }
-    let high: ?WordRead = try m->current_word(g, ix, at.at(8))
-    if high == null || low.root.id != high.root.id || low.root.offset + 8 != high.root.offset {
-        return null
-    }
-    return MemAct.Source{ src: low.pointer, delta: low.disp, root: low.root, reread: false }
-}
-
-struct WordRead {
-    root: MemRoot,
-    pointer: ValueId,
-    disp: u32,
-}
-
-fn (m: mut MemoryPass)->current_word(g: Graph, ix: Index, at: MemRoot) ?WordRead!MemoryLimit {
-    let part: ?MemAct = try m->lookup(g, at, core::WIDE, 0)
-    let v: ValueId
-    match part {
-        MemAct.Value => v = part.v
-        null, _ => return null
-    }
-    let load: ?Op = ix.op(g, v)
-    match load {
-        Op.Load => {
-            let src: MemRoot = m.memory_place(g, ix, load.pointer, load.disp)
-            if !src.exact || src.slot {
-                return null
-            }
-            let now: ?MemAct = try m->lookup(g, src, core::WIDE, 0)
-            match now {
-                MemAct.Value => {
-                    if now.v == v {
-                        return WordRead{ root: src, pointer: load.pointer, disp: load.disp }
-                    }
-                }
-                null, _ => {}
-            }
-        }
-        null, _ => {}
-    }
-    return null
-}
-
 fn memory_fits(g: Graph, from: Lane, shift: u32, ty: Lane) bool {
     if from == ty && shift == 0 {
         return true
@@ -1184,10 +1121,7 @@ fn (m: mut MemoryPass)->walk(
                     let ty: core::Lane = g.lane(r)
                     let at: MemRoot = m.memory_place(g, ix, op.pointer, op.disp)
                     if !m.pinned[usize(r.index)] {
-                        var found: ?MemAct = try m->lookup(g, at, ty, 0)
-                        if found == null && ty == Lane.Vec && at.slot {
-                            found = try m->adjacent_words(g, ix, at)
-                        }
+                        let found: ?MemAct = try m->lookup(g, at, ty, 0)
                         if found != null {
                             m.acts[i] = found
                             match found {

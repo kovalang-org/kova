@@ -39,7 +39,7 @@ fn (s: mut ObjectSection)->probe(offset: u64, id: u32, kind: u32) {
     push64(mut s.relas, 0)
 }
 
-pub fn (b: ShellBoundary).object() List<u8>!ObjectError {
+pub fn (b: ShellBoundary).object(g: Generated) List<u8>!ObjectError {
     var w = ObjectWriter{ .. }
     w.sections->push(ObjectSection{ .. })
     w.section_names->push(0)
@@ -48,12 +48,9 @@ pub fn (b: ShellBoundary).object() List<u8>!ObjectError {
     let flags: [4]u64 = [SHF_EXECINSTR, 0, 0, SHF_WRITE]
     for i, size in b.sizes {
         if size != 0 {
-            let section: usize = try w->add_section(
-                HOLES[i],
-                SHT_PROGBITS,
-                List<u8>.filled(usize(size), 0),
-                4096,
-            )
+            let section: usize = try w->add_section(HOLES[i], SHT_PROGBITS, List<u8>.new(), 4096)
+            // The holes are all zero. Leave their bytes to the final object's padding.
+            w.sections[section].size = u64(size)
             w.sections[section].flags = flags[i] | SHF_ALLOC
             let local: u32 = try w->mark(section, MARKS[i], 0, 0)
             if i == 3 {
@@ -88,7 +85,18 @@ pub fn (b: ShellBoundary).object() List<u8>!ObjectError {
         )
     }
     let symbols: usize = try w->symbol_table(first)
-    return try w->object_bytes(target::Arch.X8664, symbols)
+    // Read the linked image back into this same list. Allow for its new local symbols and strings,
+    // with the same room again for the C inputs and the linker's tables.
+    let extra: usize = 24 * g.runs.len() + g.names.len()
+    return try w->object_bytes(target::Arch.X8664, symbols, 2 * extra)
+}
+
+// After the linker has consumed the object, lend its storage to the executable.
+pub fn shell_buffer(object: own List<u8>, size: usize) List<u8> {
+    var bytes: List<u8> = own object
+    pad_to(mut bytes, u64(size))
+    bytes->keep_first(size)
+    return bytes
 }
 
 pub struct Hole {
@@ -377,7 +385,10 @@ pub fn (b: ShellBoundary).blank(
     if end > old.len() || slot + 64 > end {
         return null
     }
-    var file = List<u8>.from(old[..<end])
+    // Leave room for the debug tables we are about to rebuild, including new names.
+    var file = List<u8>.new()
+    file->reserve(old.len() + old.len() / 8)
+    file->append(old[..<end])
     for i in 0..<2 {
         let pos: usize = 4 + 68 * i
         let at = usize(le32(undo, pos))
@@ -400,7 +411,14 @@ pub fn (b: ShellBoundary).blank(
         if skip > usize(size) {
             return null
         }
-        file[(at + skip)..<(at + usize(size))] = List<u8>.filled(usize(size) - skip, 0)
+        let zeros = [4096]u8.filled(0)
+        let limit: usize = at + usize(size)
+        var pos: usize = at + skip
+        for limit - pos >= zeros.len() {
+            file[pos..<(pos + zeros.len())] = zeros
+            pos += zeros.len()
+        }
+        file[pos..<limit] = zeros[0..<(limit - pos)]
     }
     if slot != 0 {
         file[slot..<(slot + 64)] = [64]u8.filled(0)

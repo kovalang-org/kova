@@ -689,7 +689,7 @@ KOVA_RT void kova_native_group_close(struct kova_group *g) {
 
 // The mask is the entire shared state. Concurrent first calls may race to compute it;
 // publish just one answer, including for a library entered before any Kova startup.
-static unsigned x86_features(void) {
+KOVA_RT bool kova_native_has_popcnt(void) {
 #if defined(__x86_64__)
     static unsigned mask;
     unsigned seen = __atomic_load_n(&mask, __ATOMIC_RELAXED);
@@ -697,23 +697,15 @@ static unsigned x86_features(void) {
         unsigned regs[4];
         kova_find_cpuid(1, regs);
         const char *baseline = getenv("KOVA_CPU_BASELINE");
-        unsigned found = baseline && baseline[0] == '1' && !baseline[1] ? 0 : regs[2];
+        unsigned found = baseline && baseline[0] == '1' && !baseline[1] ? 0 : regs[2] & (1u << 23);
         found |= 1; // initialized
         if (__atomic_compare_exchange_n(&mask, &seen, found, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             seen = found;
     }
-    return seen;
+    return (seen & (1u << 23)) != 0;
 #else
-    return 0;
+    return false;
 #endif
-}
-
-KOVA_RT bool kova_native_has_popcnt(void) {
-    return (x86_features() & (1u << 23)) != 0;
-}
-
-KOVA_RT bool kova_native_has_pclmul(void) {
-    return (x86_features() & (1u << 1)) != 0;
 }
 
 // The entries once more, as generated code calls them, by the compiler's table: C refuses a

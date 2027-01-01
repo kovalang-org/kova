@@ -1,6 +1,6 @@
-# CRC-32 with checked CPU calls
+# CRC-32 with checked CPU calls (not compiled: its operations are not built yet)
 
-This example uses row zero of `IEEE` in [tables.kova](../lib/std/checksum/tables.kova). It illustrates optional CPU instructions, not a second public API. The ARM calls are proposed; ARM still uses three independent CRC chains in [hardware.c](../lib/std/checksum/hardware.c). On x86-64 [the implementation](../lib/std/checksum/ieee.kova) overlaps four streams, then advances each to the end of the group independently. It reduces by multiplying by the inverse of the reflected polynomial modulo x^128. The single stream below shows the original fold and Barrett reduction (Copyright 2015 The Chromium Authors, [license](../lib/std/checksum/LICENSE-CHROMIUM)).
+This is a complete IEEE checksum using row zero of `IEEE` in [tables.kova](../lib/std/checksum/tables.kova). It illustrates optional CPU instructions, not a second public API. Compare [hardware.c](../lib/std/checksum/hardware.c): the constants and reduction follow `ieee_fold` (Copyright 2015 The Chromium Authors, [license](../lib/std/checksum/LICENSE-CHROMIUM)). One stream per processor is enough to test the language. The C version overlaps four folds or three independent CRC chains for speed.
 
 ```kova
 import std::cpu::arm64
@@ -79,7 +79,7 @@ fn reduce_ieee(x: u64x2, k: u64x2) u32 {
 }
 ```
 
-`state` is the uncomplemented register, including between calls. ARM feeds the low byte first. On x86 the instruction called CRC32 uses the wrong polynomial (Castagnoli). Instead lane zero takes the first eight bytes, low byte first. The two products shift the old block by 128 bits modulo the IEEE polynomial before adding the next block by XOR. These use the selectors `0x00` and `0x11`; `lh` is `0x10` (low of the first operand, high of the second). The reduction shifts across lanes, not within each lane. Only the low lane of a masked operand is ever read, so clearing the high lane changes nothing. Bits 32–63 hold the new register. No zero padding: even one extra zero byte can change the result.
+`state` is the uncomplemented register, including between calls. ARM feeds the low byte first. On x86 the instruction called CRC32 uses the wrong polynomial (Castagnoli). Instead lane zero takes the first eight bytes, low byte first. The two products shift the old block by 128 bits modulo the IEEE polynomial before adding the next block by XOR. These are the C loop's `0x00` and `0x11`; `lh` is `0x10` (low of the first operand, high of the second). The reduction shifts across lanes, not within each lane. Only the low lane of a masked operand is ever read, so clearing the high lane changes nothing. Bits 32–63 hold the new register. No zero padding: even one extra zero byte can change the result.
 
 ## Arithmetic check
 
