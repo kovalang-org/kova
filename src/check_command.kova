@@ -1120,6 +1120,15 @@ fn without_program(
     }
 }
 
+fn formatted_edit_key(compiler: store::Key, src: diag::Source) ?store::Key {
+    if src.text.len() < 4096 || target::is_test(src.name) || !src.editable() {
+        return null
+    }
+    var b = store::KeyBuilder.new(compiler, "formatted edit", "1")
+    b->add(src.text)
+    return b.finish()
+}
+
 fn (input: CheckInput).attempt(
     assets: mut CommandStd,
     installed: own ?tables::Prefix,
@@ -1387,9 +1396,9 @@ fn (input: CheckInput).attempt(
         // A lone edit has no earlier files to carry. Stop at the first slow lookup; the remaining
         // files go through the ordinary parser.
         for src in sources {
-            var key: ?store::Key = null
+            let key: ?store::Key = formatted_edit_key(assets.later.compiler, src)
             var spans = List<[2]u32>.new()
-            if src.text.len() >= 4096 && !target::is_test(src.name) && src.editable() {
+            if key != null {
                 let io_lookup: std::Io = io.within(1ms)
                 if blobs == null {
                     blobs = store::Blobs.for_build(io_lookup)
@@ -1397,9 +1406,6 @@ fn (input: CheckInput).attempt(
                 if blobs == null || io_lookup.timed_out() {
                     break
                 }
-                var b = store::KeyBuilder.new(assets.later.compiler, "formatted edit", "1")
-                b->add(src.text)
-                key = b.finish()
                 let bytes: ?List<u8> = blobs.get(key, src.text.len(), 0s, io_lookup)
                 if bytes != null {
                     spans = checker::edited_bodies(bytes, src.text)
@@ -1473,7 +1479,7 @@ fn (input: CheckInput).attempt(
     reports.items->append(selection_diagnostics(own layout_reports))
     var rewrites = List<SourceRewrite>.new()
     var formatter = parser::FormatWorkspace.new()
-    // By file, whether it is formatted as written.
+    // By file, whether the retained text is known to be formatted.
     var formatted_so = List<bool>.filled(units.len(), false)
     for i, u in mut units {
         if input.skip_format || !u.src.editable() || diagnosed(reports.items, u.src.name) {
@@ -1520,11 +1526,16 @@ fn (input: CheckInput).attempt(
                             ..
                         },
                     )
-                    // Only text and what is made from it change. All else that is said of the file
-                    // is as if it had been written so.
+                    // Only a full catalog read carries digests from a receipt miss. A slice keeps
+                    // those source indices, but the digest no longer describes this file.
+                    if assets.digests->remove(u.src.source_index) != null {}
                     lexed[i] = own formatted.lexed
                     u.src->take_text(own formatted.src)
                     u.file = own formatted.file
+                    formatted_so[i] = true
+                    if i < keys.len() && assets.later.compiler != null {
+                        keys[i] = formatted_edit_key(assets.later.compiler, u.src)
+                    }
                     // The index hashes this text, not the one discovery read. In a slice only
                     // source_index still names the file's position in the whole program.
                     if paths.len() != 0 {
@@ -1549,7 +1560,6 @@ fn (input: CheckInput).attempt(
         && shapes.len() == 0
         && declared.is_empty()
         && reports.items.len() == 0
-        && rewrites.len() == 0
     ) {
         plan.prepared = checker::EditWork.of(plan.index, plan.was, units, plan.large, plan.code)
         whole = plan.prepared == null
@@ -2175,6 +2185,7 @@ fn (input: CheckInput).attempt(
                 }
                 // It is of the text with the types, which isn't written.
                 assets.index = null
+                assets.digests->clear()
             } else {
                 typed.diagnostics(sources, mut reports)
             }

@@ -46,7 +46,7 @@ When the edited files cover more than a quarter of the text, the compiler estima
 
 For a build or test it also estimates the cost of a second look for code. It counts those same declarations, matching bodies whose stored code position changed, and a quarter of the edited text against the 3/5 code allowance. The last term prices parsing the edited files again: in a 50,000-line program in one file, an edit with no bodies to check costs about a quarter of a full build. Moving half the bodies fits the code allowance alone but loses to a whole build with that second read.
 
-These estimates can only rule a slice out: the ordinary matching and staleness checks still decide what can be kept. On an early refusal `SlicePlan.complete` keeps the parsed edits and reads just the remaining files. The compiler skips this shortcut when, for example, a test selection, rewrite, diagnostic or change in how names parse gets in the way.
+These estimates can only rule a slice out: the ordinary matching and staleness checks still decide what can be kept. On an early refusal `SlicePlan.complete` keeps the parsed edits and reads just the remaining files. The compiler skips this shortcut when, for example, a test selection, diagnostic or change in how names parse gets in the way.
 
 ## The index
 

@@ -1,4 +1,4 @@
-//! An exact native build. Re-run selection and validate its reads before trusting the executable
+//! An exact native build. Re-run selection and validate its reads before trusting the products
 //! still at the destination.
 import std
 import std::crypto
@@ -26,7 +26,7 @@ struct ProgramReceipt {
 struct ReusedProgram {
     // Keep publishers out until both diagnostics and the path have been reported.
     publication: host::WrittenDirLock,
-    path: String,
+    paths: String,
     warnings: String,
 }
 
@@ -44,7 +44,7 @@ fn program_invocation(args: []String, io: std::Io) ?store::Key {
     if !host::runs_on_linux() {
         return null
     }
-    // The command line is already valid. Only allow flags that still publish a single executable
+    // The command line is already valid. Only allow flags that still publish the selected products
     // with no other requested effects.
     for word in args {
         if (
@@ -132,7 +132,7 @@ fn program_head(
     if assets == null {
         return null
     }
-    var key = store::KeyBuilder.new(invocation, "program receipt", "4")
+    var key = store::KeyBuilder.new(invocation, "program receipt", "5")
     // A symlink can select another subtree of the same package without changing argv, the program
     // name or a single catalog entry.
     key->add(resolved.root)
@@ -249,6 +249,7 @@ fn catalog_digest(head: store::Key, local: package::Local, io: std::Io) ?store::
 fn ProgramReceipt.capture(
     head: store::Key,
     input: CheckInput,
+    library: bool,
     sources: []diag::Source,
     digests: Map<usize, store::Key>,
     io: std::Io,
@@ -261,6 +262,7 @@ fn ProgramReceipt.capture(
         return null
     }
     var manifest = List<u8>.new()
+    manifest->push(u8(library))
     manifest->push(u8(input.local.found.len() != 0))
     manifest->append(catalog)
     var hash = store::KeyBuilder.new(catalog, "program sources", "2")
@@ -290,7 +292,7 @@ fn ProgramReceipt.capture(
 }
 
 fn (r: mut ProgramReceipt)->save(
-    product: ProgramDigest,
+    products: []u8,
     evidence: c_build::Evidence,
     release: bool,
     io: std::Io,
@@ -298,10 +300,11 @@ fn (r: mut ProgramReceipt)->save(
     if !evidence.enabled || r.warnings.len() > store::MAX_PAYLOAD {
         return
     }
+    let library: bool = r.manifest[0] == 1
     r.manifest->append(u32.to_little_endian(u32(r.warnings.len())))
     r.manifest->append(r.warnings)
     if evidence.bytes.len() != 0 {
-        let k: ?store::Key = foreign_key(evidence.profile, release, io)
+        let k: ?store::Key = foreign_key(evidence.profile, release, library, io)
         if k == null || k != r.tools {
             return
         }
@@ -311,20 +314,28 @@ fn (r: mut ProgramReceipt)->save(
     }
     let blobs: ?store::Blobs = store::Blobs.for_build(io)
     if blobs != null {
-        r.manifest->append(product.digest)
-        r.manifest->append(u32.to_little_endian(product.size))
+        r.manifest->append(products)
         if !blobs.put(r.head, r.manifest, 50ms, io) {}
     }
 }
 
-fn foreign_key(profile: ?store::Key, release: bool, io: std::Io) ?store::Key {
+fn foreign_key(profile: ?store::Key, release: bool, library: bool, io: std::Io) ?store::Key {
     if profile == null {
         return null
     }
     var key = store::KeyBuilder.new(profile, "program tools", "3")
-    let tools: ?List<String> = c_build::link_tools(host::environment(), release, mut key, io)
+    let env: List<String> = host::environment()
+    var tools: ?List<String> = c_build::link_tools(env, release, mut key, io)
     if tools == null {
         return null
+    }
+    if library {
+        let archiver: ?String = host::system_archiver(env, io)
+        if archiver == null {
+            return null
+        }
+        tools->push(own archiver)
+        return runtime_key(key, "", tools)
     }
     if std_assets::uses_snapshot(io) {
         // The optional PIE batch copies verified objects into scratch before joining. The linker
@@ -377,11 +388,25 @@ fn reuse_program(
         return null
     }
     let candidate: ?List<u8> = blobs.get(head, store::MAX_PAYLOAD, 50ms, io)
-    if candidate == null || candidate.len() < 73 + 36 {
+    if candidate == null || candidate.len() == 0 {
         return null
     }
-    let end: usize = candidate.len() - 36
-    let bytes: []u8 = candidate[..<end]
+    // The kind determines the entire set. Never take a path from cached data.
+    let library: bool = candidate[0] == 1
+    let names: List<String>
+    if library {
+        names = library_products(chosen.name, opts.build_target().os)
+    } else if candidate[0] == 0 {
+        names = List<String>.from([chosen.name.clone()])
+    } else {
+        return null
+    }
+    let products: usize = names.len() * PRODUCT_SIZE
+    if candidate.len() < 74 + products {
+        return null
+    }
+    let end: usize = candidate.len() - products
+    let bytes: []u8 = candidate[1..<end]
     var local: package::Local = chosen.local.clone()
     if bytes[0] == 1 {
         var layout = package::Layout.deferred()
@@ -445,9 +470,9 @@ fn reuse_program(
     }
     let warnings = String.over(bytes[pos..<(pos + size)])
     pos += size
-    if pos < bytes.len() {
+    if pos < bytes.len() || library {
         let home: ?String = try fs::realpath(chosen.dir, io)
-        let k: ?store::Key = foreign_key(c_build::header_profile(io), opts.release, io)
+        let k: ?store::Key = foreign_key(c_build::header_profile(io), opts.release, library, io)
         if (
             home == null
             || k == null
@@ -461,7 +486,7 @@ fn reuse_program(
     let hit: ?ReusedProgram!host::FileFailure = verified_output(
         dir,
         opts,
-        chosen.name,
+        names,
         candidate[end..],
         warnings,
         io,
@@ -475,6 +500,25 @@ fn reuse_program(
 struct ProgramDigest {
     digest: store::Key,
     size: u32,
+}
+
+const PRODUCT_SIZE: usize = 36
+
+fn (outputs: BuildOutputs).product_digests(staged: ?ProgramDigest) ?List<u8> {
+    // Only the native executable patcher supplies a digest instead of a full read.
+    if staged != null && outputs.members.len() != 1 {
+        return null
+    }
+    var saved = List<u8>.new()
+    for member in outputs.members {
+        let product: ?ProgramDigest = program_digest(member.staged, outputs.dest, staged)
+        if product == null {
+            return null
+        }
+        saved->append(product.digest)
+        saved->append(u32.to_little_endian(product.size))
+    }
+    return saved
 }
 
 const PRODUCT_BLOCK: usize = 65536
@@ -538,7 +582,7 @@ fn program_digest(path: String, dest: host::WrittenDir, staged: ?ProgramDigest) 
 fn verified_output(
     dir: String,
     opts: BuildOptions,
-    name: String,
+    names: []String,
     expected: []u8,
     warnings: String,
     io: std::Io,
@@ -561,26 +605,33 @@ fn verified_output(
     let doing: host::Doing = build_writing(dest_path, dest_path)
     let publication: host::WrittenDirLock = try dest.open_lock(doing, io)
     let absolute: String = try output_realpath(dest_path, doing, io)
-    let file: String = package::join(absolute, name)
-    let stat: ?host::FileStamp = host::local_stamp(file)
-    let size: u32 = u32.from_little_endian(expected[32..])
-    if stat == null || !stat.regular() || stat.size() != u64(size) {
-        return null
+    let relative: String = try output_relative(absolute, doing, io)
+    var paths = ""
+    for i, name in names {
+        let file: String = package::join(absolute, name)
+        let row: []u8 = expected[(i * PRODUCT_SIZE)..<((i + 1) * PRODUCT_SIZE)]
+        let size: u32 = u32.from_little_endian(row[32..])
+        let stat: ?host::FileStamp = host::local_stamp(file)
+        if stat == null || !stat.regular() || stat.size() != u64(size) {
+            return null
+        }
+        let product: ?ProgramDigest = program_digest(file, dest, null)
+        if (
+            product == null
+            || product.size != size
+            || product.digest != row[..<32]
+            || (names.len() == 1 && !host::executable(file))
+        ) {
+            return null
+        }
+        paths->append("${shown_output(relative, name)}\n")
     }
-    let product: ?ProgramDigest = program_digest(file, dest, null)
-    if (
-        product == null
-        || product.size != size
-        || product.digest != expected[..<32]
-        || !host::executable(file)
-        || !dest.matches_path(absolute)
-        || !dest.matches_path(dest_path)
-    ) {
+    if !dest.matches_path(absolute) || !dest.matches_path(dest_path) {
         return null
     }
     return ReusedProgram{
         publication: own publication,
-        path: shown_output(try output_relative(absolute, doing, io), name),
+        paths: own paths,
         warnings: warnings.clone(),
     }
 }

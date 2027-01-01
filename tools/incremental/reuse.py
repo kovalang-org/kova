@@ -2385,6 +2385,150 @@ def git_packages(kova, project, env, files, compare, target):
     compare('selected Git repeat', target=target, fail=True, slice_required=True)
 
 
+def final_text(kova, root):
+    """A rewrite leaves the same program and receipt as writing the checked text directly."""
+    import fcntl
+    import time
+
+    cache = root / 'cache'
+    env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')}
+    env.update(XDG_CACHE_HOME=str(cache), KOVA_INTERNAL_REUSE_REPORT='1')
+    src = root / 'src'
+    main = src / 'main.kova'
+    product = root / 'kova-out/dev/app'
+    cmd = [kova, 'build', '.']
+    put(root, {'kova.toml': holes.TOML.format('app'),
+               'src/pad.kova': '// ' + 'a' * 70000 + '\n'})
+
+    def build(text, clean=False):
+        main.write_text(text)
+        code, out, err = bounded(cmd + (['--no-cache'] if clean else []), cwd=root, env=env)
+        assert not code, err
+        return out, REPORT.sub('', err), main.read_text(), product.read_bytes()
+
+    def pair(text):
+        expected = build(text, True)
+        actual = build(text)
+        assert actual == expected, (actual[:3], expected[:3])
+        stamp = product.stat().st_ctime_ns
+        hit = build(actual[2])
+        assert product.stat().st_ctime_ns == stamp, ('no receipt', actual[:3], hit[:3])
+        assert hit == build(actual[2], True), hit[:3]
+        return actual
+
+    base = 'fn main() u8 {\n    return 1\n}\n'
+    edit = base.replace('1', '2')
+    raw = edit.replace('return ', 'return   ')
+    histories = []
+    for change in (raw, edit):
+        if cache.exists():
+            shutil.rmtree(cache)
+        pair(base)
+        history = []
+        for text in (change, base.replace('1', '3')):
+            pair(text)
+            history.append({name: tree(cache / 'kova' / name) for name in ('programs', 'store-v1')})
+        histories.append(history)
+    for left, right in zip(*histories):
+        for name, files in left.items():
+            other = right[name]
+            assert files and files == other, (name, [p for p in files.keys() | other.keys() if files.get(p) != other.get(p)])
+
+    # The first spelling must miss even when it returns after a successful rewrite.
+    for _ in range(2):
+        assert 'formatted  ' in pair(raw)[1]
+    tidy = (ROOT / 'tests/cases/tooling/dev_tidy/src/main.kova').read_text()
+    tidy = tidy.replace('fn main() {', 'fn main()  {\n    let unused: u8 = 4')
+    lead = pair(tidy)[1]
+    assert all(word in lead for word in ('formatted  ', 'marked  ', 'typed  ', 'warning[unused-local]')), lead
+
+    # Hold the source directory until the replacement is staged, then save in the editor.
+    before = product.read_bytes()
+    main.write_text(raw)
+    directory = os.open(src, os.O_DIRECTORY)
+    fcntl.flock(directory, fcntl.LOCK_EX)
+    with subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            deadline = time.monotonic() + 10
+            while not any(re.fullmatch('kova-rewrite-[0-9a-f]{16}', f.name) for f in src.iterdir()):
+                assert proc.poll() is None and time.monotonic() < deadline, 'rewrite not staged'
+                time.sleep(.005)
+            main.write_text(base)
+        finally:
+            os.close(directory)
+        out, err = proc.communicate(timeout=10)
+        assert proc.returncode and not out and b'check the new text' in err, err
+    assert main.read_text() == base and product.read_bytes() == before
+
+    # The output lock holds publication after the checked text has reached disk.
+    main.write_text(raw)
+    directory = os.open(product.parent, os.O_DIRECTORY)
+    fcntl.flock(directory, fcntl.LOCK_EX)
+    with subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            deadline = time.monotonic() + 10
+            while main.read_text() != edit:
+                assert proc.poll() is None and time.monotonic() < deadline, 'rewrite not published'
+                time.sleep(.005)
+            main.write_text(base)
+        finally:
+            os.close(directory)
+        out, err = proc.communicate(timeout=10)
+        assert not proc.returncode, err
+    assert main.read_text() == base
+    pair(base)
+
+    # Inferred types can change the file's imports as well as the function body.
+    put(src / 'kinds', {'kind.kova': 'pub struct Kind {\n    pub n: u8,\n}\n'})
+    put(src / 'shapes', {'shape.kova': 'import app::kinds\n\npub fn kind(n: u8) kinds::Kind {\n    return kinds::Kind{ n: n }\n}\n'})
+    lead = pair('import app::shapes\n\nfn main() u8 {\n    let k = shapes::kind(1)\n    return k.n\n}\n')[1]
+    assert 'added  ' in lead and 'typed  ' in lead, lead
+
+
+def library_receipt(kova, root):
+    """One selection, three products: never reuse a subset, even after same-size damage."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith('KOVA_INTERNAL_')}
+    env.update(XDG_CACHE_HOME=str(root / 'cache'), CC='cc', PATH='/usr/bin:/bin')
+    put(root, {'kova.toml': holes.TOML.format('app') + '\n[c]\nsources = ["answer.c"]\n',
+               'c.h': 'unsigned char answer(void);\n',
+               'answer.c': 'unsigned char answer(void) { return 11; }\n',
+               'src/main.kova': 'import c\n\n#c(never_blocks)\nexport c fn app_read() u8 {\n    return c::answer()\n}\n'})
+    products = [root / 'kova-out/dev' / name for name in ('libapp.a', 'libapp.so', 'app.h')]
+
+    def build(*flags):
+        code, out, err = bounded([kova, 'build', *flags, '.'], cwd=root, env=env)
+        assert not code and out.splitlines() == [str(p.relative_to(root)) for p in products], (code, out, err)
+        return err, [p.read_bytes() for p in products]
+
+    def stamps():
+        return [p.stat().st_ctime_ns for p in products]
+
+    def hit():
+        before = stamps()
+        assert build() == expected and stamps() == before, 'unchanged library rebuilt'
+
+    expected = build('--no-cache')
+    assert build() == expected
+    hit()
+    size = len(expected[1][-1]).to_bytes(4, 'little')
+    receipt, = (p for p in (root / 'cache/kova/store-v1').glob('*/*') if p.is_file() and p.read_bytes().endswith(size))
+    for path in [*products, receipt]:
+        old = path.stat()
+        data = bytearray(path.read_bytes())
+        data[len(data) // 2] ^= 1
+        path.write_bytes(data)
+        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+        before = stamps()
+        assert build() == expected, path.name
+        assert all(a != b for a, b in zip(before, stamps())), path.name
+        hit()
+    (root / 'answer.c').write_text('unsigned char answer(void) { return 12; }\n')
+    changed = build()
+    assert changed != expected and changed == build('--no-cache')
+    expected = changed
+    hit()
+
+
 def receipts(lanes):
     """Keep the cache, executable and working directory across the edit. Only observe the build."""
     def compare(target):
@@ -2764,6 +2908,9 @@ def main(argv=None):
                 failed += lanes.failed
                 continue
             if name == 'receipts':
+                for proof in (final_text, library_receipt):
+                    with tempfile.TemporaryDirectory(dir=lanes.work) as folder:
+                        proof(lanes.kova, Path(folder))
                 receipts(lanes)
                 failed += lanes.failed
                 continue

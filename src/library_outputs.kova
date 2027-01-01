@@ -4,6 +4,7 @@ import std
 import kova_compiler::std_assets
 import std::env
 import std::fs
+import std::mem
 import std::path
 import std::stderr
 import kova_compiler::c_build
@@ -22,7 +23,6 @@ pub struct LibraryInputs {
     pub kova_object: String,
     pub objects: c_build::LinkObjects,
     pub private_heap: bool,
-    pub join: ?List<String>,
 }
 
 pub enum LibraryStep implements std::Equality {
@@ -78,6 +78,7 @@ fn (outputs: BuildOutputs).build_library(
     opts: BuildOptions,
     machine: target::Target,
     fragments: image::Packet<image::Image>,
+    evidence: mut c_build::Evidence,
     io: std::Io,
 ) u8!std::IoError {
     let entries: List<String> = host::environment()
@@ -128,6 +129,7 @@ fn (outputs: BuildOutputs).build_library(
     let scratch = try host::Temp.make(entries, "kova-objects", io)
     var batch = c_build::Objects.new(scratch.path.clone(), own entries)
     batch.fresh = opts.fresh
+    mem::swap(mut batch.evidence, mut evidence)
     let staged: LibraryAssembly!LibraryBuildError = outputs.stage_library_inputs(
         p.name,
         machine,
@@ -141,6 +143,7 @@ fn (outputs: BuildOutputs).build_library(
         mut batch,
         io,
     )
+    mem::swap(mut batch.evidence, mut evidence)
     (own scratch).finish(io)
     if staged.error != null {
         match staged.error {
@@ -348,7 +351,6 @@ fn (outputs: BuildOutputs).stage_library_inputs(
         kova_object: own own_path,
         objects: own build,
         private_heap: shipped,
-        join: batch.join.clone(),
     }
     let assembly: LibraryAssembly = try outputs.stage_native_library(
         origins.c,
@@ -358,8 +360,7 @@ fn (outputs: BuildOutputs).stage_library_inputs(
         inputs,
         roots,
         module,
-        batch.dir,
-        batch.env,
+        mut batch,
         io,
     )
     match assembly {
@@ -420,8 +421,7 @@ pub fn (outputs: BuildOutputs).stage_native_library(
     inputs: LibraryInputs,
     roots: []String,
     module: checked::Module,
-    scratch: String,
-    env: List<String>,
+    batch: mut c_build::Objects,
     io: std::Io,
 ) LibraryAssembly!LibraryBuildError {
     try outputs.check_library(name, machine, module)
@@ -443,9 +443,9 @@ pub fn (outputs: BuildOutputs).stage_native_library(
         archive_path = "${dir}/${framework}"
     } else {
         shared = outputs.members[1].name.clone()
-        archive_path = "${scratch}/${outputs.members[0].name}"
+        archive_path = "${batch.dir}/${outputs.members[0].name}"
     }
-    let made = "${scratch}/${shared}"
+    let made = "${batch.dir}/${shared}"
     if flags.windows != null {
         let failed: ?LibraryAssembly = try inputs.link_dll(
             c,
@@ -455,7 +455,7 @@ pub fn (outputs: BuildOutputs).stage_native_library(
             shared,
             made,
             archive_path,
-            env,
+            batch.env,
             io,
         )
         if failed != null {
@@ -468,24 +468,21 @@ pub fn (outputs: BuildOutputs).stage_native_library(
         let darwin: bool = machine.object_format() == target::ObjectFormat.Macho
         let rejected: ?LibraryAssembly
         if darwin {
-            object = "${scratch}/${name}-all.o"
-            rejected = try inputs.darwin_object(flags, module, object, env, io)
+            object = "${batch.dir}/${name}-all.o"
+            rejected = try inputs.darwin_object(flags, module, object, batch.env, io)
         } else {
-            rejected = try inputs.elf_object(
-                name,
-                flags,
-                roots,
-                module,
-                scratch,
-                env,
-                mut object,
-                io,
-            )
+            rejected = try inputs.elf_object(name, flags, roots, module, mut batch, mut object, io)
         }
         if rejected != null {
             return rejected
         }
-        let failed: ?LibraryAssembly = try archive_object(flags, archive_path, object, env, io)
+        let failed: ?LibraryAssembly = try archive_object(
+            flags,
+            archive_path,
+            object,
+            mut batch,
+            io,
+        )
         if failed != null {
             return failed
         }
@@ -510,10 +507,9 @@ pub fn (outputs: BuildOutputs).stage_native_library(
         }
         if darwin {
             argv->append(["-dynamiclib", "-install_name", "@rpath/${shared}", "-Wl,-dead_strip"])
-            c_build::append_repeatable(mut argv, scratch)
+            c_build::append_repeatable(mut argv, batch.dir)
         } else {
-            var proof = c_build::Evidence{ .. }
-            if proof->no_rosegment(machine, flags, env, scratch, io) {
+            if batch.evidence->no_rosegment(machine, flags, batch.env, batch.dir, io) {
                 argv->push("-Wl,--no-rosegment")
             }
             argv->append(
@@ -539,11 +535,19 @@ pub fn (outputs: BuildOutputs).stage_native_library(
         if flags.android != null {
             // A static dependency named by [c] may itself have public definitions.
             argv->push("-Wl,--exclude-libs,ALL")
-            link_env = c_build::cross_link_env(mut argv, env, host::this_names())
+            link_env = c_build::cross_link_env(mut argv, batch.env, host::this_names())
         } else {
-            link_env = env
+            link_env = batch.env
         }
-        let linked: host::RunResult = try run_library_tool(argv, link_env, io)
+        let linked: host::RunResult!host::RunError = batch.evidence->link(
+            argv,
+            link_env,
+            batch.dir,
+            io,
+        )
+        if linked.error != null {
+            return LibraryBuildError.Tool{ why: linked.error }
+        }
         if linked.term != host::Term.Exited{ code: 0 } {
             return LibraryAssembly.Rejected{ step: LibraryStep.Shared, result: own linked }
         }
@@ -619,13 +623,12 @@ fn (inputs: LibraryInputs).elf_object(
     flags: c_build::Flags,
     roots: []String,
     module: checked::Module,
-    scratch: String,
-    env: List<String>,
+    batch: mut c_build::Objects,
     object: mut String,
     io: std::Io,
 ) ?LibraryAssembly!LibraryBuildError {
     // The first join prunes known support sections to what the exports reach.
-    let reached = "${scratch}/${name}-reached.o"
+    let reached = "${batch.dir}/${name}-reached.o"
     var reach: List<String> = flags.cc.clone()
     target::append_c_flags(mut reach, flags.machine)
     target::append_c_flags(mut reach, target::C_JOIN)
@@ -640,7 +643,7 @@ fn (inputs: LibraryInputs).elf_object(
         inputs.objects.runtime.clone(),
     ])
     reach->append(c_build::std_link_paths(inputs.objects.std_objects))
-    let pruned: host::RunResult = try inputs.run_join(reach, env, io)
+    let pruned: host::RunResult = try library_join(mut batch, reach, io)
     if pruned.term != host::Term.Exited{ code: 0 } {
         return LibraryAssembly.Rejected{ step: LibraryStep.Reach, result: own pruned }
     }
@@ -650,13 +653,13 @@ fn (inputs: LibraryInputs).elf_object(
     if inputs.objects.package_objects.len() == 0 {
         object.* = own reached
     } else {
-        object.* = "${scratch}/${name}-all.o"
+        object.* = "${batch.dir}/${name}-all.o"
         var join: List<String> = flags.cc.clone()
         target::append_c_flags(mut join, flags.machine)
         target::append_c_flags(mut join, target::C_JOIN)
         join->append(["-o", object.clone(), own reached])
         target::append_c_flags(mut join, inputs.objects.package_objects)
-        let combined: host::RunResult = try inputs.run_join(join, env, io)
+        let combined: host::RunResult = try library_join(mut batch, join, io)
         if combined.term != host::Term.Exited{ code: 0 } {
             return LibraryAssembly.Rejected{ step: LibraryStep.Join, result: own combined }
         }
@@ -665,12 +668,12 @@ fn (inputs: LibraryInputs).elf_object(
     return null
 }
 
-fn (inputs: LibraryInputs).run_join(
+fn library_join(
+    batch: mut c_build::Objects,
     argv: []String,
-    env: List<String>,
     io: std::Io,
 ) host::RunResult!LibraryBuildError {
-    let result: host::RunResult!host::RunError = c_build::run_join(inputs.join, argv, env, io)
+    let result: host::RunResult!host::RunError = batch->run_join(argv, io)
     if result.error != null {
         return LibraryBuildError.Tool{ why: result.error }
     }
@@ -681,13 +684,13 @@ fn archive_object(
     flags: c_build::Flags,
     archive_path: String,
     object: String,
-    env: List<String>,
+    batch: mut c_build::Objects,
     io: std::Io,
 ) ?LibraryAssembly!LibraryBuildError {
-    let archived: host::RunResult!c_build::ArchiveError = flags.write_archive(
+    let archived: host::RunResult!c_build::ArchiveError = batch->write_archive(
+        flags,
         archive_path,
         [object],
-        env,
         io,
     )
     if archived.error != null {

@@ -400,7 +400,7 @@ fn run_programs(
     }
     if root.reused != null {
         stderr::print(root.reused.warnings, io)
-        try stdout::print("${root.reused.path}\n", io)
+        try stdout::print(root.reused.paths, io)
         return 0
     }
     var primary: ?ProgramProduct = mem::replace(mut root.product, null)
@@ -773,9 +773,9 @@ fn (outputs: mut BuildOutputs)->stage_programs(
         }
     }
     // Hash our private image, never another publisher's replacement.
-    let saved: ?ProgramDigest
+    let saved: ?List<u8>
     if receipt.program != null && receipt.evidence.enabled {
-        saved = program_digest(outputs.staged(0), outputs.dest, receipt.staged)
+        saved = outputs.product_digests(receipt.staged)
     } else {
         saved = null
     }
@@ -875,11 +875,15 @@ fn (out: mut ProgramCheck)->check_once(
         )
     ) {
         let key: ?[32]u8!std::IoError = program_head(out.invocation, resolved, chosen, release, io)
-        if key.error == null && key != null {
+        if key.error == null {
             head = key
+        }
+        // A retry owes only what the first attempt hasn't printed. Check again, don't replay an
+        // older receipt that the first attempt's edits may now match.
+        if head != null && out.left == null {
             var probe = package::Pins.new()
             let reused: ?ReusedProgram!std::IoError = reuse_program(
-                key,
+                head,
                 resolved.dir,
                 opts,
                 chosen,
@@ -1035,16 +1039,11 @@ fn (out: mut ProgramCheck)->check_once(
             } else {
                 texts = attempt.snapshot.sources
             }
-            if (
-                head != null
-                && attempt.has_main
-                && attempt.rewrites.len() == 0
-                && overrides == ""
-                && out.left == null
-            ) {
+            if head != null && overrides == "" {
                 let record: ?ProgramReceipt!std::IoError = ProgramReceipt.capture(
                     head,
                     trial,
+                    !attempt.has_main,
                     texts,
                     assets.digests,
                     io,
@@ -1092,6 +1091,7 @@ fn (out: mut ProgramCheck)->check_once(
             if trial.build_for == target::IOS_ARM64 && !trial.report_format {
                 out.ios_edits = mem::replace(mut attempt.rewrites, List<SourceRewrite>.new())
             }
+            let report_edits: bool = trial.tidy && attempt.rewrites.len() != 0
             let shown: TestCheck = (own trial).test_check(
                 command,
                 mut assets,
@@ -1104,7 +1104,18 @@ fn (out: mut ProgramCheck)->check_once(
             match shown {
                 TestCheck.Refused => return print_refusal(shown.reason, shown.site, io)
                 TestCheck.Done => warnings = shown.output.clone()
-                TestCheck.Run => warnings = out.left.clone() ?? shown.lead.clone()
+                TestCheck.Run => {
+                    if out.candidate != null {
+                        out.candidate.warnings = shown.lead[shown.notices..].clone()
+                    }
+                    // A later output or link failure must not hide edits already on disk.
+                    if report_edits {
+                        stderr::print(shown.lead, io)
+                        warnings = ""
+                    } else {
+                        warnings = out.left.clone() ?? shown.lead.clone()
+                    }
+                }
             }
             if !out.reported_deps && dependencies {
                 stderr::print(overrides, io)
@@ -1645,6 +1656,21 @@ fn (p: mut ProgramProduct)->build_image(
             return 1
         }
     }
+    if receipt.program != null && system {
+        receipt.evidence.profile = c_build::header_profile(io)
+        receipt.program.tools = foreign_key(receipt.evidence.profile, release, p.library, io)
+        if receipt.program.tools == null {
+            receipt.evidence.enabled = false
+        }
+        for h in receipt.program.headers {
+            receipt.evidence->header_before(h.path, h.seen.names(), h.places)
+        }
+        for h in m.header_rows() {
+            if !h.in_std {
+                receipt.evidence->header(String.over(m.text(h.path)), p.tables[usize(h.table)], io)
+            }
+        }
+    }
     if p.library && outputs != null {
         stderr::print(p.warnings, io)
         let status: u8 = try outputs.build_library(
@@ -1653,6 +1679,7 @@ fn (p: mut ProgramProduct)->build_image(
             opts,
             machine.target,
             probe.emitted,
+            mut receipt.evidence,
             io,
         )
         if status == 0 && assets.ios != null && p.warnings == "" {
@@ -1669,26 +1696,7 @@ fn (p: mut ProgramProduct)->build_image(
         return unhandled("driver/c_build:writeIoNote", io)
     }
     if receipt.program != null {
-        receipt.program.warnings = warnings.clone()
-        if system {
-            receipt.evidence.profile = c_build::header_profile(io)
-            receipt.program.tools = foreign_key(receipt.evidence.profile, release, io)
-            if receipt.program.tools == null {
-                receipt.evidence.enabled = false
-            }
-            for h in receipt.program.headers {
-                receipt.evidence->header_before(h.path, h.seen.names(), h.places)
-            }
-            for h in m.header_rows() {
-                if !h.in_std {
-                    receipt.evidence->header(
-                        String.over(m.text(h.path)),
-                        p.tables[usize(h.table)],
-                        io,
-                    )
-                }
-            }
-        }
+        receipt.program.warnings->append(warnings[p.warnings.len()..])
     }
     if system {
         let product: SanitizedProduct

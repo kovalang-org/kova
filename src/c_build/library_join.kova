@@ -36,11 +36,6 @@ pub fn elf_shared(
 
 // A bare `ld -r` need not give the same bytes: Clang can add a build ID. Ask once, accepting only
 // the system linker and a plain object-only join.
-fn (batch: Objects).library_join(flags: Flags, io: std::Io) ?List<String> {
-    var proof = Evidence{ .. }
-    return proof->link_job(batch.cache, flags, batch.env, target::C_JOIN, false, io)
-}
-
 fn (e: mut Evidence)->link_job(
     cache: ?fs::Dir,
     flags: Flags,
@@ -149,13 +144,8 @@ fn link_command(text: String, linker: String, pie: bool) ?List<String> {
 
 // Preserve object order and every linker option. On failure let the driver report it, including its
 // own diagnostic after the linker's.
-pub fn run_join(
-    plan: ?List<String>,
-    argv: []String,
-    env: List<String>,
-    io: std::Io,
-) host::RunResult!host::RunError {
-    let options = host::RunOptions{ env: env.clone(), .. }
+pub fn (batch: mut Objects)->run_join(argv: []String, io: std::Io) host::RunResult!host::RunError {
+    let plan: ?List<String> = batch.join
     if plan != null {
         var command: List<String> = plan[..<(plan.len() - 1)].clone()
         var at: usize = 1 + target::C_JOIN.len()
@@ -168,17 +158,30 @@ pub fn run_join(
             at += 1
         }
         if at + 2 >= argv.len() || argv[at] != "-o" {
-            return try host::run_tool(argv, options, io)
+            return try batch.evidence->link(argv, batch.env, batch.dir, io)
         }
         command[7] = argv[at + 1].clone()
         target::append_c_flags(mut command, argv[(at + 2)..])
-        let run: host::RunResult!host::RunError = host::run_tool(command, options, io)
-        if run.error == host::RunError.Interrupted {
-            return host::RunError.Interrupted
-        }
-        if run.error == null && run.term == host::Term.Exited{ code: 0 } {
-            return run
+        if batch.evidence.enabled {
+            let run: ?host::RunResult = try batch.evidence->direct_link(
+                command,
+                batch.env,
+                batch.dir,
+                io,
+            )
+            if run != null {
+                return run
+            }
+        } else {
+            let options = host::RunOptions{ env: batch.env.clone(), .. }
+            let run: host::RunResult!host::RunError = host::run_tool(command, options, io)
+            if run.error == host::RunError.Interrupted {
+                return host::RunError.Interrupted
+            }
+            if run.error == null && run.term == host::Term.Exited{ code: 0 } {
+                return run
+            }
         }
     }
-    return try host::run_tool(argv, options, io)
+    return try batch.evidence->link(argv, batch.env, batch.dir, io)
 }
