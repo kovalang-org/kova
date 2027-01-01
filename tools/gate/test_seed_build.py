@@ -518,9 +518,10 @@ class NativeBuild(unittest.TestCase):
                 (dest / triple).mkdir(parents=True)
             with (self.subTest(arch=arch), chdir(self.root), patch('platform.machine', return_value=arch),
                   patch('subprocess.run') as run, patch('pathlib.Path.chmod'), patch('tarfile.open'),
-                  patch.object(runtime.shutil, 'copyfile')):
+                  patch.object(runtime.shutil, 'copyfile'), patch.object(runtime, 'check_fiber_tls') as checked):
                 runtime.build_c(dest, self.root / 'obj', self.root, host_linker='ld')
                 commands = [call.args[0] for call in run.call_args_list]
+                checked.assert_any_call(self.root / 'obj/x86_64-linux-musl/runtime-release/object.o')
                 for command in commands:
                     if '-fPIC' in command or f'--target={arch}-linux-musl' in command:
                         self.assertLessEqual(flags, set(command))
