@@ -214,14 +214,14 @@ def slice_work():
     compare('slice:')
     write(start, 'fn start(n: u64) u32 {\n    return u32(n)\n}\n')
     compare('slice:')
+    # Code that only moved is kept too.
     moved = '// Moved.\n' + code
     write(main, moved)
-    compare('slice:', 'full: other: size before slicing')
-    # Half the code fits by itself, but not with a second read of the edited file.
+    compare('slice:')
     moved = moved.replace('fn step225(', '// Middle.\nfn step225(')
     write(main, moved)
-    compare('slice:', 'full: other: size before slicing')
-    # A new binding makes the whole file a root even for a check, which has no code positions.
+    compare('slice:')
+    # A new binding makes the whole file a root, even for a check.
     write(main, 'import std::math\n\n' + moved.replace('start(1)', 'start(math::max(0, 1))'))
     compare('full: other: size before slicing')
     main.rename(main.with_name('all.kova'))
