@@ -3,6 +3,7 @@ import std::checksum
 import std::fs
 import std::testing
 import std::time
+import kova_compiler::host
 import kova_compiler::image
 
 fn place(dir: String, project: String, compiler: u8) Place {
@@ -423,23 +424,34 @@ test "a small file goes with the whole one that it rests on" (io: std::Io) {
     try fs::remove_tree(dir, io)
 }
 
-test "an overlay reader leaves the whole file valid for a concurrent clone" (io: std::Io) {
-    let dir: String = try fs::mkdtemp(io)
-    var p: Place = place(dir, "app", 1)
-    p.shares = true
-    finish(p.fill(io), "whole", io)
-    let whole: File = p.only(io)
-    finish(p.fill_on(whole.digest(), io), "overlay", io)
-    try time::sleep(10ms, io)
-    for f in p.variants(io) {
-        if f.rests() {
-            let base: ?File = f.whole(io)
-            testing::expect(base != null)
-            if base != null && whole.snapshot != null && base.snapshot != null {
-                testing::expect(whole.snapshot.ctime == base.snapshot.ctime)
-            }
-        }
+// A build copies the program out of a file that it opened earlier. Setting an old access time from
+// outside won't show what a mark does to that: it makes the ctime new, and then the system itself
+// updates the access time at the next read and the cache has no more to do.
+test "marking a file as used doesn't look like a write to it" (io: std::Io) {
+    if !host::runs_on_linux() {
+        return
     }
+    let dir: String = try fs::mkdtemp(io)
+    let p: Place = place(dir, "app", 1)
+    finish(p.fill(io), "whole", io)
+    let file: File = p.only(io)
+    let path = "${file.slot.dir}/${file.slot.name}"
+    let before: ?host::PinnedFile = file.pin()
+    try time::sleep(20ms, io)
+    let marked: fs::FileReader = try fs::FileReader.open(path, io)
+    try marked.touch_atime(io)
+    testing::expect(file.snapshot != null)
+    if file.snapshot != null {
+        testing::expect((try marked.snapshot(io)).ctime != file.snapshot.ctime)
+    }
+    testing::expect(before != null && before.is_unwritten())
+    testing::expect(file.pin() != null)
+    // The same bytes again are a write too.
+    let bytes: List<u8> = List<u8>.from(file.data.bytes())
+    var out: fs::FileWriter = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    try out->write(bytes, io)
+    testing::expect(before != null && !before.is_unwritten())
+    testing::expect(file.pin() == null)
     try fs::remove_tree(dir, io)
 }
 

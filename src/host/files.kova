@@ -303,7 +303,7 @@ pub fn (stamp: FileStamp).same_file(other: FileStamp) bool {
 }
 
 // Unlike the serialized input stamps, producer observations include the device. A live mapping
-// keeps this inode in use. Access-time updates may change ctime.
+// keeps this inode in use.
 fn (stamp: FileStamp).same_inode(s: fs::FileSnapshot) bool {
     return (
         stamp.regular()
@@ -313,19 +313,39 @@ fn (stamp: FileStamp).same_inode(s: fs::FileSnapshot) bool {
     )
 }
 
+// Cache writers replace files by rename. The mapping keeps the old inode alive, and marking it as
+// used can change ctime without changing any bytes. Check identity, size and mtime instead. Like
+// the mapping itself, this assumes no writes in place: a same-size write can keep the same mtime if
+// the clock repeats a tick or a tool restores the timestamp.
 pub fn PinnedFile.for_mapping(path: String, snapshot: fs::FileSnapshot) ?PinnedFile {
     let pin: PinnedFile!SystemError = PinnedFile.open(path)
-    if pin.error != null || pin.descriptor() <= 2 || !pin.initial.matches(snapshot) {
+    if pin.error != null || pin.descriptor() <= 2 || !pin.initial.unwritten(snapshot) {
         return null
     }
     return pin
 }
 
-pub fn (stamp: FileStamp).matches(s: fs::FileSnapshot) bool {
+fn (stamp: FileStamp).unwritten(s: fs::FileSnapshot) bool {
     return (
         stamp.same_inode(s)
         && stamp.words[3] == s.mtime.unix_seconds()
         && stamp.words[4] == s.mtime.subsecond() / 1ns
+    )
+}
+
+// Check the same fields after copying from the pinned descriptor.
+pub fn (file: PinnedFile).is_unwritten() bool {
+    let now: FileStamp!SystemError = file.stat()
+    return (
+        now.error == null
+        && file.initial.words[7] == now.words[7]
+        && file.initial.words[1..<5] == now.words[1..<5]
+    )
+}
+
+pub fn (stamp: FileStamp).matches(s: fs::FileSnapshot) bool {
+    return (
+        stamp.unwritten(s)
         && stamp.words[5] == s.ctime.unix_seconds()
         && stamp.words[6] == s.ctime.subsecond() / 1ns
     )
