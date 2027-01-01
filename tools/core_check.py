@@ -1264,7 +1264,7 @@ PLACE_TESTS = (
     ('tools/core_cases/writable_result_bindings', 3),
 )
 OWNERSHIP_TESTS = (
-    ('tests/cases/native/core_array_owners', 4),
+    ('tests/cases/native/core_array_owners', 5),
     ('tests/cases/memory/array_owner_items', 6),
     ('tools/core_cases/wrapped_owner_reads', 8),
 )

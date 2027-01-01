@@ -47,6 +47,22 @@ fn (w: mut BodyLowering)->drop_value(
         }
         return
     }
+    if j.form == DropForm.Contiguous && j.cleanup == null {
+        let emitted: bool!PlanFault = w.graph->drop_array(
+            mut w.payloads,
+            p,
+            m,
+            j,
+            address,
+            plain_tables,
+        )
+        if emitted.error != null {
+            return LowerFault.BadPlan
+        }
+        if emitted {
+            return
+        }
+    }
     var done: ?BlockId = null
     if plain_tables && j.form == DropForm.List {
         let run: ItemRun!PlanFault = p.item_run(m, j)
@@ -64,6 +80,40 @@ fn (w: mut BodyLowering)->drop_value(
     if done != null {
         w.graph->close(done)
     }
+}
+
+// Only whole arrays start at item zero. Keep partial runs on the runner with their cursor. Bound
+// both the number of copies of the recipe and the total number of frees. As for a single value, an
+// empty recipe needs the runner call to account for the checked drop action.
+fn (g: mut Graph)->drop_array(
+    out: mut Payloads,
+    p: Plan,
+    m: checked::Module,
+    j: DropJob,
+    address: ValueId,
+    plain_tables: bool,
+) bool!PlanFault {
+    let run: ?RunLayout = try p.run_layout(m, j.ty)
+    let child: ?u32 = p.cleanup.part_run(j.parts)[0].child
+    if run == null || child == null || run.stride == null {
+        return p.bad()
+    }
+    let n: ?u64 = run.inline_count
+    var frees: u32 = 0
+    if (
+        n == null
+        || n > 4
+        || !p.cleanup.direct(child, 0, mut frees, plain_tables)
+        || frees == 0
+        || n * u64(frees) > 8
+    ) {
+        return false
+    }
+    for i in 0..<n {
+        let item: ValueId = g->offset(address, g->integer(i), run.stride)
+        try g->emit_direct(mut out, p, m, child, item)
+    }
+    return true
 }
 
 // A point owns any transient address its actions use: a projected store's destination cell or the
