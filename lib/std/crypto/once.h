@@ -1,4 +1,4 @@
-// `pthread_once`, for the C of `std` that asks this CPU once a process what it has, `std::crypto`'s too. Windows has no
+// `pthread_once` for the process-wide crypto feature test. Windows has no
 // pthreads: there it is `InitOnceExecuteOnce`, in kernel32, declared here as <windows.h> would bring in its many macros.
 #ifndef KOVA_STD_ONCE_H
 #define KOVA_STD_ONCE_H

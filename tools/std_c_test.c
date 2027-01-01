@@ -9,7 +9,6 @@
 #include <math.h>
 #include <stdio.h>
 
-#include "checksum/c.h"
 #include "crypto/c.h"
 #include "math/c.h"
 #include "password_kdf/c.h"
@@ -126,27 +125,11 @@ static void test_math(void) {
     end();
 }
 
-// ── Checksums and hashes ────────────────────────────────────────────────────────────────────
+// ── Hashes ────────────────────────────────────────────────────────────────────
 static uint8_t in[70000], out[70000], key[256];
 
 // Around each block's end, then further apart.
 static size_t length(size_t i) { return i < 300 ? i : below(5000); }
-
-typedef size_t (*checksum)(uint32_t *, const uint8_t *, size_t);
-static void test_checksum(const char *function, checksum of, uint32_t poly) {
-    begin(function);
-    for (size_t i = 0; i < 400; i++) {
-        const size_t n = length(i), from = below(9);
-        fill(in, from + n);
-        uint32_t crc = (uint32_t)next();
-        for (size_t at = of(&crc, in + from, n); at < n; at++) {
-            crc ^= in[from + at];
-            for (int bit = 0; bit < 8; bit++) crc = crc >> 1 ^ (crc & 1 ? poly : 0);
-        }
-        give(&crc, sizeof crc);
-    }
-    end();
-}
 
 // A stream's count at a word's end, where the one before is of 32 bits, and at the most a hash takes.
 static const uint64_t TOTALS[] = {
@@ -630,8 +613,6 @@ int main(int argc, char **argv) {
     kova_start_test_hash(7);
     wanted = argc > 1 ? argv[1] : NULL;
     test_math();
-    test_checksum("crc32", kova_checksum_crc32, 0xedb88320);
-    test_checksum("crc32c", kova_checksum_crc32c, 0x82f63b78);
     test_sha256();
     test_sha384();
     test_sha512();

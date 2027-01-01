@@ -43,7 +43,12 @@ def text_section(obj):
 def assemble(rows):
     with tempfile.TemporaryDirectory() as tmp:
         src, obj = Path(tmp) / 't.s', Path(tmp) / 't.o'
-        src.write_text('.text\n' + ''.join(text + '\n' for text in rows))
+        # Enable the optional extension only for its own vectors.
+        def instruction(text):
+            if text.startswith('crc32'):
+                return f'.arch_extension crc\n{text}\n.arch_extension nocrc\n'
+            return text + '\n'
+        src.write_text('.text\n' + ''.join(map(instruction, rows)))
         # Assemble the examples for Armv8.0. This checks the listed instructions, not every word that the
         # selector can supply to vector_op or that the linker can write directly.
         subprocess.run(['clang', '-target', 'aarch64-linux', '-march=armv8-a', '-fintegrated-as', '-c', src, '-o', obj], check=True)

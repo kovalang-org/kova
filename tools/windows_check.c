@@ -21,7 +21,6 @@ extern bool kova___mi_process_is_initialized;
 size_t kova___mi_current_thread_count(void);
 double kova_math_sin(double), kova_math_cos(double), kova_math_pow(double, double);
 void kova_crypto_sha256(const uint8_t *, size_t, uint8_t *);
-size_t kova_checksum_crc32c(uint32_t *, const uint8_t *, size_t);
 #ifdef __x86_64__
 bool kova__crypto_aes_gcm_cpu(void);
 #endif
@@ -107,15 +106,6 @@ static void check_std(int argc) {
     uint8_t digest[32];
     kova_crypto_sha256((const uint8_t *)"abc", 3, digest);
     CHECK(memcmp(digest, "\xba\x78\x16\xbf\x8f\x01\xcf\xea", 8) == 0);
-    uint32_t crc = 0xffffffff;
-    size_t done = kova_checksum_crc32c(&crc, (const uint8_t *)"123456789", 9);
-#ifdef __aarch64__
-    // The caller's tables handle all the bytes on arm64 Windows.
-    bool checksum = done == 0 && crc == 0xffffffff;
-#else
-    bool checksum = done == 9 && ~crc == 0xe3069283;
-#endif
-    CHECK(checksum);
 
     // GCM's test case 2, a zero key, nonce and block, in assembly on x86-64, portable C on arm64.
     // The six values live across it, in registers a function must leave alone on Windows but not elsewhere.

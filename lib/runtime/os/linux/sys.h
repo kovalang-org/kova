@@ -3,6 +3,13 @@
 #ifndef KOVA_LINUX_SYS_H
 #define KOVA_LINUX_SYS_H
 
+#if defined(__aarch64__)
+KOVA_SYS bool kova_sys_arm_crc32(void) {
+    // Linux and Android publish HWCAP_CRC32 in bit 7, even with older headers.
+    return (getauxval(AT_HWCAP) & (1u << 7)) != 0;
+}
+#endif
+
 KOVA_SYS void kova_sys_address_wait(uint32_t *word, uint32_t expected) {
     syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
 }

@@ -223,6 +223,11 @@ KOVA_SYS bool kova_sys_thread_try_join(const struct kova_sys_thread *id);
 // container grants. It allocates nothing. Linux: `sched_getaffinity`, else the CPUs online, as on
 // macOS, which has no affinity. Windows: the thread's own group's.
 KOVA_SYS size_t kova_sys_cpus(void);
+// Whether all CPUs the process can run on support the arm64 CRC instructions. Systems where
+// they are part of the target define KOVA_SYS_ARM_CRC32_ALWAYS instead of probing.
+#if defined(__aarch64__) && !defined(KOVA_SYS_ARM_CRC32_ALWAYS)
+KOVA_SYS bool kova_sys_arm_crc32(void);
+#endif
 // From now on a fork runs `before` on the thread that forks, then `after` on it and on the child's
 // one thread: a lock `before` takes is never left held in the child by a thread it doesn't have.
 // Linux and macOS: `pthread_atfork`, in a library too: glibc drops both as it is unloaded, and macOS

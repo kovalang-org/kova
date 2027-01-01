@@ -46,6 +46,8 @@ struct kova_darwin_thread {
 // No flag marks a mapping as a stack.
 #define KOVA_SYS_MAP_STACK 0
 #define KOVA_SYS_CAN_DENY 1
+// Apple silicon and the supported iOS devices (A10 and later) all have CRC32.
+#define KOVA_SYS_ARM_CRC32_ALWAYS 1
 #define KOVA_SYS_STAT_ATIME st_atimespec
 #define KOVA_SYS_STAT_MTIME st_mtimespec
 #define KOVA_SYS_STAT_CTIME st_ctimespec

@@ -1,7 +1,8 @@
 // CRCs detect accidental corruption, not deliberate changes. Each runs on the CPU's own CRC
 // instructions where it has them (x86-64's SSE4.2 and PCLMULQDQ, ARMv8's CRC32), found once a
 // process, and by table elsewhere; every way gives the same result.
-import c
+import std::cpu::arm64
+import std::cpu::x86_64
 
 // CRC-32 (IEEE), as in gzip, PNG and zip.
 // Also: Go "crc32.ChecksumIEEE", Rust "crc32fast::hash".
@@ -12,7 +13,7 @@ pub fn crc32(bytes: []u8) u32 {
 // CRC-32C (Castagnoli), as in iSCSI, ext4 and Kafka.
 // Also: Go "crc32.Castagnoli".
 pub fn crc32c(bytes: []u8) u32 {
-    return ~update(u32.MAX, bytes, true)
+    return ~update_castagnoli(u32.MAX, bytes)
 }
 
 // Streaming CRC-32 (IEEE) checksum state.
@@ -49,7 +50,7 @@ pub fn Crc32c.new() Crc32c {
 
 // Feeds `bytes` into the running CRC-32C (Castagnoli) checksum.
 pub fn (h: mut Crc32c)->update(bytes: []u8) {
-    h.state = update(h.state, bytes, true)
+    h.state = update_castagnoli(h.state, bytes)
 }
 
 // Reads the CRC so far; more bytes can still be added.
@@ -57,37 +58,37 @@ pub fn (h: Crc32c).digest() u32 {
     return ~h.state
 }
 
-// The most bytes one call of the CRCs' C takes, so each call is quick and bounded, a few
-// microseconds, and runs in place (`#c(never_blocks)`) however long the input. Adler-32 takes its
-// remainders this often, before a sum could overflow.
+// Adler-32 takes its remainders this often, before a sum could overflow.
 const CHUNK: usize = 65536
 
-// The register after `bytes`, CRC-32C's or CRC-32's: the instructions take what they can of each
-// chunk, from its start, and the table the rest.
-fn update(state: u32, bytes: []u8, castagnoli: bool) u32 {
-    var crc: u32 = state
-    for chunk in bytes.chunks(CHUNK) {
-        let done: usize = by_instructions(mut crc, chunk, castagnoli)
-        if castagnoli {
-            crc = fold(crc, chunk[done..], CASTAGNOLI)
-        } else {
-            crc = fold(crc, chunk[done..], IEEE)
-        }
+fn update_castagnoli(state: u32, bytes: []u8) u32 {
+    if x86_64::has_sse42() {
+        return x86_castagnoli(state, bytes)
     }
-    return crc
+    if arm64::has_crc32() {
+        return arm_castagnoli(state, bytes)
+    }
+    return fold(state, bytes, CASTAGNOLI)
 }
 
-// How many bytes the CPU's CRC instructions folded into `crc`: all or none.
-#c(never_blocks)
-fn by_instructions(crc: mut u32, bytes: []u8, castagnoli: bool) usize {
-    if castagnoli {
-        return c::kova_checksum_crc32c(mut crc, bytes, bytes.len())
-    }
-    return c::kova_checksum_crc32(mut crc, bytes, bytes.len())
+// To append a stream computed from zero, advance the old register over that many zero bytes, then
+// XOR the stream's register into it. Each row advances four bits of the old register.
+fn advance(crc: u32, shifts: []u32) u32 {
+    let table: []u32 = shifts[..<128]
+    return (
+        table[usize(crc & 15)]
+        ^ table[16 | usize((crc >> 4) & 15)]
+        ^ table[32 | usize((crc >> 8) & 15)]
+        ^ table[48 | usize((crc >> 12) & 15)]
+        ^ table[64 | usize((crc >> 16) & 15)]
+        ^ table[80 | usize((crc >> 20) & 15)]
+        ^ table[96 | usize((crc >> 24) & 15)]
+        ^ table[112 | usize(crc >> 28)]
+    )
 }
 
 fn fold(state: u32, bytes: []u8, entries: []u32) u32 {
-    // Borrow the static table without copying it. The fixed extent lets the C optimizer prove the
+    // Borrow the static table without copying it. The fixed extent lets the optimizer prove the
     // lookups fit, even when it keeps fold out of line.
     let table: []u32 = entries[..<2048]
     var crc: u32 = state

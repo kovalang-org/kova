@@ -1,5 +1,11 @@
 // Windows' small subjects of `os/sys.h`: the wakeup's panic, random bytes, the locale, start-up.
 
+#if defined(__aarch64__)
+KOVA_SYS bool kova_sys_arm_crc32(void) {
+    return IsProcessorFeaturePresent(PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE) != 0;
+}
+#endif
+
 __attribute__((noreturn, cold, noinline)) static void kova_wakeup_gone(void) {
     kova_panic("a handle that the runtime waits on is gone: C code closed it", NULL);
 }
