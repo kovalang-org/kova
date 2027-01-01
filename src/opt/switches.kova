@@ -382,6 +382,7 @@ fn sort_keys(lane: Lane, keys: mut List<u64>, targets: mut List<BlockId>) {
 
 // A compare's kind and operands.
 struct Compared {
+    negated: bool = false,
     kind: Comparison,
     pair: [2]ValueId,
 }
@@ -389,9 +390,40 @@ struct Compared {
 fn compare_of(g: Graph, ix: Index, v: ValueId) ?Compared {
     let op: ?Op = ix.op(g, v)
     match op {
-        Op.Compare => return Compared{ kind: op.kind, pair: op.pair }
+        Op.Compare => return Compared{ kind: op.kind, pair: op.pair, .. }
         null, _ => return null
     }
+}
+
+// A comparison, possibly compared with a literal boolean. Keep negation separate: the complement of
+// a floating-point comparison also includes unordered operands.
+fn condition_comparison(g: Graph, ix: Index, cond: ValueId) ?Compared {
+    let c: ?Compared = compare_of(g, ix, cond)
+    if c == null {
+        return null
+    }
+    if g.lane(c.pair[0]) == Lane.Bool {
+        var inner: ValueId = c.pair[0]
+        var bit: ?u64 = ix.constant(g, c.pair[1])
+        if bit == null {
+            inner = c.pair[1]
+            bit = ix.constant(g, c.pair[0])
+            if bit == null {
+                return null
+            }
+        }
+        // `c == false`, `c != true`: the negation of `c`.
+        if c.kind != Comparison.Eq && c.kind != Comparison.Ne {
+            return null
+        }
+        let negated: bool = (c.kind == Comparison.Eq) != ((bit & 1) != 0)
+        let cmp: ?Compared = compare_of(g, ix, inner)
+        if cmp == null {
+            return null
+        }
+        return Compared{ negated: negated, kind: cmp.kind, pair: cmp.pair }
+    }
+    return c
 }
 
 // The test `b`'s branch makes: `x == k` or `x != k` of an integer `x` and a literal `k`, either one
@@ -407,33 +439,13 @@ fn test_of(g: Graph, ix: Index, b: BlockId) ?KeyTest {
 fn branch_test(g: Graph, ix: Index, cond: ValueId, yes_edge: BlockId, no_edge: BlockId) ?KeyTest {
     var yes: BlockId = yes_edge
     var no: BlockId = no_edge
-    var c: ?Compared = compare_of(g, ix, cond)
+    let c: ?Compared = condition_comparison(g, ix, cond)
     if c == null {
         return null
     }
-    if g.lane(c.pair[0]) == Lane.Bool {
-        var inner: ValueId = c.pair[0]
-        var bit: ?u64 = ix.constant(g, c.pair[1])
-        if bit == null {
-            inner = c.pair[1]
-            bit = ix.constant(g, c.pair[0])
-            if bit == null {
-                return null
-            }
-        }
-        // `c == false`, `c != true`: the negation of `c`.
-        if (c.kind == Comparison.Eq) != ((bit & 1) != 0) {
-            let swap: BlockId = yes
-            yes = no
-            no = swap
-        }
-        if c.kind != Comparison.Eq && c.kind != Comparison.Ne {
-            return null
-        }
-        c = compare_of(g, ix, inner)
-        if c == null {
-            return null
-        }
+    if c.negated {
+        yes = no_edge
+        no = yes_edge
     }
     if c.kind != Comparison.Eq && c.kind != Comparison.Ne {
         return null

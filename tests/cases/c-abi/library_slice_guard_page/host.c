@@ -23,6 +23,9 @@ int main(void) {
             unsigned char *bytes = end ? last - n : first;
             memset(bytes, 255, n);
             wrong += guarded_wide(bytes, n) != 255 * n;
+            double *values = (double *)(end ? last - n * sizeof *values : first);
+            for (size_t i = 0; i < n; i++) values[i] = (double)(i % 2);
+            wrong += guarded_count(values, n, 0.5) != (n + 1) / 2;
             uint16_t *halves = (uint16_t *)(end ? last - n * sizeof *halves : first);
             for (size_t i = 0; i < n; i++) halves[i] = (uint16_t)i;
             guarded_add(halves, n);

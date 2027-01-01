@@ -1,8 +1,9 @@
 //! unroll: a small counted loop that checks runs `UNROLL_FACTOR` iterations a pass behind one test
 //! of the trip count and any other lengths the counter must fit, then the loop as written for the
 //! rest. Only tests proved by that bound go (`loop_reach.kova`). Independent float stores can run
-//! in vectors and ordered sums in scalar groups (`float_map.kova`). Other loops with floats or
-//! larger bodies get at most one scalar copy, for the sake of those tests alone. Each copy keeps
+//! in vectors and ordered sums in scalar groups (`float_map.kova`). Counts of matches use the same
+//! blocks as integer sums (`packed_loop.kova`), even for float comparisons. Other loops with floats
+//! or larger bodies get at most one scalar copy, for the sake of those tests alone. Each copy keeps
 //! the iteration's effects and order, so the first panic and what runs before it are the loop's
 //! own. Runs as a body is emitted, after its variant is kept: a caller splices the loop as written
 //! and unrolls it once, in its own body.
@@ -191,6 +192,16 @@ struct TripTest {
     bound: ValueId,
 }
 
+fn exchanged(kind: Comparison) Comparison {
+    match kind {
+        Comparison.Lt => return Comparison.Gt
+        Comparison.Gt => return Comparison.Lt
+        Comparison.Le => return Comparison.Ge
+        Comparison.Ge => return Comparison.Le
+        _ => return kind
+    }
+}
+
 fn trip_test(g: Graph, b: Basic, cond: ValueId) ?TripTest {
     if b.params.count == 0 {
         return null
@@ -226,13 +237,7 @@ fn trip_test(g: Graph, b: Basic, cond: ValueId) ?TripTest {
             // `bound op counter` reads as `counter op' bound`.
             var read: Comparison = kind
             if side == 1 {
-                match kind {
-                    Comparison.Lt => read = Comparison.Gt
-                    Comparison.Gt => read = Comparison.Lt
-                    Comparison.Le => read = Comparison.Ge
-                    Comparison.Ge => read = Comparison.Le
-                    _ => {}
-                }
+                read = exchanged(kind)
             }
             return TripTest{ kind: read, counter: at, bound: pair[1 - side] }
         }
@@ -518,6 +523,7 @@ fn unguarded(op: Op, blocks: []BlockId, ahead: ?Ahead) Op {
 
 pub struct Unroll {
     pub only_packed: bool = false,
+    pub wide_order: bool = false,
     stride: ?Stride = null,
     maps: List<FloatMap> = List<FloatMap>.new(),
     loops: List<UnrollLoop> = List<UnrollLoop>.new(),
@@ -651,10 +657,13 @@ pub fn (u: mut Unroll)->run(
         let lane: Lane = g.lane(l.bound)
         let known: ?u64 = ix.constant(g, l.bound)
         var misses = List<BlockId>.new()
-        if l.pack != null {
-            // All lengths agree and a block, like a scalar group, is a multiple of four. Round down
-            // once; no clamping or subtraction in the short loop.
-            u.loops[pre].limit = complete_blocks(mut w.g, bound, lane, UNROLL_FACTOR)
+        let pack: ?PackedLoop = l.pack
+        if pack != null {
+            // A count sends fewer than four items to the original loop. Only the longer path needs
+            // the rounded limit. Other reductions share it on both paths.
+            if pack.comparison == null {
+                u.loops[pre].limit = complete_blocks(mut w.g, bound, lane, UNROLL_FACTOR)
+            }
         } else if known != null && l.reach.steps.count == 0 {
             let masked: u64 = known & lane.mask()
             let left: u64
@@ -696,22 +705,27 @@ pub fn (u: mut Unroll)->run(
                     mapped->push(w.m.value(v))
                 }
                 var to: BlockId = l.main
-                let pack: ?PackedLoop = l.pack
                 if pack != null {
                     let large: core::BlockId = w.g->block([])
                     let small: core::BlockId = w.g->block([])
-                    let minimum: core::ValueId = w.g->emit(
-                        lane,
-                        Op.Iconst{ bits: PackedLoop.minimum() },
-                    )
+                    var threshold: u64 = PackedLoop.minimum()
+                    var tail: BlockId = l.main
+                    if pack.comparison != null {
+                        threshold = u64(UNROLL_FACTOR)
+                        tail = w.m.block(l.header)
+                    }
+                    let minimum: core::ValueId = w.g->emit(lane, Op.Iconst{ bits: threshold })
                     let enough: core::ValueId = w.g->emit(
                         Lane.Bool,
                         Op.Compare{ kind: Comparison.Ge, pair: [bound, minimum] },
                     )
                     w.g->end(Term.Branch{ cond: enough, yes: large, no: small })
                     w.g->begin(small)
-                    w.g->end(Term.Jump{ to: l.main, args: p->add_values(mapped[0..]) })
+                    w.g->end(Term.Jump{ to: tail, args: p->add_values(mapped[0..]) })
                     w.g->begin(large)
+                    if pack.comparison != null {
+                        u.loops[pre].limit = complete_blocks(mut w.g, bound, lane, UNROLL_FACTOR)
+                    }
                     to = l.blocks_head
                 }
                 let map: ?usize = l.float_map
@@ -1121,19 +1135,31 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
     if (
         g.readable.len() != 0
         && !inclusive
-        && !single
         && u.reach.of_counter(reach)
         && ix.constant(g, p.values(entry)[usize(trip.counter)]) == 0
     ) {
-        let pack: ?PackedLoop = u.packed_loop(g, p, ix, l)
-        if pack != null {
+        let pack: ?PackedLoop = u.packed_loop(g, p, ix, l, p.values(entry))
+        if pack != null && (!single || pack.comparison != null) {
             let size: ?core::Range = core::Facts.at(g, p, ix, pre).range(g, p, ix, l.bound)
             if size == null || !(size.hi < core::Num.of(PackedLoop.minimum())) {
                 plan.pack = pack
+                plan.factor = UNROLL_FACTOR
+                if pack.comparison != null && !pack.checked {
+                    plan.blocks.count = u32(u.members.len())
+                    // The count proof covers the scalar groups too. The only remaining check the
+                    // matcher permits is that same addition.
+                    for k, b in u.members {
+                        let term: Term = g.term_at(b)
+                        match term {
+                            Term.Check => plan.proved |= u32(1) << u32(k)
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
     }
-    if single && g.readable.len() != 0 {
+    if single && plan.pack == null && g.readable.len() != 0 {
         let a: ?FloatMap = u.float_map(g, ix, l, p.values(back_args), sum)
         if a != null && a.covered(mut u.reach, l.bound) {
             plan.reach = u.reach.done()

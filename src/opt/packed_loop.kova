@@ -32,12 +32,17 @@ struct PackedLoop {
     total: Lane,
     kind: PackOp,
     checked: bool,
-    // A map adds this scalar in place. A reduction adds to the other header parameter.
+    // A map adds the scalar in place. A count compares each item with it.
+    comparison: ?Comparison,
+    negated: bool,
     scalar: ?ValueId,
     literal: ?u64,
 }
 
 fn (a: PackedLoop).vectors() u32 {
+    if a.comparison != null {
+        return 8
+    }
     if a.scalar != null || a.item != a.total {
         return 2
     }
@@ -63,7 +68,13 @@ fn available_before(ix: Index, v: ValueId, pre: BlockId) bool {
     return d == null || ix.dominates(d.block, pre)
 }
 
-fn (u: Unroll).packed_loop(g: Graph, p: Payloads, ix: Index, l: UnrollLoop) ?PackedLoop {
+fn (u: Unroll).packed_loop(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    l: UnrollLoop,
+    entry: []ValueId,
+) ?PackedLoop {
     let head: core::Run<ValueId> = g.basic(l.header).params
     let counter = ValueId{ index: head.start + l.counter }
     if g.readable.len() == 0 || head.count > 2 || !g.is_word(g.lane(counter)) {
@@ -78,7 +89,7 @@ fn (u: Unroll).packed_loop(g: Graph, p: Payloads, ix: Index, l: UnrollLoop) ?Pac
     var check: ?Predicate = null
     for pos, b in u.members {
         let block: Basic = g.basic(b)
-        if b != l.header && block.params.count != 0 {
+        if b != l.header && block.params.count != 0 && (b != l.latch || head.count != 2) {
             return null
         }
         for row in g.inst_rows()[usize(block.insts.start)..<block.insts.end()] {
@@ -103,6 +114,7 @@ fn (u: Unroll).packed_loop(g: Graph, p: Payloads, ix: Index, l: UnrollLoop) ?Pac
                     }
                     sum = op.value
                 }
+                Op.Fconst,
                 Op.Iconst,
                 Op.Compare,
                 Op.Select,
@@ -125,6 +137,21 @@ fn (u: Unroll).packed_loop(g: Graph, p: Payloads, ix: Index, l: UnrollLoop) ?Pac
                 if b == l.latch {
                     if head.count == 2 {
                         sum = p.values(term.args)[usize(1 - l.counter)]
+                        // Forming a select can leave the join passing the total straight on.
+                        if block.params.count != 0 {
+                            if (
+                                block.params.count != 1
+                                || sum != param(g, b, 0)
+                                || ix.preds(b).len() != 1
+                            ) {
+                                return null
+                            }
+                            let jump: Term = g.term_at(ix.preds(b)[0])
+                            match jump {
+                                Term.Jump => sum = p.values(jump.args)[0]
+                                _ => return null
+                            }
+                        }
                     }
                 } else if term.to != u.members[pos + 1] {
                     return null
@@ -153,7 +180,10 @@ fn (u: Unroll).packed_loop(g: Graph, p: Payloads, ix: Index, l: UnrollLoop) ?Pac
     }
     let item: Lane = g.lane(load)
     let total: Lane = g.lane(sum)
-    if !(item.unsigned() || item.is_signed_int()) || !(total.unsigned() || total.is_signed_int()) {
+    if (
+        !(item.unsigned() || item.is_signed_int() || item.is_float())
+        || !(total.unsigned() || total.is_signed_int())
+    ) {
         return null
     }
     // The address must be the counter's own item. Its arithmetic is not enough: a raw pointer's is
@@ -227,18 +257,16 @@ fn (u: Unroll).packed_loop(g: Graph, p: Payloads, ix: Index, l: UnrollLoop) ?Pac
         null => {}
         _ => return null
     }
+    var comparison: ?Comparison = null
+    var negated = false
+    var checked: bool = check != null
     var scalar: ?ValueId = null
     var literal: ?u64 = null
     if head.count == 1 {
         if item != total || (pair[0] != load && pair[1] != load) {
             return null
         }
-        let other: ValueId = pair[usize(pair[0] == load)]
-        literal = ix.constant(g, other)
-        if literal == null && !available_before(ix, other, l.pre) {
-            return null
-        }
-        scalar = other
+        scalar = pair[usize(pair[0] == load)]
     } else {
         let acc = ValueId{ index: head.start + (1 - l.counter) }
         if pair[0] != acc && pair[1] != acc {
@@ -246,30 +274,57 @@ fn (u: Unroll).packed_loop(g: Graph, p: Payloads, ix: Index, l: UnrollLoop) ?Pac
         }
         let x: ValueId = pair[usize(pair[0] == acc)]
         if x != load {
-            if (
-                kind != PackOp.Add
-                || item.fixed_bytes() >= total.fixed_bytes()
-                || (item.is_signed_int() && total.unsigned())
-            ) {
+            if kind != PackOp.Add {
                 return null
             }
-            let maybe: ?Op = ix.op(g, x)
-            if maybe == null {
-                return null
+            let addend: ?Op = ix.op(g, x)
+            let from: ValueId
+            match addend {
+                Op.Convert => from = addend.value
+                Op.NumericConvert => from = addend.value
+                null, _ => return null
             }
-            let extend: Op = maybe
-            match extend {
-                Op.Convert => {
-                    if extend.value != load {
-                        return null
-                    }
+            if from == load {
+                if (
+                    item.fixed_bytes() >= total.fixed_bytes()
+                    || (item.is_signed_int() && total.unsigned())
+                ) {
+                    return null
                 }
-                Op.NumericConvert => {
-                    if extend.value != load {
-                        return null
-                    }
+            } else {
+                let cmp: ?Compared = condition_comparison(g, ix, from)
+                if cmp == null || !cmp.kind.vector().supports_on(item, u.wide_order) {
+                    return null
                 }
-                _ => return null
+                if cmp.pair[0] == load {
+                    comparison = cmp.kind
+                    scalar = cmp.pair[1]
+                } else if cmp.pair[1] == load {
+                    comparison = exchanged(cmp.kind)
+                    scalar = cmp.pair[0]
+                } else {
+                    return null
+                }
+                negated = cmp.negated
+                // From zero, even matching every item cannot exceed the word-sized trip count.
+                if g.is_word(total) && ix.constant(g, entry[usize(1 - l.counter)]) == 0 {
+                    checked = false
+                }
+            }
+        }
+    }
+    if item.is_float() && comparison == null {
+        return null
+    }
+    if scalar != null {
+        let fixed: ?Op = ix.op(g, scalar)
+        match fixed {
+            Op.Iconst => literal = fixed.bits
+            Op.Fconst => literal = fixed.bits
+            null, _ => {
+                if !available_before(ix, scalar, l.pre) {
+                    return null
+                }
             }
         }
     }
@@ -286,7 +341,9 @@ fn (u: Unroll).packed_loop(g: Graph, p: Payloads, ix: Index, l: UnrollLoop) ?Pac
         item: item,
         total: total,
         kind: kind,
-        checked: check != null,
+        checked: checked,
+        comparison: comparison,
+        negated: negated,
         scalar: scalar,
         literal: literal,
     }
@@ -412,9 +469,7 @@ fn (a: PackedLoop).reduce(
         return lane_binary(mut g, lane, Arithmetic.Add, acc, delta)
     }
     // Fold the remaining partials. Integer sums at 64 bits have no wider vector sum.
-    let slot: core::SlotId = g->add_slot(core::SlotRow{ size: 16, alignment: 16, stored: 0, .. })
-    let tmp: core::ValueId = g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
-    g->write_at(tmp, 0, part)
+    let tmp: ValueId = packed_parts(mut g, part)
     var result: ValueId = acc
     for i in 0..<(16 / lane.fixed_bytes()) {
         let x: core::ValueId = g->read_at(lane, tmp, i * lane.fixed_bytes())
@@ -443,6 +498,70 @@ fn (a: PackedLoop).reduce(
     return result
 }
 
+fn packed_parts(g: mut Graph, part: ValueId) ValueId {
+    let slot: core::SlotId = g->add_slot(core::SlotRow{ size: 16, alignment: 16, stored: 0, .. })
+    let tmp: core::ValueId = g->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
+    g->write_at(tmp, 0, part)
+    return tmp
+}
+
+// A mask contributes zero or minus one. Even byte lanes hold the subtotal of eight vectors; Sum
+// widens before adding lanes. Subtract the negative count in the counter's width.
+fn (a: PackedLoop).count_matches(
+    g: mut Graph,
+    ptr: ValueId,
+    acc: ValueId,
+    limit: ValueId,
+    comparison: Comparison,
+    commit: BlockId,
+    rest: BlockId,
+) ValueId {
+    if a.checked {
+        // All prefixes fit if even a block of all matches fits. Otherwise replay from this item.
+        var high: u64 = a.total.mask()
+        if a.total.is_signed_int() {
+            high /= 2
+        }
+        let bound: ValueId = g->emit(
+            a.total,
+            Op.Iconst{ bits: (high -% u64(a.factor())) & a.total.mask() },
+        )
+        let ok: ValueId = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Le, pair: [acc, bound] })
+        g->end(Term.Branch{ cond: ok, yes: commit, no: rest })
+    } else {
+        g->end(Term.Jump{ to: commit, args: core::Run<ValueId>{ .. } })
+    }
+    g->begin(commit)
+    let lane = Lane.Int{ bits: u8(a.item.fixed_bytes() * 8), signed: true }
+    let first: ValueId = g->read_at(Lane.Vec, ptr, 0)
+    var part: ValueId = g->vector_compare(comparison, a.item, first, limit)
+    for k in 1..<a.vectors() {
+        let x: ValueId = g->read_at(Lane.Vec, ptr, k * 16)
+        let mask: ValueId = g->vector_compare(comparison, a.item, x, limit)
+        part = packed_op(mut g, lane, PackOp.Add, part, mask)
+    }
+    let sum: ValueId
+    if lane.fixed_bytes() == 8 {
+        let tmp: ValueId = packed_parts(mut g, part)
+        let x: ValueId = g->read_at(lane, tmp, 0)
+        let y: ValueId = g->read_at(lane, tmp, 8)
+        sum = lane_binary(mut g, lane, Arithmetic.Add, x, y)
+    } else {
+        sum = packed_op(mut g, lane, PackOp.Sum, part, part)
+    }
+    var delta: ValueId = sum
+    if g.lane(sum) != a.total {
+        delta = g->emit(a.total, Op.Convert{ value: sum })
+    }
+    if a.negated {
+        // Complement the count once, not each vector mask.
+        let size: ValueId = g->emit(a.total, Op.Iconst{ bits: u64(a.factor()) })
+        let matches: ValueId = lane_binary(mut g, a.total, Arithmetic.Add, size, delta)
+        return lane_binary(mut g, a.total, Arithmetic.Add, acc, matches)
+    }
+    return lane_binary(mut g, a.total, Arithmetic.Sub, acc, delta)
+}
+
 fn (a: PackedLoop).write(w: mut core::Rewriter, p: mut Payloads, l: UnrollLoop) {
     let rest: core::BlockId = w.g->block([])
     let body: BlockId = w.g->block([])
@@ -462,29 +581,39 @@ fn (a: PackedLoop).write(w: mut core::Rewriter, p: mut Payloads, l: UnrollLoop) 
     let ptr: ValueId = w.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [w.m.value(a.base), offset] })
     var args: [_]core::Id<core::ValueKey> = [ValueId{ index: first }, ValueId{ index: first + 1 }]
     let scalar: ?ValueId = a.scalar
-    let n: usize = 1 + usize(scalar == null)
+    let n: usize = 1 + usize(scalar == null || a.comparison != null)
     if scalar != null {
         let literal: ?u64 = a.literal
         let y: ValueId
         if literal != null {
-            y = w.g->emit(a.item, Op.Iconst{ bits: literal })
+            if a.item.is_float() {
+                y = w.g->emit(a.item, Op.Fconst{ bits: literal })
+            } else {
+                y = w.g->emit(a.item, Op.Iconst{ bits: literal })
+            }
         } else {
             y = w.m.value(scalar)
         }
         let v: ValueId = packed_op(mut w.g, a.item, PackOp.Splat, y, y)
-        let x: core::ValueId = w.g->read_at(Lane.Vec, ptr, 0)
-        let z: core::ValueId = w.g->read_at(Lane.Vec, ptr, 16)
-        let sum: ValueId = packed_op(mut w.g, a.item, PackOp.Add, x, v)
-        let other: ValueId = packed_op(mut w.g, a.item, PackOp.Add, z, v)
-        let low: ValueId = map_flags(mut w.g, a.item, x, v, sum)
-        let high: ValueId = map_flags(mut w.g, a.item, z, v, other)
-        let flags: ValueId = packed_op(mut w.g, a.item, PackOp.BitOr, low, high)
-        let any: ValueId = packed_op(mut w.g, a.item, PackOp.Union, flags, flags)
-        let ok: ValueId = below_bits(mut w.g, a.item, any, a.item.mask() / 2 + 1)
-        w.g->end(Term.Branch{ cond: ok, yes: commit, no: rest })
-        w.g->begin(commit)
-        w.g->write_at(ptr, 0, sum)
-        w.g->write_at(ptr, 16, other)
+        let comparison: ?Comparison = a.comparison
+        if comparison != null {
+            let pos = usize(1 - l.counter)
+            args[pos] = a.count_matches(mut w.g, ptr, args[pos], v, comparison, commit, rest)
+        } else {
+            let x: core::ValueId = w.g->read_at(Lane.Vec, ptr, 0)
+            let z: core::ValueId = w.g->read_at(Lane.Vec, ptr, 16)
+            let sum: ValueId = packed_op(mut w.g, a.item, PackOp.Add, x, v)
+            let other: ValueId = packed_op(mut w.g, a.item, PackOp.Add, z, v)
+            let low: ValueId = map_flags(mut w.g, a.item, x, v, sum)
+            let high: ValueId = map_flags(mut w.g, a.item, z, v, other)
+            let flags: ValueId = packed_op(mut w.g, a.item, PackOp.BitOr, low, high)
+            let any: ValueId = packed_op(mut w.g, a.item, PackOp.Union, flags, flags)
+            let ok: ValueId = below_bits(mut w.g, a.item, any, a.item.mask() / 2 + 1)
+            w.g->end(Term.Branch{ cond: ok, yes: commit, no: rest })
+            w.g->begin(commit)
+            w.g->write_at(ptr, 0, sum)
+            w.g->write_at(ptr, 16, other)
+        }
     } else {
         let pos = usize(1 - l.counter)
         args[pos] = a.reduce(mut w.g, ptr, args[pos], a.factor(), commit, rest)
