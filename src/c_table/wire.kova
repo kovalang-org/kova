@@ -1,7 +1,6 @@
 //! KCR/KCP version 1. Fields are in the order the C reader writes them.
 
 import std
-import std::math
 
 pub enum ReadError implements std::Error, std::Equality {
     BadWire,
@@ -19,6 +18,9 @@ struct Decoder {
     table: Table,
     at: usize,
     end: usize,
+    prefix: String = "",
+    rewritten: List<u8> = List<u8>.new(),
+    copied: usize = 0,
     unsupported: usize = 0,
     jobs: List<TypeJob> = List<TypeJob>.new(),
 }
@@ -30,6 +32,16 @@ pub fn decode(
     bytes: own List<u8>,
     table_len: usize,
 ) Table!ReadError {
+    return try decode_wire(own root, target, own bytes, table_len, "")
+}
+
+fn decode_wire(
+    root: own String,
+    target: Target,
+    bytes: own List<u8>,
+    table_len: usize,
+    prefix: own String,
+) Table!ReadError {
     if bytes.len() > MAX_WIRE || table_len > bytes.len() {
         return ReadError.BadWire
     }
@@ -37,11 +49,19 @@ pub fn decode(
         table: Table{ wire: own bytes, table_len: table_len, root: own root, target_: target, .. },
         at: 0,
         end: table_len,
+        prefix: own prefix,
         ..
     }
     try d->table_rows(target)
     if d.at != d.end {
         return ReadError.BadWire
+    }
+    if d.copied != 0 {
+        // Decode the shorter wire again for its new span offsets.
+        d.rewritten->append(d.table.wire[d.copied..<table_len])
+        let len: usize = d.rewritten.len()
+        d.rewritten->append(d.table.wire[table_len..])
+        return try decode(own d.table.root, target, own d.rewritten, len)
     }
     d.end = d.table.wire.len()
     if d.at != d.end {
@@ -124,6 +144,37 @@ fn (d: mut Decoder)->text() Span!ReadError {
     return try d->take(n)
 }
 
+// Rewrite fresh type spellings before saving so messages and the key see the same bytes.
+fn (d: mut Decoder)->spelling() Span!ReadError {
+    let span: Span = try d->text()
+    if d.prefix.len() == 0 || usize(span.len) <= d.prefix.len() + "(anonymous enum".len() {
+        return span
+    }
+    let text = String.over(d.table.bytes(span))
+    if !text.contains("(anonymous ") {
+        return span
+    }
+    var local: String = text.clone()
+    for tag in ["struct", "union", "enum", "record field"] {
+        let start = "(anonymous ${tag} at "
+        local = local.replace_all("${start}${d.prefix}", "${start}./")
+    }
+    if local != text {
+        d.rewritten->append(d.table.wire[d.copied..<(usize(span.start) - 4)])
+        d.rewritten->append(u32.to_little_endian(u32(local.len())))
+        d.rewritten->append(local)
+        d.copied = d.at
+    }
+    return span
+}
+
+fn (d: mut Decoder)->maybe_spelling() ?Span!ReadError {
+    if try d->flag() {
+        return try d->spelling()
+    }
+    return null
+}
+
 fn (d: mut Decoder)->maybe_text() ?Span!ReadError {
     if try d->flag() {
         return try d->text()
@@ -133,23 +184,27 @@ fn (d: mut Decoder)->maybe_text() ?Span!ReadError {
 
 fn (d: mut Decoder)->texts() List<Span>!ReadError {
     let n: usize = try d->count(4)
-    return try d->read_texts(n)
+    return try d->read_texts(n, false)
 }
 
 // Consumers index these runs by parameter position, not by their wire counts.
-fn (d: mut Decoder)->parameter_texts(params: TypeRun) List<Span>!ReadError {
+fn (d: mut Decoder)->parameter_texts(params: TypeRun, types: bool) List<Span>!ReadError {
     let n: usize = try d->count(4)
     if n != params.len {
         return ReadError.BadWire
     }
-    return try d->read_texts(n)
+    return try d->read_texts(n, types)
 }
 
-fn (d: mut Decoder)->read_texts(n: usize) List<Span>!ReadError {
+fn (d: mut Decoder)->read_texts(n: usize, types: bool) List<Span>!ReadError {
     var out = List<Span>.new()
     out->reserve(n)
     for _ in 0..<n {
-        out->push(try d->text())
+        if types {
+            out->push(try d->spelling())
+        } else {
+            out->push(try d->text())
+        }
     }
     return out
 }
@@ -216,22 +271,6 @@ fn (d: mut Decoder)->table_rows(target: Target) !ReadError {
     }
 }
 
-fn bytes_order(a: []u8, b: []u8) i32 {
-    let n: usize = math::min(a.len(), b.len())
-    for i in 0..<n {
-        if a[i] != b[i] {
-            return i32(a[i]) - i32(b[i])
-        }
-    }
-    if a.len() < b.len() {
-        return -1
-    }
-    if a.len() > b.len() {
-        return 1
-    }
-    return 0
-}
-
 fn (d: mut Decoder)->named_rows<T>(read: fn(mut Decoder) T!ReadError) List<Named<T>>!ReadError {
     let n: usize = try d->count(5)
     var keys = List<Span>.new()
@@ -257,10 +296,10 @@ fn (table: Table).unique_names(names: []Span) !ReadError {
     }
     var sorted = List<Span>.from(names)
     sorted->sort_by(fn(a: Span, b: Span) bool {
-        return bytes_order(table.bytes(a), table.bytes(b)) < 0
+        return String.over(table.bytes(a)) < String.over(table.bytes(b))
     })
     for i in 1..<sorted.len() {
-        if bytes_order(table.bytes(sorted[i - 1]), table.bytes(sorted[i])) == 0 {
+        if table.bytes(sorted[i - 1]) == table.bytes(sorted[i]) {
             return ReadError.BadWire
         }
     }
@@ -334,7 +373,7 @@ fn (d: mut Decoder)->type_tree(depth: usize) TypeId!ReadError {
                 let id: TypeId = job.id
                 let child: TypeId = job.child
                 let const_: bool = try d->flag()
-                let to_c: Span = try d->text()
+                let to_c: Span = try d->spelling()
                 d.table.types[usize(id.index)] = Ctype.Pointer{
                     to: child,
                     const_: const_,
@@ -418,7 +457,7 @@ fn (d: mut Decoder)->type_node(id: TypeId, depth: usize) !ReadError {
         }
         8 => {
             d.unsupported += 1
-            value = Ctype.Unsupported{ spelling: try d->text() }
+            value = Ctype.Unsupported{ spelling: try d->spelling() }
         }
         _ => return ReadError.BadWire
     }
@@ -466,12 +505,12 @@ fn (d: mut Decoder)->signature_tail(
         supported: d.unsupported == start.unsupported,
         params: params,
         result: result,
-        c_params: try d->parameter_texts(params),
-        c_result: try d->text(),
-        names: try d->parameter_texts(params),
+        c_params: try d->parameter_texts(params, true),
+        c_result: try d->spelling(),
+        names: try d->parameter_texts(params, false),
         variadic: try d->flag(),
-        spelling: try d->text(),
-        declarator: try d->text(),
+        spelling: try d->spelling(),
+        declarator: try d->spelling(),
         convention: try d->flag(),
         primitive_abi: try d->flag(),
     }
@@ -484,13 +523,13 @@ fn (d: mut Decoder)->signature_tail(
 fn (d: mut Decoder)->read_function() Function!ReadError {
     let params: TypeRun = try d->type_params(2)
     let result: TypeId = try d->type_tree(1)
-    let c_params: List<Span> = try d->parameter_texts(params)
-    let c_result: Span = try d->text()
+    let c_params: List<Span> = try d->parameter_texts(params, true)
+    let c_result: Span = try d->spelling()
     let variadic: bool = try d->flag()
     let old_style: bool = try d->flag()
     let defined: bool = try d->flag()
     let symbol: Span = try d->text()
-    let c_type: Span = try d->text()
+    let c_type: Span = try d->spelling()
     let start: SignatureStart = d.signature_start()
     let sig_params: TypeRun = try d->type_params(4)
     let sig_result: TypeId = try d->type_tree(3)
@@ -511,7 +550,7 @@ fn (d: mut Decoder)->read_function() Function!ReadError {
 }
 
 fn (d: mut Decoder)->read_typedef() Typedef!ReadError {
-    return Typedef{ type_: try d->type_tree(1), c_type: try d->text(), at: try d->location() }
+    return Typedef{ type_: try d->type_tree(1), c_type: try d->spelling(), at: try d->location() }
 }
 
 fn (d: mut Decoder)->read_enum() EnumDecl!ReadError {
@@ -536,7 +575,7 @@ fn (d: mut Decoder)->read_record() Record!ReadError {
         natural_alignment: natural_alignment,
         fields: own fields,
         at: try d->location(),
-        c_type: try d->maybe_text(),
+        c_type: try d->maybe_spelling(),
     }
 }
 
@@ -558,7 +597,7 @@ fn (d: mut Decoder)->field() Field!ReadError {
         size: try d->qword(),
         alignment: try d->qword(),
         volatile_: try d->flag(),
-        c_type: try d->text(),
+        c_type: try d->spelling(),
         plain: try d->maybe_text(),
     }
 }
@@ -583,7 +622,7 @@ fn (d: mut Decoder)->read_constant() Constant!ReadError {
         at: at,
         kind: kind,
         type_: try d->type_tree(1),
-        c_type: try d->text(),
+        c_type: try d->spelling(),
     }
 }
 
@@ -592,7 +631,7 @@ fn (d: mut Decoder)->read_macro() Macro!ReadError {
         function_like: try d->flag(),
         params: try d->texts(),
         why: try d->maybe_text(),
-        c_type: try d->maybe_text(),
+        c_type: try d->maybe_spelling(),
         path: try d->texts(),
         at: try d->location(),
     }
@@ -600,7 +639,7 @@ fn (d: mut Decoder)->read_macro() Macro!ReadError {
 
 fn (d: mut Decoder)->read_global() Global!ReadError {
     return Global{
-        c_type: try d->text(),
+        c_type: try d->spelling(),
         fixed: try d->maybe_text(),
         at: try d->location(),
         symbol: try d->maybe_text(),

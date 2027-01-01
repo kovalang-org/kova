@@ -1309,3 +1309,101 @@ test "macOS headers see the first Apple Silicon CPU even on another host" {
     testing::expect(t.errors().len() == 0)
     t.expect_int("WIDTH", 8, 0)
 }
+
+test "only a type spelling moves with its header, not a string or a requested alias" {
+    let text = r"""
+        typedef struct { int value; } Pair;
+        #define Alias Pair
+        #define LABEL "(anonymous struct at /first/c.h:1:9)"
+        """
+    var request = Request{
+        target: darwin(),
+        path: "/first/c.h",
+        text: List<u8>.from(text),
+        names: List<String>.from(["LABEL"]),
+        ..
+    }
+    let first: Table = try request.read()
+    request.path = "/elsewhere/c.h"
+    let moved: Table = try request.read()
+    testing::expect(first.errors().len() == 0 && moved.errors().len() == 0)
+    testing::expect(first.table_bytes() == moved.table_bytes())
+    first.expect_text(
+        first.named(first.typedefs(), "Pair").c_type,
+        "struct (anonymous struct at ./c.h:1:9)",
+    )
+    let label: Value = first.named(first.constants(), "LABEL").value
+    match label {
+        Value.String => first.expect_text(label.bytes, "(anonymous struct at /first/c.h:1:9)")
+        _ => panic("missing string")
+    }
+    request.names->push("Alias")
+    let more: Table = try request.read()
+    testing::expect(more.errors().len() == 0 && more.typedefs().len() > moved.typedefs().len())
+    testing::expect(more.table_bytes() != moved.table_bytes())
+}
+
+test "anonymous types from nested macros keep the directory at equal line and column" (
+    io: std::Io,
+) {
+    let root: String = try fs::mkdtemp(io)
+    for name in ["one", "two"] {
+        try fs::mkdir("${root}/${name}", io)
+        var file = try fs::FileWriter.open("${root}/${name}/type.h", fs::IfExists.Truncate, io)
+        try file->write("#define ${name}(t) struct { t value; }\n", io)
+    }
+    let table: Table = try Request{
+        target: fixture_target(),
+        path: "${root}/c.h",
+        text: List<u8>.from(r"""
+            #include "one/type.h"
+            #include "two/type.h"
+            #define MAKE(name) name(int)
+            typedef MAKE(one) A;
+            typedef MAKE(two) B;
+            """),
+        trace: true,
+        ..
+    }.read()
+    try fs::remove_tree(root, io)
+    testing::expect(table.errors().len() == 0)
+    table.expect_text(
+        table.named(table.typedefs(), "A").c_type,
+        "struct (anonymous struct at ./one/type.h:1:16)",
+    )
+    table.expect_text(
+        table.named(table.typedefs(), "B").c_type,
+        "struct (anonymous struct at ./two/type.h:1:16)",
+    )
+}
+
+test "a header path used as data still changes the declaration bytes" {
+    var request = Request{ target: fixture_target(), path: "/a/c.h", text: List<u8>.from(r"""
+        #define HERE __FILE__
+        enum { WIDTH = sizeof(HERE) };
+        typedef struct { int value; } Pair;
+        """), .. }
+    let first: Table = try request.read()
+    request.path = "/longer/c.h"
+    let moved: Table = try request.read()
+    first.expect_int("WIDTH", 7, 0)
+    moved.expect_int("WIDTH", 12, 0)
+    testing::expect(first.table_bytes() != moved.table_bytes())
+}
+
+test "the same anonymous macro location does not hide a changed field type" {
+    let text = r"""
+        #define INNER(t) struct { t value; }
+        #define OUTER(t) INNER(t)
+        typedef OUTER(int) Item;
+        """
+    var request = Request{ target: fixture_target(), path: "/a/c.h", text: List<u8>.from(text), .. }
+    let first: Table = try request.read()
+    request.text = List<u8>.from(text.replace_all("int", "long"))
+    let other: Table = try request.read()
+    let spelling = String.over(first.bytes(first.named(first.typedefs(), "Item").c_type))
+    other.expect_text(other.named(other.typedefs(), "Item").c_type, spelling)
+    testing::expect(first.named(first.records(), "Item").size == 4)
+    testing::expect(other.named(other.records(), "Item").size == 8)
+    testing::expect(first.table_bytes() != other.table_bytes())
+}
