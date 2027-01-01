@@ -30,19 +30,67 @@ pub fn (p: mut Parser)->parse_unary() ast::ExprRef!Error {
 
 pub fn (p: mut Parser)->unary_operand() ast::ExprRef!Error {
     let t: Token = p->peek()
-    let next: Token = p->peek_next()
-    if t.tag == Tag.Less && next.tag == Tag.Minus && next.start == t.end {
-        p->advance()
-        p->advance()
-        let from: ast::ExprRef = try p->parse_unary()
-        let fix: String = "write `${p.source(from)}.receive(io)`, where `${p.source(from)}` is a `std::Receiver`, as the `receiver` of a `std::Channel`"
-        p->report(
-            t.start,
-            "channel-arrow",
-            "there is no `<-`: a value is received with `receive(io)` on a channel's receiver, which gives null once every sender is gone",
-            fix,
-        )
-        return p->new_expr(t.start, p.arena.expr(from).end, ast::ExprKind.Bad)
+    if t.tag == Tag.Ident {
+        match p.text(t) {
+            "await" => {
+                let next: Token = p->peek_next()
+                if next.tag == Tag.Ident || next.tag == Tag.KwTry {
+                    p->advance()
+                    let operand: ast::ExprRef = try p->parse_unary()
+                    p->no_await(t.start, operand, [t.start, p.arena.expr(operand).start])
+                    return operand
+                }
+            }
+            "async" => {
+                let next: Token = p->peek_next()
+                if next.tag == Tag.KwFn {
+                    p->async_prefix()
+                    return try p->parse_unary()
+                }
+                if (
+                    !p.in_header
+                    && (
+                        next.tag == Tag.Lbrace
+                        || (p.is_word(next, "move") && p.peek_at(2).tag == Tag.Lbrace)
+                    )
+                ) {
+                    return try p->async_block()
+                }
+            }
+            "not" => {
+                let next: Token = p->peek_next()
+                // In a generated wrapper `not` names the function being called.
+                if !p.src.generated && starts_operand(next) {
+                    p->report_piece(
+                        t.start,
+                        "word-operator",
+                        "`not` is not an operator",
+                        "write `!`",
+                        [t.start, next.start],
+                        "!",
+                    )
+                    return try p->parse_not(t)
+                }
+            }
+            _ => {}
+        }
+        return try p->primary_operand()
+    }
+    if t.tag == Tag.Less {
+        let next: Token = p->peek_next()
+        if next.tag == Tag.Minus && next.start == t.end {
+            p->advance()
+            p->advance()
+            let from: ast::ExprRef = try p->parse_unary()
+            let fix: String = "write `${p.source(from)}.receive(io)`, where `${p.source(from)}` is a `std::Receiver`, as the `receiver` of a `std::Channel`"
+            p->report(
+                t.start,
+                "channel-arrow",
+                "there is no `<-`: a value is received with `receive(io)` on a channel's receiver, which gives null once every sender is gone",
+                fix,
+            )
+            return p->new_expr(t.start, p.arena.expr(from).end, ast::ExprKind.Bad)
+        }
     }
     if t.tag == Tag.PlusPlus || t.tag == Tag.MinusMinus {
         p->advance()
@@ -55,23 +103,6 @@ pub fn (p: mut Parser)->unary_operand() ast::ExprRef!Error {
         let operand: ast::ExprRef = try p->parse_unary()
         // Keep negation's temporaries off the recursive operand frame in development builds.
         return p->finish_negation(t, operand)
-    }
-    if p.is_word(t, "await") && (next.tag == Tag.Ident || next.tag == Tag.KwTry) {
-        p->advance()
-        let operand: ast::ExprRef = try p->parse_unary()
-        p->no_await(t.start, operand, [t.start, p.arena.expr(operand).start])
-        return operand
-    }
-    if p.is_word(t, "async") && next.tag == Tag.KwFn {
-        p->async_prefix()
-        return try p->parse_unary()
-    }
-    if (
-        p.is_word(t, "async")
-        && !p.in_header
-        && (next.tag == Tag.Lbrace || (p.is_word(next, "move") && p.peek_at(2).tag == Tag.Lbrace))
-    ) {
-        return try p->async_block()
     }
     if p.is_keyword(t, "spawn") {
         return try p->parse_spawn()
@@ -141,33 +172,29 @@ pub fn (p: mut Parser)->unary_operand() ast::ExprRef!Error {
             ast::ExprKind.Unary{ op: ast::UnaryOp.Deref, op_start: t.start, operand: once },
         )
     }
-    // In a generated wrapper `not` names the function being called.
-    let word_not: bool = p.is_word(t, "not") && !p.src.generated && starts_operand(next)
-    if word_not {
-        p->report_piece(
-            t.start,
-            "word-operator",
-            "`not` is not an operator",
-            "write `!`",
-            [t.start, next.start],
-            "!",
-        )
+    if t.tag == Tag.Bang || t.tag == Tag.Tilde {
+        return try p->parse_not(t)
     }
-    if t.tag == Tag.Bang || word_not || t.tag == Tag.Tilde {
-        p->advance()
-        let operand: ast::ExprRef = try p->parse_unary()
-        let op: ast::UnaryOp
-        if t.tag == Tag.Tilde {
-            op = ast::UnaryOp.BitNot
-        } else {
-            op = ast::UnaryOp.Not
-        }
-        return p->new_expr(
-            t.start,
-            p.arena.expr(operand).end,
-            ast::ExprKind.Unary{ op: op, op_start: t.start, operand: operand },
-        )
+    return try p->primary_operand()
+}
+
+fn (p: mut Parser)->parse_not(t: Token) ast::ExprRef!Error {
+    p->advance()
+    let operand: ast::ExprRef = try p->parse_unary()
+    let op: ast::UnaryOp
+    if t.tag == Tag.Tilde {
+        op = ast::UnaryOp.BitNot
+    } else {
+        op = ast::UnaryOp.Not
     }
+    return p->new_expr(
+        t.start,
+        p.arena.expr(operand).end,
+        ast::ExprKind.Unary{ op: op, op_start: t.start, operand: operand },
+    )
+}
+
+fn (p: mut Parser)->primary_operand() ast::ExprRef!Error {
     let primary: ast::ExprRef = try p->parse_primary()
     var e: ast::ExprRef = primary
     if !is_choice(primary, p.arena) {

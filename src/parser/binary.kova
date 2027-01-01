@@ -902,84 +902,91 @@ fn is_and(e: ast::ExprRef, arena: ast::Arena) bool {
     return binary_op(e, arena) == BinOp.And
 }
 
+fn strength(group: ast::Group) u8 {
+    match group {
+        ast::Group.Default => return 0
+        ast::Group.Or => return 1
+        ast::Group.And => return 2
+        ast::Group.Comparison => return 3
+        ast::Group.Bitwise => return 4
+        ast::Group.Additive => return 5
+        ast::Group.Multiplicative => return 6
+    }
+}
+
 fn (p: mut Parser)->parse_or() ast::ExprRef!Error {
-    var lhs: ast::ExprRef = try p->parse_and()
+    return try p->infix(0)
+}
+
+// Consume only operators tighter than the one to the left. A boundary ends all remaining levels at
+// once; recursion is bounded by the number of precedence groups.
+fn (p: mut Parser)->infix(left: u8) ast::ExprRef!Error {
+    var lhs: ast::ExprRef = try p->parse_unary()
+    // A tighter operator left by recovery belongs to neither this level nor its callers. For
+    // example, the `==` in `ready && to <- 1 == 2` must stay outside the expression.
+    var ceiling: u8 = strength(ast::Group.Multiplicative)
     for {
         let t: Token = p->peek()
-        let token: ?BinOp = BinOp.from_token(ast::Group.Or, t.tag)
         let op: BinOp
-        if token != null {
-            op = token
-        } else {
-            if !p.is_word(t, "or") {
-                break
-            }
-            p->report_edit(
-                t.start,
-                "word-operator",
-                "`or` is not an operator",
-                [t.start, t.end],
-                BinOp.Or.symbol(),
-                "",
-            )
+        if p->at_pair(t, Tag.Greater) {
+            op = BinOp.Shr
+        } else if p.is_word(t, "or") {
             op = BinOp.Or
-        }
-        p->advance()
-        let rhs: ast::ExprRef = try p->parse_and()
-        let l: bool = is_and(lhs, p.arena)
-        let r: bool = is_and(rhs, p.arena)
-        if l || r {
-            let code: String = "${p.grouped(lhs, l)} || ${p.grouped(rhs, r)}"
-            p->report_edit(
-                t.start,
-                "mixed-and-or",
-                "`&&` beside `||` needs parentheses",
-                [p.arena.expr(lhs).start, p.arena.expr(rhs).end],
-                code,
-                "",
-            )
-        }
-        lhs = p->binary(op, t, lhs, rhs)
-    }
-    return lhs
-}
-
-fn (p: mut Parser)->parse_and() ast::ExprRef!Error {
-    var lhs: ast::ExprRef = try p->parse_comparison()
-    for {
-        let t: Token = p->peek()
-        let token: ?BinOp = BinOp.from_token(ast::Group.And, t.tag)
-        let op: BinOp
-        if token != null {
-            op = token
+        } else if p.is_word(t, "and") {
+            op = BinOp.And
         } else {
-            if !p.is_word(t, "and") {
-                break
+            let token: ?BinOp = BinOp.from_token(null, t.tag)
+            if token == null {
+                return lhs
             }
+            op = token
+        }
+        let group: ast::Group = op.group()
+        let level: u8 = strength(group)
+        if level <= left || level > ceiling || (op == BinOp.BitOr && p.in_pattern) {
+            return lhs
+        }
+        if group == ast::Group.Comparison {
+            lhs = try p->comparison_rhs(lhs, t, op)
+            ceiling = strength(ast::Group.And)
+            continue
+        }
+        ceiling = level
+        if t.tag == Tag.Ident {
             p->report_edit(
                 t.start,
                 "word-operator",
-                "`and` is not an operator",
+                "`${p.text(t)}` is not an operator",
                 [t.start, t.end],
-                BinOp.And.symbol(),
+                op.symbol(),
                 "",
             )
-            op = BinOp.And
         }
         p->advance()
-        let rhs: ast::ExprRef = try p->parse_comparison()
+        if op == BinOp.Shr {
+            p->advance()
+        }
+        let rhs: ast::ExprRef = try p->infix(level)
+        if op == BinOp.Or {
+            let l: bool = is_and(lhs, p.arena)
+            let r: bool = is_and(rhs, p.arena)
+            if l || r {
+                let code: String = "${p.grouped(lhs, l)} || ${p.grouped(rhs, r)}"
+                p->report_edit(
+                    t.start,
+                    "mixed-and-or",
+                    "`&&` beside `||` needs parentheses",
+                    [p.arena.expr(lhs).start, p.arena.expr(rhs).end],
+                    code,
+                    "",
+                )
+            }
+        }
         lhs = p->binary(op, t, lhs, rhs)
     }
-    return lhs
 }
 
-fn (p: mut Parser)->parse_comparison() ast::ExprRef!Error {
-    let lhs: ast::ExprRef = try p->parse_bitwise()
-    let op_tok: Token = p->peek()
-    let op: ?BinOp = BinOp.from_token(ast::Group.Comparison, op_tok.tag)
-    if op == null {
-        return lhs
-    }
+fn (p: mut Parser)->comparison_rhs(lhs: ast::ExprRef, op_tok: Token, op: BinOp) ast::ExprRef!Error {
     p->advance()
     let after: Token = p->peek()
     if (op == BinOp.Eq || op == BinOp.Ne) && after.tag == Tag.Equal && after.start == op_tok.end {
@@ -996,7 +1003,7 @@ fn (p: mut Parser)->parse_comparison() ast::ExprRef!Error {
     }
     if op_tok.tag == Tag.Less && after.tag == Tag.Minus && after.start == op_tok.end {
         p->advance()
-        let value: ast::ExprRef = try p->parse_bitwise()
+        let value: ast::ExprRef = try p->infix(strength(ast::Group.Comparison))
         let fix: String = "write `if ${p.source(lhs)}.send(${p.source(value)}, io).error != null { … }`, where `${p.source(lhs)}` is a `std::Sender`, as the `sender` of a `std::Channel`, and the block handles a channel no task receives from"
         p->report(
             op_tok.start,
@@ -1006,7 +1013,7 @@ fn (p: mut Parser)->parse_comparison() ast::ExprRef!Error {
         )
         return p->new_expr(p.arena.expr(lhs).start, p.arena.expr(value).end, ast::ExprKind.Bad)
     }
-    let rhs: ast::ExprRef = try p->parse_bitwise()
+    let rhs: ast::ExprRef = try p->infix(strength(ast::Group.Comparison))
     let second: Token = p->peek()
     if BinOp.from_token(ast::Group.Comparison, second.tag) == null {
         return p->binary(op, op_tok, lhs, rhs)
@@ -1019,67 +1026,13 @@ fn (p: mut Parser)->parse_comparison() ast::ExprRef!Error {
             break
         }
         p->advance()
-        let next: ast::ExprRef = try p->parse_bitwise()
+        let next: ast::ExprRef = try p->infix(strength(ast::Group.Comparison))
         fix->append(" && ${p.source(prev)} ${next_op.symbol()} ${p.source(next)}")
         prev = next
     }
     let span: [2]u32 = [p.arena.expr(lhs).start, p.arena.expr(prev).end]
     p->report_edit(second.start, "chained-comparison", "comparisons don't chain", span, fix, "")
     return p->new_expr(span[0], span[1], ast::ExprKind.Bad)
-}
-
-fn (p: mut Parser)->parse_bitwise() ast::ExprRef!Error {
-    var lhs: ast::ExprRef = try p->parse_additive()
-    for {
-        let t: Token = p->peek()
-        let token: ?BinOp = BinOp.from_token(ast::Group.Bitwise, t.tag)
-        let op: BinOp
-        if token != null {
-            op = token
-        } else if p->at_pair(t, Tag.Greater) {
-            op = BinOp.Shr
-        } else {
-            break
-        }
-        if op == BinOp.BitOr && p.in_pattern {
-            break
-        }
-        p->advance()
-        if op == BinOp.Shr {
-            p->advance()
-        }
-        let rhs: ast::ExprRef = try p->parse_additive()
-        lhs = p->binary(op, t, lhs, rhs)
-    }
-    return lhs
-}
-
-fn (p: mut Parser)->parse_additive() ast::ExprRef!Error {
-    var lhs: ast::ExprRef = try p->parse_multiplicative()
-    for {
-        let t: Token = p->peek()
-        let op: ?BinOp = BinOp.from_token(ast::Group.Additive, t.tag)
-        if op == null {
-            return lhs
-        }
-        p->advance()
-        let rhs: ast::ExprRef = try p->parse_multiplicative()
-        lhs = p->binary(op, t, lhs, rhs)
-    }
-}
-
-fn (p: mut Parser)->parse_multiplicative() ast::ExprRef!Error {
-    var lhs: ast::ExprRef = try p->parse_unary()
-    for {
-        let t: Token = p->peek()
-        let op: ?BinOp = BinOp.from_token(ast::Group.Multiplicative, t.tag)
-        if op == null {
-            return lhs
-        }
-        p->advance()
-        let rhs: ast::ExprRef = try p->parse_unary()
-        lhs = p->binary(op, t, lhs, rhs)
-    }
 }
 
 // Tokens that can get the line-continuation hint in place of an operand.
