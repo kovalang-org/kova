@@ -235,6 +235,8 @@ bool kovac_host_is_dir_at(int32_t fd, const char *name);
 // Moves the entry over `target`, or gives the file that second name, which must be free: errno, ETXTBSY where Windows
 // lets nobody replace it while it runs or is open.
 int32_t kovac_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link);
+// Swap two entries in one directory: 0, errno or -1 if exchange is unavailable.
+int32_t kovac_host_exchange_at(int32_t dir, const char *name, const char *target);
 // Removes a file or link, or an empty directory (`dir`): errno.
 int32_t kovac_host_unlink_at(int32_t fd, const char *name, bool dir);
 // Removes what the directory holds, as far as it can.

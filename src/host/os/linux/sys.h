@@ -54,6 +54,11 @@ void kovac_host_borrow(int32_t fd, size_t start, size_t end, kovac_store_reader 
     munmap(base, end);
 }
 
+int32_t kovac_host_exchange_at(int32_t dir, const char *name, const char *target) {
+    if (syscall(SYS_renameat2, dir, name, dir, target, RENAME_EXCHANGE) == 0) return 0;
+    return errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP ? -1 : errno;
+}
+
 int32_t kovac_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link) {
     int rc = link ? linkat(from, name, to, target, 0) : renameat(from, name, to, target);
     return rc == 0 ? 0 : errno;

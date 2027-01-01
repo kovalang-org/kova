@@ -19,6 +19,11 @@ static bool kovac_host_xcframework(int dir, const char *name) {
     return bundle;
 }
 
+int32_t kovac_host_exchange_at(int32_t dir, const char *name, const char *target) {
+    if (renameatx_np(dir, name, dir, target, RENAME_SWAP) == 0) return 0;
+    return errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP ? -1 : errno;
+}
+
 int32_t kovac_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link) {
     int rc = link ? linkat(from, name, to, target, 0) : renameat(from, name, to, target);
     // A completed XCFramework replaces a nonempty bundle in one operation. The previous

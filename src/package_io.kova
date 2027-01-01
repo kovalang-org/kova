@@ -865,7 +865,10 @@ fn stage_and_replace_sources(
         if resolved == null {
             return rewrite_failure(dir, change, original, host::Cause.FileNotFound, io)
         }
-        let temporary: String = package::join(path::dirname(resolved), output_nonce(io))
+        let temporary: String = package::join(
+            path::dirname(resolved),
+            "kova-rewrite-${output_nonce(io)}",
+        )
         let created: host::RewriteFile!host::SystemError = host::RewriteFile.create(
             resolved,
             temporary,
@@ -899,14 +902,60 @@ fn stage_and_replace_sources(
         let doing = host::Doing.WriteSource{ file: change.name.clone(), dir: folder.clone() }
         hold try parent.open_lock(doing, io) {
             if try file.needs_write(dir, changes, io) {
-                let moved: !std::IoError = fs::rename(file.temporary, file.target_path, io)
-                if moved.error != null {
-                    return host::FileFailure.at(doing, moved.error)
-                }
-                file.temporary = ""
+                try file->publish(parent, changes, doing, io)
             }
         }
     }
+}
+
+fn (file: mut StagedRewrite)->publish(
+    parent: host::WrittenDir,
+    changes: []SourceRewrite,
+    doing: host::Doing,
+    io: std::Io,
+) !host::FileFailure {
+    // Editors needn't take our lock. Inspect the file actually displaced, not just the one we saw
+    // before renaming. Only a known version is safe to leave for stage cleanup.
+    let stage: String = path::basename(file.temporary)
+    let name: String = path::basename(file.target_path)
+    let swapped: bool!host::SystemError = parent.exchange(stage, name)
+    if swapped.error != null {
+        return host::FileFailure{ doing: doing.clone(), cause: host::Cause.system(swapped.error) }
+    }
+    if !swapped {
+        let moved: !std::IoError = fs::rename(file.temporary, file.target_path, io)
+        if moved.error != null {
+            return host::FileFailure.at(doing, moved.error)
+        }
+        file.temporary = ""
+        return
+    }
+    let text: String = changes[file.last].text
+    let old: ?String = rewrite_contents(file.temporary, io)
+    if old == changes[file.first].before || old == text {
+        return
+    }
+    // A second save can race the rollback too. Keep any unrecognised version beside the file.
+    if rewrite_contents(file.target_path, io) == text {
+        let restored: bool!host::SystemError = parent.exchange(stage, name)
+        if restored.error == null && restored && rewrite_contents(file.temporary, io) == text {
+            return host::FileFailure{ doing: doing.clone(), cause: host::Cause.SourceChanged }
+        }
+    }
+    file.temporary = ""
+    return host::FileFailure{ doing: doing.clone(), cause: host::Cause.SourceChanged }
+}
+
+fn rewrite_contents(file: String, io: std::Io) ?String {
+    let info: ?fs::Stat!std::IoError = fs::lstat(file, io)
+    if info.error != null || info == null || info.kind != fs::Kind.File {
+        return null
+    }
+    let text: String!std::IoError = package::read_file(file, io)
+    if text.error != null {
+        return null
+    }
+    return text
 }
 
 // Stop between files during staging, conflict checks and publication.

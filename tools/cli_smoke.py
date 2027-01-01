@@ -491,7 +491,7 @@ def tidy_programs(kova, work, env):
             try:
                 deadline = time.monotonic() + 10
                 while child.poll() is None and time.monotonic() < deadline:
-                    if any(re.fullmatch('[0-9a-f]{16}', f.name) for f in main.parent.iterdir()):
+                    if any(re.fullmatch('kova-rewrite-[0-9a-f]{16}', f.name) for f in main.parent.iterdir()):
                         break
                     time.sleep(.01)
                 else:

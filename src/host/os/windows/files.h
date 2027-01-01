@@ -163,6 +163,13 @@ static bool kovac_host_held(int32_t dir, const char *name) {
     return (uint32_t)s == 0xc0000043; // `STATUS_SHARING_VIOLATION`
 }
 
+int32_t kovac_host_exchange_at(int32_t dir, const char *name, const char *target) {
+    (void)dir;
+    (void)name;
+    (void)target;
+    return -1;
+}
+
 // As long as a scanner may have a new file.
 #define KOVA_HOST_PATIENCE 1000
 
