@@ -554,8 +554,12 @@ fn (s: mut Simplify)->still_referenced(g: Graph, b: BlockId) bool {
     return s.check_refs[usize(b.index)] != 0
 }
 
-// The only path from a fatal check to a different terminator. Verify the actual replacement before
-// forwarding can consume it.
+// Replay before relying on the edit, including when rewriting a protected use before its guard.
+fn proven(g: Graph, p: Payloads, ix: Index, b: BlockId, proof: CheckWitness, memory: ?Memory) bool {
+    let jump = Term.Jump{ to: checked_next(g, b), args: NO_ARGS }
+    return g.valid_check_edit(p, ix, b, jump, proof, memory)
+}
+
 fn (s: mut Simplify)->discharge(g: Graph, p: Payloads, ix: Index, b: BlockId, old: Term) Term {
     let success: BlockId
     let pred: Predicate
@@ -566,38 +570,30 @@ fn (s: mut Simplify)->discharge(g: Graph, p: Payloads, ix: Index, b: BlockId, ol
         }
         _ => return old
     }
-    var placed: ?CheckWitness = s.places.proof(b)
-    if placed == null {
-        match pred {
-            Predicate.Slice => placed = s->slice_proof(g, p, ix, b, pred.bounds)
-            _ => {}
-        }
-    }
-    var fits = false
     match pred {
-        Predicate.Fits, Predicate.Conversion => fits = true
-        _ => {}
-    }
-    if placed == null && (!fits || !s->safe_fits_at(g, p, ix, b)) {
-        return old
+        Predicate.Index => {
+            if s.places.dropped.len() == 0 || !s.places.dropped[usize(b.index)] {
+                return old
+            }
+        }
+        Predicate.Slice => {
+            let proof: ?CheckWitness = s->slice_proof(g, p, ix, b, pred.bounds)
+            if proof == null || !proven(g, p, ix, b, proof, s.places.memory) {
+                return old
+            }
+        }
+        Predicate.Fits, Predicate.Conversion => {
+            if !s->safe_fits_at(g, p, ix, b) {
+                return old
+            }
+        }
+        _ => return old
     }
     if s->still_referenced(g, b) {
         return old
     }
-    let proof: CheckWitness
-    if placed != null {
-        proof = placed
-    } else if s.repeats.len() != 0 && s.repeats[usize(b.index)].index != UNSET {
-        proof = CheckWitness.Repeated{ at: s.repeats[usize(b.index)] }
-    } else if s.far_fits.len() != 0 && s.far_fits[usize(b.index)].index != UNSET {
-        proof = CheckWitness.Interval{ edges: core::Edges.one(s.far_fits[usize(b.index)]) }
-    } else {
-        proof = CheckWitness.Interval{ edges: core::Facts.at(g, p, ix, b).edges() }
-    }
-    let next = Term.Jump{ to: success, args: NO_ARGS }
-    g.check_edit(p, ix, b, next, proof, s.places.memory)
     s.counts.resolved += 1
-    return next
+    return Term.Jump{ to: success, args: NO_ARGS }
 }
 
 // A slice whose bounds its operands or one test prove, in a body whose index checks can go too.

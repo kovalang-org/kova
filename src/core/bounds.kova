@@ -380,6 +380,7 @@ pub struct Test implements std::Equality {
     pub value: ValueId = ValueId{ index: 0 },
     pub bound: ValueId = ValueId{ index: 0 },
     pub strict: bool = false,
+    // ENTRY has no incoming edge. It marks a select arm, not a test on a path.
     pub side: BlockId = ENTRY,
 }
 
@@ -412,6 +413,8 @@ pub struct Facts {
     pub len: usize = 0,
     // Whether a parameter's range may be read from the values passed to it: not again for those.
     joins: bool = true,
+    // Release queries and their replay use select premises and signed quotient bounds.
+    refine: bool = false,
 }
 
 pub fn Facts.new() Facts {
@@ -451,57 +454,69 @@ pub fn Facts.taken(g: Graph, p: Payloads, ix: Index, child: BlockId) ?Test {
             if term.yes == term.no {
                 return null
             }
-            let cond: ?Op = ix.op(g, term.cond)
-            match cond {
-                Op.Compare => {
-                    let ty: Lane = g.lane(cond.pair[0])
-                    if !ty.unsigned() && !ty.is_signed_int() {
-                        return null
-                    }
-                    let kind: Comparison = cond.kind
-                    if kind == Comparison.Eq || kind == Comparison.Ne {
-                        if ty.is_signed_int() || (kind == Comparison.Ne) != (term.yes == child) {
-                            return null
-                        }
-                        for side in 0..<2 {
-                            if ix.constant(g, cond.pair[side]) == 0 {
-                                return Test{
-                                    value: cond.pair[side],
-                                    bound: cond.pair[1 - side],
-                                    strict: true,
-                                    side: child,
-                                }
-                            }
-                        }
-                        return null
-                    }
-                    var flip: bool = false
-                    match kind {
-                        Comparison.Lt, Comparison.Le => flip = false
-                        Comparison.Gt, Comparison.Ge => flip = true
-                        _ => return null
-                    }
-                    let on_no: bool = term.no == child
-                    flip = flip != on_no
-                    let strict: bool = (kind == Comparison.Lt || kind == Comparison.Gt) != on_no
-                    let x: usize
-                    if flip {
-                        x = 1
-                    } else {
-                        x = 0
-                    }
-                    return Test{
-                        value: cond.pair[x],
-                        bound: cond.pair[1 - x],
-                        strict: strict,
-                        side: child,
-                    }
-                }
-                null, _ => return null
-            }
+            return ix.comparison(g, term.cond, term.no == child, child)
         }
         _ => return null
     }
+}
+
+fn (ix: Index).comparison(g: Graph, condition: ValueId, on_no: bool, child: BlockId) ?Test {
+    let cond: ?Op = ix.op(g, condition)
+    match cond {
+        Op.Compare => {
+            let ty: Lane = g.lane(cond.pair[0])
+            if !ty.unsigned() && !ty.is_signed_int() {
+                return null
+            }
+            let kind: Comparison = cond.kind
+            if kind == Comparison.Eq || kind == Comparison.Ne {
+                if ty.is_signed_int() || (kind == Comparison.Ne) != !on_no {
+                    return null
+                }
+                for side in 0..<2 {
+                    if ix.constant(g, cond.pair[side]) == 0 {
+                        return Test{
+                            value: cond.pair[side],
+                            bound: cond.pair[1 - side],
+                            strict: true,
+                            side: child,
+                        }
+                    }
+                }
+                return null
+            }
+            var flip: bool = false
+            match kind {
+                Comparison.Lt, Comparison.Le => flip = false
+                Comparison.Gt, Comparison.Ge => flip = true
+                _ => return null
+            }
+            flip = flip != on_no
+            let strict: bool = (kind == Comparison.Lt || kind == Comparison.Gt) != on_no
+            let x: usize
+            if flip {
+                x = 1
+            } else {
+                x = 0
+            }
+            return Test{ value: cond.pair[x], bound: cond.pair[1 - x], strict: strict, side: child }
+        }
+        null, _ => return null
+    }
+}
+
+// A select's comparison is true of one arm and false of the other. These premises never escape the
+// query: replay derives them from the select, not an incoming edge.
+fn (f: Facts).arm(g: Graph, condition: ValueId, ix: Index, on_no: bool) Facts {
+    var arm: Facts = f
+    if arm.len < MAX_TESTS {
+        let t: ?Test = ix.comparison(g, condition, on_no, ENTRY)
+        if t != null {
+            arm.tests[arm.len] = t
+            arm.len += 1
+        }
+    }
+    return arm
 }
 
 // The tests taken on the dominator path above `b`. Discovery only.
@@ -512,6 +527,7 @@ pub fn Facts.at(g: Graph, p: Payloads, ix: Index, b: BlockId) Facts {
 // The first `count` of them, `b`'s own first.
 pub fn Facts.nearest(g: Graph, p: Payloads, ix: Index, b: BlockId, count: usize) Facts {
     var out = Facts.new()
+    out.refine = true
     var child: BlockId = b
     for _ in 0..<MAX_WALK {
         if child == ENTRY || out.len == count {
@@ -542,6 +558,7 @@ pub fn Facts.replay(g: Graph, p: Payloads, ix: Index, b: BlockId, sides: []Block
         return null
     }
     var out = Facts.new()
+    out.refine = true
     for i, side in sides {
         let t: ?Test = Facts.taken(g, p, ix, side)
         if t == null || !ix.dominates(side, b) {
@@ -1032,6 +1049,17 @@ fn (f: Facts).calculate(
     if full == null {
         return null
     }
+    // Truncation is monotone for a fixed divisor (decreasing for a negative one). Reject MIN / -1
+    // even for wrapping division: its mathematical result does not fit.
+    if f.refine && op == Arithmetic.Div && y.lo == y.hi && y.lo.mag != 0 {
+        let a: Num = x.lo.over(y.lo)
+        let b: Num = x.hi.over(y.lo)
+        let quotient = Range{ lo: a.min(b), hi: a.max(b) }
+        if quotient.within(full) {
+            return quotient
+        }
+        return null
+    }
     let exact: ?Range = Range.exact(op, x, y, full)
     if exact == null && (checked || (op == Arithmetic.Sub && f.at_least(g, ix, xs))) {
         return Range.kept(op, x, y, full)
@@ -1070,6 +1098,7 @@ fn (f: Facts).joined(g: Graph, p: Payloads, ix: Index, v: ValueId, depth: u8) ?R
     let whole: ?Range = Range.full(g.lane(v))
     var alone = Facts.new()
     alone.joins = false
+    alone.refine = f.refine
     var params = [8]ValueId.filled(v)
     var len: usize = 1
     var edges: usize = 0
@@ -1210,8 +1239,15 @@ fn (f: Facts).get(g: Graph, p: Payloads, ix: Index, v: ValueId, depth: u8) ?Rang
         }
         Op.Select => {
             if depth != 0 {
-                let yes: ?Range = f.get(g, p, ix, op.yes, depth - 1)
-                let no: ?Range = f.get(g, p, ix, op.no, depth - 1)
+                let yes: ?Range
+                let no: ?Range
+                if f.refine {
+                    yes = f.arm(g, op.cond, ix, false).get(g, p, ix, op.yes, depth - 1)
+                    no = f.arm(g, op.cond, ix, true).get(g, p, ix, op.no, depth - 1)
+                } else {
+                    yes = f.get(g, p, ix, op.yes, depth - 1)
+                    no = f.get(g, p, ix, op.no, depth - 1)
+                }
                 if yes != null && no != null {
                     r = Range{ lo: yes.lo.min(no.lo), hi: yes.hi.max(no.hi) }
                 }
@@ -1358,6 +1394,7 @@ fn (f: Facts).steps_up(g: Graph, ix: Index, v: ValueId, next: ValueId, latch: Bl
         let t: Test = f.tests[i]
         if (
             t.value == v
+            && t.side != ENTRY
             && ix.dominates(t.side, latch)
             && (t.strict || g.differs(ix, latch, v) == t.bound)
         ) {
@@ -1436,9 +1473,18 @@ pub struct Premise {
     pub side: ?BlockId,
 }
 
+pub fn (premise: Premise).edges() Edges {
+    let side: ?BlockId = premise.side
+    if side != null {
+        return Edges.one(side)
+    }
+    return Edges.new(0)
+}
+
 // The search for one premise of a bounds check: none at all, or the first test on the dominator
 // path that `claim.holds` with alone. Discovery only; the witness is the side found, which the
-// verifier replays.
+// verifier replays. Each try starts from the replayed facts, the empty one too: other premises can
+// lose precision, as a select arm they make impossible falls back to the whole lane.
 pub fn (ix: Index).search(
     g: Graph,
     p: Payloads,
@@ -1446,9 +1492,10 @@ pub fn (ix: Index).search(
     claim: Claim,
     words: WordIdentity,
 ) ?Premise {
-    var facts = Facts.new()
-    if claim.holds(g, p, ix, words, facts) {
-        return Premise{ side: null }
+    let empty = Premise{ side: null }
+    let alone: ?Facts = g.replay_edges(p, ix, b, empty.edges())
+    if alone != null && claim.holds(g, p, ix, words, alone) {
+        return empty
     }
     var child: BlockId = b
     for _ in 0..<MAX_SEARCH {
@@ -1458,10 +1505,10 @@ pub fn (ix: Index).search(
         let parent: BlockId = ix.parent(child)
         let t: ?Test = Facts.taken(g, p, ix, child)
         if t != null && claim.bears(g, p, ix, words, t) {
-            facts.tests[0] = t
-            facts.len = 1
-            if claim.holds(g, p, ix, words, facts) {
-                return Premise{ side: child }
+            let premise = Premise{ side: child }
+            let facts: ?Facts = g.replay_edges(p, ix, b, premise.edges())
+            if facts != null && claim.holds(g, p, ix, words, facts) {
+                return premise
             }
         }
         child = parent

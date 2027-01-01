@@ -1,7 +1,7 @@
 //! Witnesses a pass gives for an edit the verifier can't check on its output: a fatal check
 //! replaced by a jump to its success, a signed conversion chosen for a word, a descriptor word or
 //! item address reused. Each is checked on the input graph, while the proof's premises are still
-//! there; a pass that proposes an edit its witness doesn't prove is a compiler bug.
+//! there; a refused check edit leaves the check and its protected uses in place.
 
 // Local premises for replacing a checked terminator. The original check supplies the claim
 // (including types, operands and destination), not the producer of the proof. These receipts are
@@ -32,22 +32,6 @@ fn (g: Graph).fail_edit(b: BlockId, order: ?u32, reason: String) {
 // The only success-edge rewrite of a reachable fatal check. Consume the witness while the checked
 // uses still name the original check and the verifier can read exactly the graph on which the proof
 // depends.
-pub fn (g: Graph).check_edit(
-    p: Payloads,
-    ix: Index,
-    b: BlockId,
-    proposed: Term,
-    witness: ?CheckWitness,
-    memory: ?Memory,
-) {
-    if !g.valid_check_edit(p, ix, b, proposed, witness, memory) {
-        if witness == null {
-            g.fail_edit(b, null, "missing check witness")
-        }
-        g.fail_edit(b, null, "invalid check witness")
-    }
-}
-
 pub fn (g: Graph).valid_check_edit(
     p: Payloads,
     ix: Index,
@@ -122,12 +106,8 @@ fn (g: Graph).checked_success(
                     }
                 }
                 CheckWitness.TakenBounds => {
-                    var sides = List<BlockId>.new()
-                    let side: ?BlockId = witness.side
-                    if side != null {
-                        sides->push(side)
-                    }
-                    let facts: ?Facts = Facts.replay(g, p, ix, b, sides[0..<sides.len()])
+                    let premise = Premise{ side: witness.side }
+                    let facts: ?Facts = g.replay_edges(p, ix, b, premise.edges())
                     if facts == null {
                         return null
                     }
@@ -174,17 +154,11 @@ fn (g: Graph).passed_before(p: Payloads, ix: Index, b: BlockId, pred: Predicate,
 }
 
 // Sums of sums compared as one value.
-pub const SAME_DEPTH: u8 = 4
+const SAME_DEPTH: u8 = 4
 
 // Whether `kind` of `x` and of `y` is one number: the operands are the same values, in either order
 // for a sum or a product.
-pub fn (ix: Index).same_pair(
-    g: Graph,
-    kind: Arithmetic,
-    x: [2]ValueId,
-    y: [2]ValueId,
-    depth: u8,
-) bool {
+fn (ix: Index).same_pair(g: Graph, kind: Arithmetic, x: [2]ValueId, y: [2]ValueId, depth: u8) bool {
     if ix.same_value(g, x[0], y[0], depth) && ix.same_value(g, x[1], y[1], depth) {
         return true
     }
@@ -245,23 +219,26 @@ fn (g: Graph).bounded(
 }
 
 fn (g: Graph).replay_edges(p: Payloads, ix: Index, b: BlockId, edges: Edges) ?Facts {
-    if edges.len > 12 {
+    if edges.len > edges.blocks.len() {
         return null
     }
     return Facts.replay(g, p, ix, b, edges.blocks[0..<edges.len])
 }
 
 // The same interval rules justify selecting a signed converter for a u64.
-pub fn (g: Graph).signed_float(p: Payloads, ix: Index, b: BlockId, source: ValueId, edges: Edges) {
+pub fn (g: Graph).signed_float(
+    p: Payloads,
+    ix: Index,
+    b: BlockId,
+    source: ValueId,
+    edges: Edges,
+) bool {
     let facts: ?Facts = g.replay_edges(p, ix, b, edges)
     if facts == null || g.lane(source) != WIDE {
-        g.fail_edit(b, null, "invalid signed conversion witness")
-        return
+        return false
     }
     let range: ?Range = facts.range(g, p, ix, source)
-    if range == null || Num.signed(i64.MAX) < range.hi {
-        g.fail_edit(b, null, "invalid signed conversion witness")
-    }
+    return range != null && range.hi.at_most(Num.signed(i64.MAX))
 }
 
 // Word identity uses the same no-clobber evidence as the index proof, not equality of descriptor

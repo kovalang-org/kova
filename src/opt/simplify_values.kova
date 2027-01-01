@@ -480,9 +480,7 @@ fn (s: mut Simplify)->pure(
                 s->rewrite(i, Op.Convert{ value: op.value })
             } else if ty.is_float() && g.lane(op.value) == core::WIDE {
                 let facts: Facts = core::Facts.at(g, p, ix, b)
-                let range: ?Range = facts.range(g, p, ix, op.value)
-                if range != null && range.hi.at_most(core::Num.signed(i64.MAX)) {
-                    g.signed_float(p, ix, b, op.value, facts.edges())
+                if g.signed_float(p, ix, b, op.value, facts.edges()) {
                     s.acts[i] = Action.SignedFloat{ value: op.value }
                     s.edits += 1
                 }
@@ -643,6 +641,7 @@ fn (s: mut Simplify)->find_repeats(g: Graph, p: Payloads, ix: Index) {
         return
     }
     let blocks: usize = g.block_rows().len()
+    var repeats = List<BlockId>.new()
     var passed = Map<CheckedKey, BlockId>.new()
     // The checked result a check guards.
     var results = List<?ValueId>.filled(blocks, null)
@@ -662,10 +661,10 @@ fn (s: mut Simplify)->find_repeats(g: Graph, p: Payloads, ix: Index) {
                     if results[usize(at.index)] == null {
                         results[usize(at.index)] = result
                     }
-                    if s.repeats.len() == 0 || s.repeats[usize(at.index)].index == UNSET {
+                    if repeats.len() == 0 || repeats[usize(at.index)].index == UNSET {
                         continue
                     }
-                    let same: ?ValueId = results[usize(s.repeats[usize(at.index)].index)]
+                    let same: ?ValueId = results[usize(repeats[usize(at.index)].index)]
                     let def: ?Def = ix.definition(same ?? result)
                     if same != null && def != null && ix.dominates(def.block, b) {
                         if first.len() == 0 {
@@ -687,18 +686,12 @@ fn (s: mut Simplify)->find_repeats(g: Graph, p: Payloads, ix: Index) {
         let key: CheckedKey = checked_key(g, ix, first, fits)
         let at: ?BlockId = passed.get(key)
         if at != null {
-            let earlier: ?FitsClaim = fatal_fits(g, p, at)
-            let next: BlockId = checked_next(g, at)
-            if (
-                earlier != null
-                && ix.dominates(next, b)
-                && ix.same_pair(g, fits.kind, fits.pair, earlier.pair, core::SAME_DEPTH)
-            ) {
-                if s.repeats.len() == 0 {
-                    s.repeats = List<BlockId>.filled(blocks, BlockId{ index: UNSET })
+            if proven(g, p, ix, b, CheckWitness.Repeated{ at: at }, null) {
+                if repeats.len() == 0 {
+                    repeats = List<BlockId>.filled(blocks, BlockId{ index: UNSET })
                     s.repeated = List<?ValueId>.filled(g.lane_rows().len(), null)
                 }
-                s.repeats[usize(b.index)] = at
+                repeats[usize(b.index)] = at
                 s.safe_fits[usize(b.index)] = true
                 continue
             }
@@ -770,73 +763,32 @@ fn (s: mut Simplify)->safe_fits_at(g: Graph, p: Payloads, ix: Index, at: BlockId
     if known != null {
         return known
     }
-    let term: Term = g.term_at(at)
-    let kind: Arithmetic
-    let pair: [2]ValueId
-    match term {
-        Term.Check => {
-            let pred: Predicate = p.check(term.pred)
-            match pred {
-                Predicate.Fits => {
-                    kind = pred.kind
-                    pair = pred.pair
-                }
-                Predicate.Conversion => {
-                    let holds: bool = core::Facts.at(g, p, ix, at).holds(g, p, ix, pred)
-                    s.safe_fits[usize(at.index)] = holds
-                    return holds
-                }
-                _ => panic("a fits verdict for another check")
-            }
-        }
-        _ => panic("a fits verdict for a block without a check")
-    }
-    if kind == Arithmetic.Div {
-        s.safe_fits[usize(at.index)] = false
-        return false
-    }
-    let holds: bool = (
-        core::Facts.at(g, p, ix, at).fits(g, p, ix, kind, pair)
-        || s->far_fits_at(g, p, ix, at, kind, pair)
-    )
+    let near = CheckWitness.Interval{ edges: core::Facts.at(g, p, ix, at).edges() }
+    let holds: bool = proven(g, p, ix, at, near, null) || far_fits_at(g, p, ix, at)
     s.safe_fits[usize(at.index)] = holds
     return holds
 }
 
 // A loop's `i + 32 <= n` far above bounds `i += 32` below a long body: a sum of a constant, tested
 // as a sum of a larger one.
-fn (s: mut Simplify)->far_fits_at(
-    g: Graph,
-    p: Payloads,
-    ix: Index,
-    at: BlockId,
-    kind: Arithmetic,
-    pair: [2]ValueId,
-) bool {
+fn far_fits_at(g: Graph, p: Payloads, ix: Index, at: BlockId) bool {
+    let claim: ?FitsClaim = fatal_fits(g, p, at)
+    if claim == null || claim.kind != Arithmetic.Add {
+        return false
+    }
+    let pair: [2]ValueId = claim.pair
     if (
-        kind != Arithmetic.Add
-        || !g.lane(pair[0]).unsigned()
+        !g.lane(pair[0]).unsigned()
         || ix.constant(g, pair[1]) == null
         || ix.constant(g, pair[0]) != null
     ) {
         return false
     }
-    let found: ?core::Premise = ix.search(
-        g,
-        p,
-        at,
-        FitsClaim{ kind: kind, pair: pair },
-        core::Values{},
-    )
+    let found: ?core::Premise = ix.search(g, p, at, claim, core::Values{})
     if found == null {
         return false
     }
-    let side: ?BlockId = found.side
-    if side == null {
-        return false  // the near walk saw every proof with no premise
-    }
-    s.far_fits[usize(at.index)] = side
-    return true
+    return proven(g, p, ix, at, CheckWitness.Interval{ edges: found.edges() }, null)
 }
 
 struct FitsClaim implements Claim {
