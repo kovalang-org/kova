@@ -309,7 +309,7 @@ ROUTES = (
     Route('doc lookup and search', r'(?s)(?:src/doc_(?:api|command|search|topics)(?:\.test)?\.kova'
           r'|docs/[^/]*\.md|lib/std/.*\.kova)\Z', case_globs=('*/*/docs.txt', '*/*/expected-doc.txt')),
     Route('language server', r'(?:tools/lsp/|src/lsp[./_])', fast=frozenset({'lsp'}), gate=frozenset({'lsp'})),
-    Route('CLI output contract', KOVA_CLI + r'|tools/(?:kova_output|cli_smoke|gate/extras)\.py$',
+    Route('CLI output contract', KOVA_CLI + r'|tools/(?:kova_output|cli_smoke|incremental/link_edits|gate/extras)\.py$',
           fast=frozenset({'cli-smoke'})),
     Route('compile-only targets', r'src/target/target\.kova$', cases=('=compile_only_target',)),
     Route('build outputs', r'src/(?:build_outputs|library_outputs|output_products)', gate=frozenset({'native-probes'})),

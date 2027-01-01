@@ -85,7 +85,7 @@ Placement is a function of the live names and sizes, not of the old holes. Order
 
 The old runtime needs the same interface, backend and region boundaries. Otherwise link it against a stand-in for the generated code: `main` and exactly today’s external names. The ordinary ELF writer reserves the generated runs, binds the runtime and writes its sections, headers and tables. No chain of saved edits: the checked whole file alone supplies bytes for a new private output and digests for unchanged 64 KiB blocks. A missing image or unsupported layout takes the full link.
 
-A small file can inherit a reached definition from that same whole only if its source and place, flags, type rows and dependencies still agree after mapping rows into the new index. If the small file cannot be written, a build with only the changed packets leaves the index alone: those packets are not a whole image. A build that publishes a whole file can save a new directory and executable with it.
+A small file can reuse a reached definition’s code from the whole file even when its position, flags, type rows or dependencies differ. For example, moving a leaf function can change its line number without changing its code. The new index takes these details from the index the build read, translating rows and names to their new numbers. Only names from the whole file have the same numbers in every small file. If the small file cannot be written, a build with only the changed packets leaves the index alone: those packets are not a whole image. A build that publishes a whole file can save a new directory and executable with it.
 
 A build of these keeps nothing, and is a clean one each time:
 

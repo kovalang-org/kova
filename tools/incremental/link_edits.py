@@ -88,16 +88,64 @@ def growing():
             yield files.copy()
 
 
+def moving():
+    # Moving these leaves changes their positions but not their code. The next index must keep
+    # the new positions even when the next edit leaves those bodies alone.
+    def part(i, added, first='a +% 1'):
+        return '\n'.join(
+            f'fn leaf_{k}(a: u8) u8 {{\n    return {first if k == 12 * i + 6 else "a +% 1"}\n}}\n\n'
+            + ('pub ' if k == 0 else '') + f'fn step_{k}(a: u8) u8 {{\n    let b: u8 = leaf_{k}(a)\n'
+            + ('    return b\n' if k == 95 else f'    return step_{k + 1}(b) +% {added}\n') + '}\n'
+            for k in range(12 * i, 12 * i + 12)) + ('\nfn extra(a: u8) u8 {\n    return a +% 5\n}\n' if 'extra' in first else '')
+    pad = '// ' + 'a' * 8500 + '\n\n'
+    files = {'main.kova': 'import demo::part\n\nfn main() u8 {\n    return part::step_0(1)\n}\n'}
+    down = ['', '// one\n\n', '// one\n// two\n\n']
+    for i in range(8):
+        files[f'part/steps{i}.kova'] = pad + part(i, 1)
+    yield files.copy()
+    moved = 'part/steps4.kova'
+    for n, (lines, first) in enumerate([
+            (1, 'a +% 1'), (1, 'a +% 1'), (2, 'a +% 1'), (2, 'a +% 1'),  # down, down again, and an index after each
+            (2, 'a +% 7'), (2, 'extra(a)'), (2, 'extra(a)'), (2, 'extra(a)'),  # a name that the whole file hasn't
+            (2, 'a +% true'), (2, 'a + 9'), (0, 'a + 9'), (0, 'a +% 1')]):
+        files[moved] = pad + down[lines] + part(4, 1, first=first)
+        # Enough of two more files that each step leaves an index.
+        for other in (1, 2):
+            files[f'part/steps{other}.kova'] = pad + part(other, n + 2)
+        yield files.copy()
+
+
+def operators():
+    # Renaming the type changes the inlined operator's name but not its caller's code. Later
+    # edits must preserve that dependency so changing the operator rebuilds the caller.
+    def part(i, added):
+        return '// ' + 'a' * 8500 + '\n\n' + '\n'.join(
+            f'{"pub " if k % 12 == 0 else ""}fn step_{k}(a: u8) u8 {{\n'
+            + (f'    return a +% {added}\n' if k == 95 else f'    return step_{k + 1}(a) +% {added}\n') + '}\n'
+            for k in range(12 * i, 12 * i + 12))
+    files = {f'part/steps{i}.kova': part(i, 1) for i in range(8)}
+    for n, (name, more) in enumerate([('One', 1), ('Two', 1), ('Two', 1), ('Two', 1), ('Two', 2), ('Two', 2), ('Two', 3), ('One', 3), ('One', 4)]):
+        files['main.kova'] = ('import demo::part\n\nfn main() u8 {\n    return twice(part::step_0(1))\n}\n\n'
+                              f'fn twice(n: u8) u8 {{\n    let a = {name}{{ n: n }}\n    return (a + a).n\n}}\n')
+        files['sums.kova'] = (f'struct {name} {{\n    n: u8,\n}}\n\nfn (a: {name}) + (b: {name}) {name} {{\n'
+                              f'    return {name}{{ n: a.n +% b.n +% {more} }}\n}}\n')
+        for i in (1, 2):
+            files[f'part/steps{i}.kova'] = part(i, n + 1)
+        yield files.copy()
+
+
 def chain(root, compiler, seed, count):
     compare(root, compiler, seed, sources(random.Random(seed), count))
 
 
-def compare(root, compiler, seed, edits):
+def compare(root, compiler, seed, edits, writes=False):
+    """`writes`: each step that builds must leave a new index, or the next one does the same work again."""
     cache = root / 'cache'
     env = dict(HOME=str(root), PATH='/usr/bin:/bin', XDG_CACHE_HOME=str(cache))
     (root / 'kova.toml').write_text('name = "demo"\nversion = "0.1.0"\n')
     product = root / 'kova-out/dev/demo'
     previous = {}
+    kept = None
     for j, files in enumerate(edits):
         for name, text in files.items():
             if text != previous.get(name):
@@ -106,15 +154,22 @@ def compare(root, compiler, seed, edits):
                 path.write_text(text)
                 os.utime(path, (1500000000, 1500000000))
         previous = files
-        images = []
+        wrong = any('+% true' in text for text in files.values())
+        images, said = [], []
         for flags in ([], ['--no-cache']):
             result = subprocess.run([compiler, 'build', *flags, '.'], cwd=root, env=env, capture_output=True)
-            assert not result.returncode, (seed, j, result.stderr)
-            images.append(product.read_bytes())
+            assert (result.returncode != 0) == wrong, (seed, j, result.stderr)
+            said.append((result.returncode, result.stdout, result.stderr))
+            if not wrong:
+                images.append(product.read_bytes())
+            if writes and not flags and not wrong:
+                before, kept = kept, {(p.name, p.stat().st_ino, p.stat().st_mtime_ns) for p in cache.glob('**/programs/**/*') if p.is_file()}
+                assert kept and not (before and kept <= before), (seed, j, 'no new index')
             if not j and not flags:
                 # A disabled cache or development-only install would compare two ordinary links.
                 assert any(images[0] in p.read_bytes() for p in cache.rglob('*') if p.is_file()), 'no saved executable'
-        assert images[0] == images[1], (seed, j, files.get('calls/run.kova'))
+        assert wrong or images[0] == images[1], (seed, j, files.get('calls/run.kova'))
+        assert said[0] == said[1], (seed, j, said)
 
 
 def switch_and_merge(root, compiler):
@@ -158,4 +213,8 @@ def smoke(root, compiler):
     chain(root, compiler, seed=5012, count=32)
     (root / 'growth').mkdir()
     compare(root / 'growth', compiler, 'growth', growing())
+    (root / 'moving').mkdir()
+    compare(root / 'moving', compiler, 'moving', moving(), writes=True)
+    (root / 'operators').mkdir()
+    compare(root / 'operators', compiler, 'operators', operators(), writes=True)
     switch_and_merge(root / 'branches', compiler)

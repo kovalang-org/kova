@@ -725,7 +725,7 @@ class Fast(unittest.TestCase):
     def test_cli_output_routes_one_smoke_not_the_heavy_lanes(self):
         for path in ('cmd/kova/main.kova', 'src/diag/diag.kova', 'src/core/backend_report.kova',
                      'src/test_command.kova', 'src/build_outputs.kova', 'src/target_route.kova',
-                     'tools/kova_output.py', 'tools/gate/extras.py'):
+                     'tools/kova_output.py', 'tools/gate/extras.py', 'tools/incremental/link_edits.py'):
             with self.subTest(path=path):
                 planned, _ = steps(Diff((path,)))
                 self.assertNotIn('docs', planned)
