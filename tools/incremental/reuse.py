@@ -2523,7 +2523,9 @@ def shell_receipt(kova, root):
     put(root, {'kova.toml': holes.TOML.format('app') + '\n[c]\nlibs = ["members"]\nsources = ["side.c"]\n',
                'side.c': 'int side;\n',
                'c.h': 'unsigned char first(void);\nunsigned char second(void);\nunsigned char extra_alias(void);\n',
-               'src/pad.kova': '// ' + 'a' * 70000 + '\n',
+               # Adding more between head and tail moves the callee but not its caller.
+               'src/pad.kova': 'fn head() u8 {\n    return tail()\n}\n\nfn tail() u8 {\n    return 0\n}\n\n'
+                               '// ' + 'a' * 70000 + '\n',
                'first.c': 'extern unsigned char entered(void);\nstatic _Thread_local unsigned char n = 2;\n'
                           '__attribute__((constructor)) static void begin(void) { n += 3; }\n'
                           'unsigned char first(void) { return n + entered(); }\n'
@@ -2537,7 +2539,7 @@ def shell_receipt(kova, root):
         subprocess.run(['ar', 'rcs', 'libmembers.a', 'first.o', 'second.o'], cwd=root, check=True)
 
     archive('first', 'second')
-    text = ('import c\n\nexport c fn entered() u8 {\n    return 4\n}\n\n'
+    text = ('import c\n\nexport c fn entered() u8 {\n    return 4 + head()\n}\n\n'
             '#c(never_blocks)\nfn main() u8 {\n    return c::first() + 1\n}\n')
 
     def build(clean=False):
@@ -2573,13 +2575,22 @@ def shell_receipt(kova, root):
         pair(text.replace('c::first()', 'c::second()'), 12)
         pair(text, 10)
         extra = text.replace('+ 1', '+ more()') + '\nfn more() u8 {\n    return 8\n}\n'
-        moved = pair(extra, 17)
-        pair(text, 10)
+        line = text.replace('    return c::first() + 1',
+                            '    let n: u8 = c::first()\n    return n + 2')
+        patches = [pair(line, 11), pair(text, 10), pair(line, 11), pair(extra, 17)]
+        # Change the C boundary, then patch the replacement image before reverting.
+        boundary = extra.replace('+ more()', '+ more() + c::second()')
+        placed = pair(boundary, 28)
+        patches.append(pair(boundary.replace('return 8', 'return 7'), 27))
+        pair(extra.replace('return 8', 'return 7'), 16)
+        patches.append(pair(text, 10))
         anchors = list((root / 'cache/kova/programs').glob('shell-*'))
         if packs and 'new C shell' in initial and anchors:
             assert 'kept C shell' in edited, edited
             assert 'kept C shell' in again, again
-            assert 'refilled C shell' in moved, moved
+            assert 'new C shell' in placed, placed
+            for patch in patches:
+                assert 'kept C shell' in patch, patch
             # A script found before the archive is a new link, not a reusable image.
             # A prior image must not stand in for it, even on a second edit.
             script = root / 'libmembers.so'
@@ -2606,6 +2617,12 @@ def shell_receipt(kova, root):
             assert 'C shell' not in custom, custom
             env['PATH'] = path
             linker.unlink()
+        # Remove a symbol present in the original whole, not just in a replacement image.
+        env['XDG_CACHE_HOME'] = str(root / ('remove' if packs else 'remove-no-pack'))
+        pair(extra, 17)
+        removed = pair(text, 10)
+        if 'kept C shell' in edited:
+            assert 'kept C shell' in removed, removed
         pair(text + '\nexport c fn other_entry() u8 {\n    return 2\n}\n', 10)
         pair(text, 10)
         # The compact walk succeeds, then the library's lookup evidence fails. Loading omitted
@@ -2697,6 +2714,22 @@ def shell_receipt(kova, root):
                 f.write(b'!')
             damaged = pair(text.replace('return 4', 'return 8'), 14)
             assert 'kept C shell' not in damaged and 'refilled C shell' not in damaged, damaged
+        # A table in an edited file can be emitted again with unchanged absolute fixups.
+        # Changing the target in place or swapping two entries still needs new relative rows.
+        env['XDG_CACHE_HOME'] = str(root / ('pointers' if packs else 'pointers-no-pack'))
+        table = 'const NAMES: [2]String = ["alpha", "bravo"]'
+        lookup = text.replace('import c', 'import c\n\n' + table).replace(
+            'return c::first() + 1', 'let i = usize(c::first() % 2)\n    return NAMES[i][0] + 1')
+        pair(lookup, 99)
+        unchanged = pair(lookup.replace('+ 1', '+ 2'), 100)
+        changed = pair(lookup.replace('bravo', 'cello'), 100)
+        swapped = pair(lookup.replace('"alpha", "bravo"', '"bravo", "alpha"'), 98)
+        grown = pair(lookup.replace('[2]String', '[3]String').replace('"bravo"]', '"bravo", "cello"]'), 99)
+        removed = pair(text, 10)
+        if 'kept C shell' in edited:
+            assert 'kept C shell' in unchanged, unchanged
+            for report in (changed, swapped, grown, removed):
+                assert 'kept C shell' not in report, report
         # Cross a data size class, then shrink; old padding must not leak into the product.
         pair(text.replace('return 4', 'return u8("' + 'a' * 70000 + '".len() % 17)'), 6 + 70000 % 17)
         pair(text, 10)

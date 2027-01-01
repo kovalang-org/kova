@@ -102,6 +102,7 @@ fn (s: mut StoredCode)->shell_image(
     if (
         run_word(rows, 16) == 0
         || run_word(rows, 76) < 140
+        || run_word(rows, 76) % 4 != 0
         || count == 0
         || names > rows.len()
         || file.item(LINK_BASE, 3) == null
@@ -169,49 +170,99 @@ fn (s: mut StoredCode)->shell_image(
         return null
     }
     let data: List<u32> = mem::replace(mut d.order, List<u32>.new())
+    var text: usize = 0
+    var fixed = true
     for id in saved {
         let b: DirectBody = d.bodies[usize(id)]
         if b.before.text != 0 {
-            if !b.reached {
-                return null
-            }
-            d.order->push(id)
+            text += 1
+            fixed = fixed && b.reached
+        }
+        if (b.before.flags & link::RELRO) != 0 && !b.reached {
+            return null
         }
     }
-    if d.order.len() + data.len() != count {
-        return null
-    }
-    for row in data {
-        let prev: u32 = saved[d.order.len()]
-        let old: link::Runs = d.bodies[usize(prev)].before
-        let b: mut DirectBody = mut d.bodies[usize(row)]
-        if prev != row {
-            if b.ordinal != u32.MAX || b.fresh == u32.MAX {
-                return null
-            }
-            b.ordinal = u32(d.order.len())
-            b.before = old
-        }
-        d.order->push(row)
-    }
+    var pointers = false
     for id in d.fresh {
         let body: mut DirectBody = mut d.bodies[usize(id)]
         for x in p.rows.fixups(p.rows.fragments()[usize(body.fresh)]) {
             if x.kind == abi::X86Fixup.Abs64.tag() {
-                // Rewrite dynamic relocation slots only on a complete placement.
-                return null
+                body.now.flags |= link::RELRO
+                pointers = true
+                break
             }
         }
-        body.now.home = body.before.home
-        if (
-            body.ordinal == u32.MAX
-            || body.before.text != body.now.text
-            || shell_space(body.before.data) != shell_space(body.now.data)
-            || (body.now.text != 0 && body.before.symbol_size != body.now.symbol_size)
-            || (body.before.flags & ~(link::LEAF_END | link::MODULE_END)) != body.now.flags
-        ) {
+        if ((body.before.flags ^ body.now.flags) & link::RELRO) != 0 {
             return null
         }
+        if body.ordinal != u32.MAX && (body.before.text == 0) != (body.now.text == 0) {
+            return null
+        }
+        if (
+            body.now.text != 0
+            && (
+                body.before.text != body.now.text
+                || shell_space(body.before.data) != shell_space(body.now.data)
+                || body.before.symbol_size != body.now.symbol_size
+                || (
+                        body.before.flags
+                        & ~(link::LEAF_END | link::MODULE_END | link::PC_PAIR | link::PC_DETAIL)
+                    )
+                    != body.now.flags
+            )
+        ) {
+            fixed = false
+        }
+    }
+    if fixed && text + data.len() == count {
+        for i, row in data {
+            let prev: u32 = saved[text + i]
+            let old: link::Runs = d.bodies[usize(prev)].before
+            let body: DirectBody = d.bodies[usize(row)]
+            if (
+                prev != row
+                && (
+                    body.ordinal != u32.MAX
+                    || body.fresh == u32.MAX
+                    || (old.flags & link::RELRO) != 0
+                )
+            ) {
+                fixed = false
+                break
+            }
+            if shell_space(old.data) != shell_space(body.now.data) || old.flags != body.now.flags {
+                fixed = false
+                break
+            }
+        }
+    } else {
+        fixed = false
+    }
+    if pointers && !fixed {
+        return null
+    }
+    d.fixed = fixed
+    if fixed {
+        d.order->append(saved[..<text])
+        for i, row in data {
+            let prev: u32 = saved[text + i]
+            if prev != row {
+                let old: link::Runs = d.bodies[usize(prev)].before
+                d.bodies[usize(row)].ordinal = u32(text + i)
+                d.bodies[usize(row)].before = old
+            }
+        }
+        for id in d.fresh {
+            let b: mut DirectBody = mut d.bodies[usize(id)]
+            b.now.home = b.before.home
+            b.now.flags |= b.before.flags & (link::LEAF_END | link::MODULE_END)
+        }
+    } else {
+        d->arrange(s.code.store, text, saved)
+    }
+    d.order->append(own data)
+    if !fixed && !d->position_shell(rows) {
+        return null
     }
     d.fresh->clear()
     for id in d.order {
@@ -246,6 +297,7 @@ fn (s: StoredCode).add_imports(p: mut image::Packet<image::Image>) !image::WireE
 fn (s: StoredCode).shell_delta(
     p: image::Packet<image::Image>,
     labels: link::ObjectNames,
+    pack: ?std_assets::Pack,
 ) ?link::Delta {
     if s.direct == null {
         return null
@@ -293,18 +345,107 @@ fn (s: StoredCode).shell_delta(
             ..
         }
     }
+    var size: usize = old.len()
+    if !s.direct.fixed {
+        let moved: ?usize!image::WireError = s.redraw_shell(p, pack, old, mut fill)
+        if moved.error != null || moved == null {
+            return null
+        }
+        size = moved
+    } else if !s.patch_fixed(p, old, mut fill) {
+        return null
+    }
+    let build = usize(run_word(rows, 4))
+    let slot = usize(run_word(rows, 8))
+    if build + 20 > old.len() || slot + 64 > old.len() {
+        return null
+    }
+    fill.changes->push(link::Change{ offset: build, bytes: List<u8>.filled(20, 0) })
+    if slot != 0 {
+        fill.changes->push(link::Change{ offset: slot, bytes: List<u8>.filled(64, 0) })
+    }
+    let hash: ?ProgramDigest = edited_digest(file, fill.changes, size)
+    if hash == null {
+        return null
+    }
+    fill.changes->push(link::Change{ offset: build, bytes: List<u8>.from(hash.digest[..<20]) })
+    if slot != 0 {
+        var pair = List<u8>.from(hash.digest)
+        pair->append(hash.digest)
+        fill.changes->push(link::Change{ offset: slot, bytes: own pair })
+    }
+    return link::Delta.of(size, own fill.changes)
+}
+
+// The inspector recorded relocation offsets in linker order. Full placement consumes them in run
+// order, not address order within a run. Only skip earlier runs: take the entire saved interval of
+// this run, even if today's packet has fewer pointers. Dummy rows follow the last live run.
+fn (fill: mut ShellFill)->expected_rows(
+    offsets: []u8,
+    cursor: mut usize,
+    old: []u8,
+    r: link::Runs,
+) bool {
+    let lo = u64(r.home[1])
+    let end: u64 = lo + u64(r.data)
+    fill.next = 0
+    fill.expected->clear()
+    for cursor < offsets.len() {
+        let at = usize(run_word(offsets, cursor))
+        if at + 24 > old.len() {
+            return false
+        }
+        let address = u64.from_little_endian(old[at..<(at + 8)])
+        if address >= end {
+            break
+        }
+        if address >= lo {
+            fill.expected->push(at)
+        }
+        cursor.* += 4
+    }
+    return true
+}
+
+fn (fill: ShellFill).same_pointer(old: []u8, pos: u64, word: [8]u8) bool {
+    if fill.next >= fill.expected.len() {
+        return false
+    }
+    let slot: usize = fill.expected[fill.next]
+    return (
+        old[slot..<(slot + 8)] == u64.to_little_endian(pos)
+        && old[(slot + 8)..<(slot + 16)] == u64.to_little_endian(8)
+        && old[(slot + 16)..<(slot + 24)] == word
+    )
+}
+
+// With all homes fixed, no other packets or references need visiting.
+fn (s: StoredCode).patch_fixed(
+    p: image::Packet<image::Image>,
+    old: []u8,
+    fill: mut ShellFill,
+) bool {
+    if s.direct == null {
+        return false
+    }
+    let rows: []u8 = s.direct.header
     let empty = ShellPlan{ names: link::Names.new(), .. }
     var none = List<u8>.new()
+    let undo: usize = (
+        SHELL_HEADER + usize(run_word(rows, 0)) * link::RUN_BYTES + usize(run_word(rows, 16))
+    )
+    let offsets: []u8 = rows[(undo + 140)..<(undo + usize(run_word(rows, 76)))]
+    var cursor: usize = 0
     for id in s.direct.fresh {
         let b: DirectBody = s.direct.bodies[usize(id)]
         if b.now.text == 0 {
             let sym: usize = usize(run_word(rows, 12)) + 24 * usize(b.ordinal)
             if sym + 24 > old.len() {
-                return null
+                return false
             }
             let n: ?image::Name = edit_name(p, p.rows.fragments()[usize(b.fresh)])
             if n == null {
-                return null
+                return false
             }
             let label: List<u8> = p.elf_name(n)
             let name: usize = usize(run_word(rows, 24)) + usize(run_word(old, sym))
@@ -313,7 +454,7 @@ fn (s: StoredCode).shell_delta(
                 || old[name + label.len()] != 0
                 || old[name..<(name + label.len())].contains(0)
             ) {
-                return null
+                return false
             }
             changed_bytes(name, label, old[name..<(name + label.len())], mut fill.changes)
             changed_bytes(
@@ -335,30 +476,20 @@ fn (s: StoredCode).shell_delta(
                 },
             )
         }
-        if !fill->packet(p, b.fresh, b.now, empty, null, s, mut none, old) {
-            return null
+        if (
+            (b.now.flags & link::RELRO) != 0
+            && !fill->expected_rows(offsets, mut cursor, old, b.before)
+        ) {
+            return false
+        }
+        if (
+            !fill->packet(p, b.fresh, b.now, empty, null, s, mut none, old)
+            || fill.next != fill.expected.len()
+        ) {
+            return false
         }
     }
-    let build = usize(run_word(rows, 4))
-    let slot = usize(run_word(rows, 8))
-    if build + 20 > old.len() || slot + 64 > old.len() {
-        return null
-    }
-    fill.changes->push(link::Change{ offset: build, bytes: List<u8>.filled(20, 0) })
-    if slot != 0 {
-        fill.changes->push(link::Change{ offset: slot, bytes: List<u8>.filled(64, 0) })
-    }
-    let hash: ?ProgramDigest = edited_digest(file, fill.changes, old.len())
-    if hash == null {
-        return null
-    }
-    fill.changes->push(link::Change{ offset: build, bytes: List<u8>.from(hash.digest[..<20]) })
-    if slot != 0 {
-        var pair = List<u8>.from(hash.digest)
-        pair->append(hash.digest)
-        fill.changes->push(link::Change{ offset: slot, bytes: own pair })
-    }
-    return link::Delta.of(old.len(), own fill.changes)
+    return true
 }
 
 // The C proof can fail after the compact walk, for instance when just a .c file changed. Recover
@@ -388,18 +519,12 @@ fn (s: StoredCode).expand_shell(
         }
         let index: usize = full.rows.fragments().len()
         order->push(u32(index))
-        if (
-            !store.has_code(at) && (b.inherited == u32.MAX || !store.whole_pack(usize(b.inherited)))
-        ) {
-            return image::WireError.BadWire
-        }
         try append_run(store, file, pack, mut loader, id, at, mut full)
     }
     full.rows->arrange(order)
-    // Block ends belong to the layout, not the packet encoding. The compact walk established
-    // identical code membership, order and sizes before accepting this directory.
+    // Block ends belong to today’s layout, not the packet encoding.
     for i, id in s.direct.order {
-        let flags: u32 = s.direct.bodies[usize(id)].before.flags
+        let flags: u32 = s.direct.bodies[usize(id)].now.flags
         if (flags & link::LEAF_END) != 0 {
             full.rows->end_block(i, (flags & link::MODULE_END) != 0)
         }
@@ -468,4 +593,231 @@ fn (s: StoredCode).saved_slots(p: image::Packet<image::Image>) List<u8> {
         save_slot(mut slots, row, scope, spelling)
     }
     return slots
+}
+
+// The addresses are a function only of today's runs. An exported jump or a relative relocation that
+// needs rewriting still takes complete placement.
+fn (d: mut Direct)->position_shell(rows: []u8) bool {
+    var plan = ShellPlan{ names: link::Names.new(), .. }
+    plan.boundary.pointers = (run_word(rows, 76) - 140) / 4
+    for id in d.order {
+        plan.generated.runs->push(d.bodies[usize(id)].now)
+    }
+    if plan->place().error != null {
+        return false
+    }
+    var holes = [4]link::Hole.filled(link::Hole{ .. })
+    for i in 0..<4 {
+        if plan.boundary.sizes[i] != run_word(rows, 36 + 12 * i) {
+            return false
+        }
+        holes[i].address = run_word(rows, 28 + 12 * i)
+    }
+    for i, id in d.order {
+        let b: mut DirectBody = mut d.bodies[usize(id)]
+        b.now = plan.generated.runs[i]
+        bind_home(mut b.now, holes)
+        if (
+            (b.external != 0 && b.before.address() != b.now.address())
+            || ((b.now.flags & link::RELRO) != 0 && b.before.home != b.now.home)
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (s: StoredCode).redraw_shell(
+    p: image::Packet<image::Image>,
+    pack: ?std_assets::Pack,
+    old: []u8,
+    fill: mut ShellFill,
+) ?usize!image::WireError {
+    let file: ?reuse::File = s.index.file_read()
+    if s.direct == null || file == null {
+        return null
+    }
+    let d: Direct = s.direct
+    let rows: []u8 = d.header
+    var ends = [4]usize.filled(0)
+    var limits = [4]usize.filled(0)
+    for i, h in fill.holes {
+        ends[i] = usize(h.offset)
+        limits[i] = ends[i] + usize(run_word(rows, 36 + i * 12))
+        if limits[i] > old.len() {
+            return null
+        }
+    }
+    ends[3] += usize((run_word(rows, 76) - 140) / 4) * 8
+    let pc: link::Hole = fill.holes[2]
+    if pc.address < pc.offset {
+        return null
+    }
+    let bias = u64(pc.address - pc.offset)
+    let store: code_store::Store = s.code.store
+    var loader: ?code_store::Loader = null
+    var prior = image::Packet<image::Image>.new(image::Image.new())
+    let empty = ShellPlan{ names: link::Names.new(), .. }
+    var none = List<u8>.new()
+    for id in d.order {
+        let b: DirectBody = d.bodies[usize(id)]
+        let r: link::Runs = b.now
+        for j, size in [r.text, r.data] {
+            if size == 0 {
+                continue
+            }
+            let k: usize = shell_segment(r, j)
+            let h: link::Hole = fill.holes[k]
+            let pos: usize = usize(h.offset) + usize(r.home[j] - h.address)
+            if pos < ends[k] || pos + usize(size) > limits[k] {
+                return null
+            }
+            if pos > ends[k] {
+                clear_gap(ends[k], pos, old, mut fill.changes)
+            }
+            ends[k] = pos + usize(size)
+        }
+        if (r.flags & link::HAS_PC) != 0 {
+            ends[2] += 16
+        }
+        if b.fresh != u32.MAX {
+            if !fill->packet(p, b.fresh, r, empty, null, s, mut none, old) {
+                return null
+            }
+            continue
+        }
+        let index: ?u32 = store.definition(id)
+        if index == null {
+            return null
+        }
+        if !d.moved(store, b, index, true, bias, old, mut fill.changes) {
+            continue
+        }
+        if (r.flags & link::RELRO) != 0 {
+            return null
+        }
+        let at = u32(prior.rows.fragments().len())
+        try append_run(store, file, pack, mut loader, id, index, mut prior)
+        if !fill->packet(prior, at, r, empty, null, s, mut none, old) {
+            return null
+        }
+    }
+    for i, end in ends {
+        if end > limits[i] {
+            return null
+        }
+        if i == 2 {
+            var pad = List<u8>.filled(limits[i] - end, 0)
+            for j in 0..<(pad.len() / 16) {
+                pad[j * 16 + 3] = 0x40
+            }
+            changed_bytes(end, pad, old[end..<limits[i]], mut fill.changes)
+        } else {
+            clear_gap(end, limits[i], old, mut fill.changes)
+        }
+    }
+    return d.shell_symbols(p, old, mut fill.changes)
+}
+
+// Generated symbols form a contiguous range of locals. Their names end the file. When definitions
+// change order, rebuild only this tail, keeping the system linker's entries.
+fn (d: Direct).shell_symbols(
+    p: image::Packet<image::Image>,
+    old: []u8,
+    changes: mut List<link::Change>,
+) ?usize {
+    let rows: []u8 = d.header
+    let count = usize(run_word(rows, 0))
+    let table_pos = usize(run_word(rows, 12))
+    let strings = usize(run_word(rows, 24))
+    if table_pos + count * 24 > strings || strings >= old.len() {
+        return null
+    }
+    var same: bool = count == d.order.len()
+    for i, id in d.order {
+        if usize(d.bodies[usize(id)].ordinal) != i {
+            same = false
+            break
+        }
+    }
+    if same {
+        for i, id in d.order {
+            d.bodies[usize(id)].patch_symbol(table_pos + i * 24 + 8, old, mut changes)
+        }
+        return old.len()
+    }
+    let undo: usize = SHELL_HEADER + count * link::RUN_BYTES + usize(run_word(rows, 16))
+    let a = usize(run_word(rows, undo + 4))
+    let b = usize(run_word(rows, undo + 72))
+    if a + 64 > table_pos || b + 64 > table_pos {
+        return null
+    }
+    let prefix = usize(run_word(old, table_pos))
+    if strings + prefix > old.len() {
+        return null
+    }
+    var syms = List<u8>.new()
+    var labels = List<u8>.new()
+    for id in d.order {
+        let body: DirectBody = d.bodies[usize(id)]
+        let r: link::Runs = body.now
+        let name = u32(prefix + labels.len())
+        let at: usize
+        if body.ordinal != u32.MAX {
+            at = table_pos + usize(body.ordinal) * 24
+            let lo: usize = strings + usize(run_word(old, at))
+            var hi: usize = old.len()
+            if usize(body.ordinal) + 1 < count {
+                hi = strings + usize(run_word(old, at + 24))
+            }
+            if hi <= lo || hi > old.len() {
+                return null
+            }
+            labels->append(old[lo..<hi])
+        } else {
+            if body.fresh == u32.MAX || r.text == 0 {
+                return null
+            }
+            let n: ?image::Name = edit_name(p, p.rows.fragments()[usize(body.fresh)])
+            if n == null {
+                return null
+            }
+            labels->append(p.elf_name(n))
+            labels->push(0)
+            // All text definitions have the same type and section as the entry point.
+            at = table_pos
+        }
+        syms->append(u32.to_little_endian(name))
+        syms->append(old[(at + 4)..<(at + 8)])
+        syms->append(u64.to_little_endian(u64(r.address())))
+        syms->append(u64.to_little_endian(u64(r.symbol_size)))
+    }
+    syms->append(old[(table_pos + count * 24)..<strings])
+    let names: usize = table_pos + syms.len()
+    syms->append(old[strings..<(strings + prefix)])
+    syms->append(own labels)
+    let size: usize = table_pos + syms.len()
+    let tab = usize(run_word(old, a + 24))
+    if tab > table_pos {
+        return null
+    }
+    changes->push(
+        link::Change{
+            offset: a + 32,
+            bytes: List<u8>.from(u64.to_little_endian(u64(names - tab))),
+        },
+    )
+    changes->push(
+        link::Change{
+            offset: a + 44,
+            bytes: List<u8>.from(
+                u32.to_little_endian(run_word(rows, undo + 52) + u32(d.order.len())),
+            ),
+        },
+    )
+    var pair = List<u8>.from(u64.to_little_endian(u64(names)))
+    pair->append(u64.to_little_endian(u64(size - names)))
+    changes->push(link::Change{ offset: b + 24, bytes: own pair })
+    changes->push(link::Change{ offset: table_pos, bytes: own syms })
+    return size
 }

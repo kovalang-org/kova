@@ -107,6 +107,9 @@ fn (plan: mut ShellPlan)->collect(p: image::Packet<image::Image>, labels: link::
             ids->push(id)
         }
         r.imports = u32(deps.len())
+        if (r.flags & link::HAS_PC) != 0 {
+            r.flags |= link::pc_fields(syms, p.rows.fixups(f))
+        }
         r.flags |= u32(f.block_end) | (u32(f.module_end) << 1)
         for x in p.rows.fixups(f) {
             let id: u32 = ids[usize(x.symbol)]
@@ -185,17 +188,23 @@ fn shell_segment(r: link::Runs, k: usize) usize {
     return k
 }
 
+fn bind_home(r: mut link::Runs, holes: []link::Hole) {
+    if r.text != 0 {
+        r.home[0] += holes[0].address
+    }
+    if r.data != 0 {
+        r.home[1] += holes[shell_segment(r, 1)].address
+    }
+    if (r.flags & link::HAS_PC) != 0 {
+        r.home[2] += holes[2].address
+    }
+}
+
 fn (plan: mut ShellPlan)->bind(shell: link::Shell, file: mut List<u8>) {
     var pc: usize = 0
     for r in mut plan.generated.runs {
-        if r.text != 0 {
-            r.home[0] += shell.holes[0].address
-        }
-        if r.data != 0 {
-            r.home[1] += shell.holes[shell_segment(r, 1)].address
-        }
+        bind_home(mut r, shell.holes)
         if (r.flags & link::HAS_PC) != 0 {
-            r.home[2] += shell.holes[2].address
             pc += 16
         }
         plan.bindings->push(r.address())
@@ -229,6 +238,7 @@ fn (plan: mut ShellPlan)->bind(shell: link::Shell, file: mut List<u8>) {
 struct ShellFill {
     holes: [4]link::Hole,
     next: usize = 0,
+    expected: List<usize> = List<usize>.new(),
     changes: List<link::Change> = List<link::Change>.new(),
 }
 
@@ -291,19 +301,24 @@ fn (fill: mut ShellFill)->packet(
             let pos: u64 = u64(home) + x.offset
             if x.kind == abi::X86Fixup.Abs64.tag() {
                 if (
-                    shell == null
-                    || fill.next >= shell.relocations.len()
-                    || (r.flags & link::RELRO) == 0
+                    (r.flags & link::RELRO) == 0
                     || k != 1
                     || kind != 0
                     || x.offset + 8 > u64(buf.len())
                 ) {
                     return false
                 }
-                let slot = usize(shell.relocations[fill.next])
                 let word: [8]u8 = u64.to_little_endian(dest +% u64.wrap(x.addend))
-                file[slot..<(slot + 8)] = u64.to_little_endian(pos)
-                file[(slot + 16)..<(slot + 24)] = word
+                if shell != null {
+                    if fill.next >= shell.relocations.len() {
+                        return false
+                    }
+                    let slot = usize(shell.relocations[fill.next])
+                    file[slot..<(slot + 8)] = u64.to_little_endian(pos)
+                    file[(slot + 16)..<(slot + 24)] = word
+                } else if !fill.same_pointer(old, pos, word) {
+                    return false
+                }
                 buf[usize(x.offset)..<(usize(x.offset) + 8)] = word
                 fill.next += 1
             } else {
@@ -492,7 +507,7 @@ fn (job: mut ShellJob)->link(
             io,
         )
         if proof.key != null {
-            job.delta = job.stored.shell_delta(p, labels)
+            job.delta = job.stored.shell_delta(p, labels, pack)
             if job.delta != null {
                 if tells(io) {
                     stderr::print("reuse: kept C shell\n", io)
@@ -517,10 +532,24 @@ fn (job: mut ShellJob)->link(
             labels,
             mut e,
             mut check,
+            proof.key != null,
             io,
         )
     }
-    return job->place(program, origins, m, tables, p, flags, env, labels, mut e, mut check, io)
+    return job->place(
+        program,
+        origins,
+        m,
+        tables,
+        p,
+        flags,
+        env,
+        labels,
+        mut e,
+        mut check,
+        true,
+        io,
+    )
 }
 
 fn (job: mut ShellJob)->place(
@@ -534,6 +563,7 @@ fn (job: mut ShellJob)->place(
     labels: link::ObjectNames,
     e: mut c_build::Evidence,
     check: mut c_build::ShellCheck,
+    may_refill: bool,
     io: std::Io,
 ) bool {
     var plan = ShellPlan{ names: link::Names.new(), .. }
@@ -546,7 +576,9 @@ fn (job: mut ShellJob)->place(
         }
         return false
     }
-    if job.stored != null && job.stored.direct == null {
+    // A failed patch (for example a changed absolute target) can still use full placement. Do not
+    // retry a failed C proof.
+    if job.stored != null && may_refill {
         let file: ?reuse::File = job.stored.anchor()
         if file != null {
             var kept = ShellJob{ compiler: job.compiler, .. }
@@ -626,8 +658,8 @@ fn read_image(path: String, io: std::Io) List<u8>!std::IoError {
     return bytes
 }
 
-// An edit that moves code needs today's packets, not a new C link. Reconstruct the checked shell
-// from the one immutable executable instead of keeping a second image on disk.
+// When a patch would have to rewrite a jump from C or a relative relocation, fill all the runs
+// again. Reconstruct the checked shell instead of keeping a second image on disk.
 fn (job: mut ShellJob)->refill(
     file: reuse::File,
     program: c_build::SystemProgram,
