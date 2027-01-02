@@ -7,11 +7,16 @@ fn projections(rows: []core::Inst) usize {
     let a: core::Op = rows[0].op
     match a {
         core::Op.Carry => {
-            if !a.bit && rows.len() > 1 {
+            if a.part == core::CarryPart.Word && rows.len() > 1 {
                 let b: core::Op = rows[1].op
                 match b {
                     core::Op.Carry => {
-                        if b.bit && b.sub == a.sub && b.input == a.input && b.pair == a.pair {
+                        if (
+                            b.part != core::CarryPart.Word
+                            && b.sub == a.sub
+                            && b.input == a.input
+                            && b.pair == a.pair
+                        ) {
                             return 2
                         }
                     }
@@ -42,7 +47,7 @@ fn (s: mut Selector)->carry_run(
             core::Op.Carry => {
                 let count: usize = projections(rows[k..])
                 let input: ?ValueId = op.input
-                complete = complete && !op.bit && (k != 0 || input == null)
+                complete = complete && op.part == core::CarryPart.Word && (k != 0 || input == null)
                 var from: u32 = NONE
                 if input != null {
                     from = input.index
@@ -57,16 +62,22 @@ fn (s: mut Selector)->carry_run(
                     }
                 }
                 let dst: ValueId
-                if op.bit {
+                if op.part != core::CarryPart.Word {
                     dst = Selector.temp(mut m, core::WIDE)
                 } else {
                     dst = rows[k].result ?? NO_RESULT
                 }
                 k += count
                 var to: u32 = NONE
-                if op.bit || count == 2 {
+                var overflow = false
+                if op.part != core::CarryPart.Word || count == 2 {
                     let bit: ValueId = rows[k - 1].result ?? NO_RESULT
                     to = bit.index
+                    let projection: core::Op = rows[k - 1].op
+                    match projection {
+                        core::Op.Carry => overflow = projection.part == core::CarryPart.Overflow
+                        _ => panic("missing flag projection")
+                    }
                 } else if complete && k > 1 {
                     to = s->shared_order(m, g, ix, block, rows, k)
                 }
@@ -87,7 +98,7 @@ fn (s: mut Selector)->carry_run(
                 }
                 s.add(
                     mut m,
-                    Op.Carry{ mem: mem, input: from, output: to, sub: op.sub },
+                    Op.Carry{ mem: mem, input: from, output: to, sub: op.sub, overflow: overflow },
                     uses[0..<len],
                     in_reg(dst),
                     0,
@@ -96,14 +107,14 @@ fn (s: mut Selector)->carry_run(
                     return k
                 }
                 let bit = ValueId{ index: to }
-                if k < rows.len() {
+                if !overflow && k < rows.len() {
                     let next: core::Op = rows[k].op
                     match next {
                         core::Op.Carry => {
                             // A zero minus the outgoing bit broadcasts it to a word.
                             if (
                                 next.sub
-                                && !next.bit
+                                && next.part == core::CarryPart.Word
                                 && next.input == bit
                                 && s.uses[usize(to)] == 1
                                 && s.is_zero(g, next.pair[0])
@@ -112,7 +123,12 @@ fn (s: mut Selector)->carry_run(
                                 let mask: ValueId = rows[k].result ?? NO_RESULT
                                 s.add0(
                                     mut m,
-                                    Op.ReadCarry{ choices: 0, input: to, sub: op.sub },
+                                    Op.ReadCarry{
+                                        choices: 0,
+                                        input: to,
+                                        sub: op.sub,
+                                        overflow: false,
+                                    },
                                     in_reg(mask),
                                 )
                                 return k + 1
@@ -128,7 +144,11 @@ fn (s: mut Selector)->carry_run(
                         _ => {}
                     }
                 }
-                s.add0(mut m, Op.ReadCarry{ choices: 0, input: to, sub: op.sub }, in_reg(bit))
+                s.add0(
+                    mut m,
+                    Op.ReadCarry{ choices: 0, input: to, sub: op.sub, overflow: overflow },
+                    in_reg(bit),
+                )
                 return k
             }
             _ => panic("missing carry operation")
@@ -188,7 +208,7 @@ fn (s: mut Selector)->project_order(words: []core::Inst, order: []core::Inst) u3
         let pair: [2]ValueId
         match cmp {
             core::Op.Carry => {
-                if !cmp.bit || !cmp.sub || cmp.input != prior {
+                if cmp.part != core::CarryPart.Carry || !cmp.sub || cmp.input != prior {
                     return NONE
                 }
                 pair = cmp.pair

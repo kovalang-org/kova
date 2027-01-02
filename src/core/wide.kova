@@ -55,7 +55,7 @@ fn (w: mut BodyLowering)->wide_binary(
         }
         var borrow: ?ValueId = null
         for i in 0..<usize(n) {
-            borrow = w->carry(words[i], borrow, true, true)
+            borrow = w->carry(words[i], borrow, true, CarryPart.Carry)
         }
         if borrow == null {
             return LowerFault.BadFacts
@@ -137,27 +137,18 @@ fn (w: mut BodyLowering)->wide_binary(
     var carry: ?ValueId = null
     var result = [4]ValueId.filled(x)
     for i in 0..<usize(n) {
-        result[i] = w->carry(words[i], carry, sub, false)
-        if i + 1 < usize(n) || (checked_op && !input.is_signed_number()) {
-            carry = w->carry(words[i], carry, sub, true)
+        result[i] = w->carry(words[i], carry, sub, CarryPart.Word)
+        if i + 1 < usize(n) || checked_op {
+            // Only the top word is signed. Its overflow includes the incoming carry or borrow.
+            var part = CarryPart.Carry
+            if signed && i + 1 == usize(n) {
+                part = CarryPart.Overflow
+            }
+            carry = w->carry(words[i], carry, sub, part)
         }
     }
     if checked_op && carry != null {
-        if input.is_signed_number() {
-            // Overflow iff the result differs in sign from x and from y (or ~y for subtraction).
-            let last = usize(n - 1)
-            let a: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [words[last][0], result[last]])
-            var z: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [words[last][1], result[last]])
-            let sign: ValueId = w.graph->constant(WIDE, 1 << 63)
-            if sub {
-                z = w->arithmetic(WIDE, Arithmetic.BitXor, [z, sign])
-            }
-            let both: ValueId = w->arithmetic(WIDE, Arithmetic.BitAnd, [a, z])
-            let bad: ValueId = w.graph->compare(Comparison.Ge, both, sign)
-            w->fail_if(b, bad, loc, "integer overflow")
-        } else {
-            w->fail_if(b, carry, loc, "integer overflow")
-        }
+        w->fail_if(b, carry, loc, "integer overflow")
     }
     for i in 0..<n {
         w.graph->write_at(home, i * 8, result[usize(i)])
@@ -177,9 +168,14 @@ fn (w: mut BodyLowering)->word_pairs(n: u32, x: ValueId, y: ValueId, swap: bool)
     return words
 }
 
-fn (w: mut BodyLowering)->carry(pair: [2]ValueId, input: ?ValueId, sub: bool, bit: bool) ValueId {
-    let op = Op.Carry{ pair: pair, input: input, sub: sub, bit: bit }
-    if bit {
+fn (w: mut BodyLowering)->carry(
+    pair: [2]ValueId,
+    input: ?ValueId,
+    sub: bool,
+    part: CarryPart,
+) ValueId {
+    let op = Op.Carry{ pair: pair, input: input, sub: sub, part: part }
+    if part != CarryPart.Word {
         return w.graph->emit(Lane.Bool, op)
     }
     return w.graph->emit(WIDE, op)
@@ -207,9 +203,9 @@ fn (w: mut BodyLowering)->apply_sign(words: mut [5]ValueId, n: usize, mask: Valu
     var borrow: ?ValueId = null
     for i in 0..<n {
         let flipped: ValueId = words[i]
-        words[i] = w->carry([flipped, mask], borrow, true, false)
+        words[i] = w->carry([flipped, mask], borrow, true, CarryPart.Word)
         if i + 1 < n {
-            borrow = w->carry([flipped, mask], borrow, true, true)
+            borrow = w->carry([flipped, mask], borrow, true, CarryPart.Carry)
         }
     }
 }
@@ -553,9 +549,9 @@ fn (w: mut BodyLowering)->wide_product(
         var carry: ?ValueId = null
         for j in 1..<count {
             let pair: [2]ValueId = [high[j], low[j]]
-            low[j] = w->carry(pair, carry, false, false)
+            low[j] = w->carry(pair, carry, false, CarryPart.Word)
             if j + 1 < count {
-                carry = w->carry(pair, carry, false, true)
+                carry = w->carry(pair, carry, false, CarryPart.Carry)
             }
         }
         // The shifted high halves plus the low halves give a word times a width-word integer.
@@ -567,9 +563,9 @@ fn (w: mut BodyLowering)->wide_product(
                 continue
             }
             let pair: [2]ValueId = [out[i + j], low[j]]
-            out[i + j] = w->carry(pair, carry, false, false)
+            out[i + j] = w->carry(pair, carry, false, CarryPart.Word)
             if j + 1 < count {
-                carry = w->carry(pair, carry, false, true)
+                carry = w->carry(pair, carry, false, CarryPart.Carry)
             }
         }
         if check_overflow && !signed {
@@ -600,9 +596,9 @@ fn (w: mut BodyLowering)->wide_product(
             var borrow: ?ValueId = null
             for i in 0..<start {
                 let pair: [2]ValueId = [out[start + i], correction[i]]
-                out[start + i] = w->carry(pair, borrow, true, false)
+                out[start + i] = w->carry(pair, borrow, true, CarryPart.Word)
                 if i + 1 < start {
-                    borrow = w->carry(pair, borrow, true, true)
+                    borrow = w->carry(pair, borrow, true, CarryPart.Carry)
                 }
             }
         }

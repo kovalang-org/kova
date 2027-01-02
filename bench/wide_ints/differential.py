@@ -75,7 +75,11 @@ fn remainder<T: std::Integer>(x: T, y: T) T {{var z: T = x; z %= y; return z}}''
         results.extend(['-(a >> 1)', f'{t}.wrap(u{bits}.wrap(a))',
                         f'{t}.wrap(u{bits}.checked(a) ?? 77)', 'a % (d | 1)', 'denom',
                         f'{t}({half}.wrap(a)) * {t}({half}.wrap(b))',
-                        f'73 * {t}({half}.wrap(b))', 'a * (b & 1)', 'a * 1'])
+                        f'73 * {t}({half}.wrap(b))', 'a * (b & 1)', 'a * 1',
+                        # Opposite signs for addition, equal signs for subtraction: keep all
+                        # other bits, including carries and borrows into the sign word.
+                        f'a + ((b & {t}.MAX) | (~a & {t}.MIN))',
+                        f'a - ((b & {t}.MAX) | (a & {t}.MIN))'])
     results.extend(extra)
     size = len(results) * n + 80
     writes = '\n'.join(f'put(mut out[0..], i * {size} + {j*n}, {op})' for j, op in enumerate(results))
@@ -164,7 +168,12 @@ def signed_stream(bits, a, b, denom):
     common = signed_answers(bits, a, b, denom)
     top = 1 << (bits // 2 - 1)
     x, y = ((v + top) % (2 * top) - top for v in (a, b))
-    return (*common, x*y, 73*y, a*(b & 1), a)
+    left, right = common[:2]
+    sign = 1 << (bits - 1)
+    magnitude = right % sign
+    return (*common, x*y, 73*y, a*(b & 1), a,
+              left + (magnitude - sign if left >= 0 else magnitude),
+              left - (magnitude - sign if left < 0 else magnitude))
 
 
 def check(kova, bits, count, work, signed=False, trees=0):
@@ -191,6 +200,10 @@ def check(kova, bits, count, work, signed=False, trees=0):
             raw, want = bytearray(), bytearray()
             for i in range(BATCH):
                 triple = operands(rng, bits, start + i)
+                if signed and start + i < 16:
+                    sign = 1 << (bits - 1)
+                    edge = (sign, sign - 1, 0, mask)
+                    triple = edge[i // 4], edge[i % 4], 1
                 for x in triple:
                     raw += x.to_bytes(n, 'little')
                 for x in oracle(bits, *triple):

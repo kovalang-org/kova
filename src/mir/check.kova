@@ -112,7 +112,7 @@ fn (m: Func).param_run(i: Inst) Span {
 }
 
 // Check at emission too: a missing producer must never silently read unrelated flags.
-fn (m: Func).carry_before(x: Allocator, at: usize, input: u32, sub: bool) bool {
+fn (m: Func).carry_before(x: Allocator, at: usize, input: u32, sub: bool, overflow: bool) bool {
     if at == 0 || input == NONE {
         return false
     }
@@ -125,29 +125,32 @@ fn (m: Func).carry_before(x: Allocator, at: usize, input: u32, sub: bool) bool {
             return (
                 prior.op.output == input
                 && prior.op.sub == sub
+                && prior.op.overflow == overflow
                 && x.scan.points[at - 1].def != NO_PREG
             )
         }
-        Op.SeedCarry => return prior.op.output == input && prior.op.sub == sub
+        Op.SeedCarry => return !overflow && prior.op.output == input && prior.op.sub == sub
         _ => return false
     }
 }
 
-fn (m: Func).carry_after(at: usize, output: u32, sub: bool) bool {
+fn (m: Func).carry_after(at: usize, output: u32, sub: bool, overflow: bool) bool {
     if output == NONE {
-        return true
+        return !overflow
     }
     if at + 1 >= m.insts.len() || m.insts[at + 1].block != m.insts[at].block {
         return false
     }
     let next: Op = m.insts[at + 1].op
     match next {
-        Op.Carry => return next.input == output && next.sub == sub
-        Op.ReadCarry => return next.input == output && next.sub == sub
+        Op.Carry => return !overflow && next.input == output && next.sub == sub
+        Op.ReadCarry => return next.overflow == overflow && next.input == output && next.sub == sub
         Op.Branch => {
             let cmp: ?BranchCompare = next.cmp
             match cmp {
-                BranchCompare.Carry => return cmp.input == output && cmp.sub == sub
+                BranchCompare.Carry => {
+                    return cmp.overflow == overflow && cmp.input == output && cmp.sub == sub
+                }
                 null, _ => return false
             }
         }
@@ -243,7 +246,7 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
                     let cmp: ?BranchCompare = op.cmp
                     match cmp {
                         BranchCompare.Carry => {
-                            if !m.carry_before(x, at, cmp.input, cmp.sub) {
+                            if !m.carry_before(x, at, cmp.input, cmp.sub, cmp.overflow) {
                                 return AllocationFault.MissingCompareFlags
                             }
                         }
@@ -253,14 +256,17 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
                 Op.Carry => {
                     if (
                         !emitted
-                        || !m.carry_after(at, op.output, op.sub)
-                        || (op.input != NONE && !m.carry_before(x, at, op.input, op.sub))
+                        || !m.carry_after(at, op.output, op.sub, op.overflow)
+                        || (op.input != NONE && !m.carry_before(x, at, op.input, op.sub, false))
                     ) {
                         return AllocationFault.MissingCompareFlags
                     }
                 }
                 Op.ReadCarry => {
-                    if !m.carry_before(x, at, op.input, op.sub) {
+                    if (
+                        (op.overflow && i.dst != null && m.dst_lane(i) != core::Lane.Bool)
+                        || !m.carry_before(x, at, op.input, op.sub, op.overflow)
+                    ) {
                         return AllocationFault.MissingCompareFlags
                     }
                     choices = op.choices

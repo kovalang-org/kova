@@ -1012,7 +1012,7 @@ fn (s: Simplify).fold(g: Graph, ix: Index, op: Op, ty: Lane, i: usize) ?Fold {
             }
             return konst(ty, (a << bits) | (b >> (64 - bits)))
         }
-        Op.Carry => return s.fold_carry(g, ix, i, op.pair, op.input, op.sub, op.bit)
+        Op.Carry => return s.fold_carry(g, ix, i, op.pair, op.input, op.sub, op.part)
         Op.BitCount => {
             let raw: ?u64 = s.literal(g, ix, op.value)
             if raw == null {
@@ -1581,7 +1581,7 @@ fn (s: Simplify).word_limit(g: Graph, ix: Index, v: ValueId, depth: u32) u64 {
             }
         }
         Op.Carry => {
-            if !op.sub && !op.bit {
+            if !op.sub && op.part == core::CarryPart.Word {
                 return s.sum_limit(g, ix, op.pair, op.input != null, depth - 1) ?? u64.MAX
             }
         }
@@ -1916,15 +1916,28 @@ fn (s: Simplify).fold_carry(
     pair: [2]ValueId,
     input: ?ValueId,
     sub: bool,
-    bit: bool,
+    part: core::CarryPart,
 ) ?Fold {
+    let bit: bool = part != core::CarryPart.Word
     let a: ?u64 = s.literal(g, ix, pair[0])
     let b: ?u64 = s.literal(g, ix, pair[1])
     var incoming: ?u64 = 0
     if input != null {
         incoming = s.literal(g, ix, input)
     }
-    if a != null && b != null && incoming != null {
+    if part == core::CarryPart.Overflow {
+        if a != null && b != null && incoming != null {
+            var y: u64 = b
+            if sub {
+                y = ~b
+            }
+            let result: u64 = a +% y +% (incoming ^ u64(sub))
+            return boolean((((a ^ result) & (y ^ result)) >> 63) != 0)
+        }
+        if incoming != 0 {
+            return null
+        }
+    } else if a != null && b != null && incoming != null {
         // With an incoming one, equality also borrows. For a sum the same boundary is reached when
         // b plus the incoming one wraps to zero.
         if sub {
@@ -1939,7 +1952,7 @@ fn (s: Simplify).fold_carry(
         }
         return konst(core::WIDE, sum)
     }
-    if sub && a == 0 {
+    if part != core::CarryPart.Overflow && sub && a == 0 {
         var flag: ?ValueId = null
         if input == null {
             let rhs: ?Op = s.def_op(g, ix, pair[1])
@@ -1965,12 +1978,17 @@ fn (s: Simplify).fold_carry(
             }
             if input == null {
                 return Fold.Rewrite{
-                    op: Op.Carry{ pair: [pair[0], pair[0]], input: flag, sub: true, bit: false },
+                    op: Op.Carry{
+                        pair: [pair[0], pair[0]],
+                        input: flag,
+                        sub: true,
+                        part: core::CarryPart.Word,
+                    },
                 }
             }
         }
     }
-    if bit && !sub && s.sum_limit(g, ix, pair, input != null, 4) != null {
+    if part == core::CarryPart.Carry && !sub && s.sum_limit(g, ix, pair, input != null, 4) != null {
         return boolean(false)
     }
     if incoming != 0 {
@@ -1983,7 +2001,7 @@ fn (s: Simplify).fold_carry(
         return Fold.Value{ value: s.value(pair[usize(b != 0)]) }
     }
     if input != null {
-        return Fold.Rewrite{ op: Op.Carry{ pair: pair, input: null, sub: sub, bit: bit } }
+        return Fold.Rewrite{ op: Op.Carry{ pair: pair, input: null, sub: sub, part: part } }
     }
     return null
 }
@@ -2001,7 +2019,7 @@ fn (s: Simplify).prior_mask(g: Graph, ix: Index, i: usize, flag: ValueId) ?Value
         match prev {
             Op.Carry => {
                 if (
-                    !prev.bit
+                    prev.part == core::CarryPart.Word
                     && prev.sub
                     && prev.input == flag
                     && s.literal(g, ix, prev.pair[0]) == 0
