@@ -82,6 +82,8 @@ REWRITTEN_FILES = {
     # Declared equality, branch initialization, and formatted conditions.
     'lox': {'src/classes.kova', 'src/interpreter.kova', 'src/interpreter.test.kova',
             'src/number.kova', 'src/parser.kova', 'src/resolver.kova', 'src/scanner.kova', 'src/value.kova'},
+    # The same spigot and hash with 64-bit limbs and u128 products.
+    'wide_ints': {'src/main.kova'},
     'nbody': {'src/main.kova'},
     'raytrace': {'src/camera.kova', 'src/main.kova', 'src/scene.kova', 'src/vec.kova'},
     # The checksum printed rather than asserted inside the program.

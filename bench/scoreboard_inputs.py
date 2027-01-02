@@ -252,7 +252,7 @@ mark('ownership_churn/nested', CGR, 'same', 'copy key and four strings per entry
 mark('ownership_churn/records', CGR, 'same', 'five layers returning records by value')
 mark('math_fns/blackscholes math_fns/softmax math_fns/trig', CGR, 'same', 'matching f64 formulas and math calls')
 mark('wide_ints/mulhash', CGR, 'same', 'xor both halves of wide product')
-mark('wide_ints/pidigits', CGR, 'different', '64-bit instead of 32-bit limbs')
+mark('wide_ints/pidigits', CGR, 'same', '64-bit limbs and double-width products')
 mark('num_text/prices num_text/roundtrip', 'go rust', 'same', 'short decimal and bit check')
 mark('num_text/prices num_text/roundtrip', 'c-handwritten', 'different', 'parallel arrays and 17-digit precision')
 mark('string_keys/count', 'c-handwritten rust', 'same', 'copy missed keys into map')
