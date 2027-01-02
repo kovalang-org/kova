@@ -15,7 +15,7 @@
 
 // SysV's callee-saved registers and floating-point control state survive the
 // call. Each suspended invocation eventually returns once on its own stack;
-// only CPU stacks can return on a different thread.
+// in the movable runtime that can be on a different thread.
 struct kova_fiber_context {
     uintptr_t sp;
     uintptr_t regs[6];

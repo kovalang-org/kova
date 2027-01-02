@@ -3,9 +3,8 @@
 
 // One lazy, process-lifetime watcher for real HTTP handlers, independent of
 // the task scheduler. A blocking poll only tells it the epoll fd is readable.
-// Fetching the records, requesting their stops, and removing a registration
-// all take the same lock: no event with a stale pointer can survive unwatch,
-// even if the next exchange uses the same fd or reuses the stop's address.
+// Fetch and deliver under the same lock as unwatch and final removal.
+// No stop pointer survives unwatch, and no socket pointer survives close.
 KOVA_STATE struct kova_word_lock kova_net_watch_lock = KOVA_WORD_LOCK_INIT;
 KOVA_STATE int kova_net_watch_epoll = -1;
 
@@ -21,14 +20,18 @@ static void *kova_net_watch_run(void *arg) {
         struct epoll_event events[32];
         const int n = epoll_wait(epoll, events, sizeof events / sizeof *events, 0);
         if (n < 0 && errno != EINTR) kova_panic("could not read epoll events", at);
-        for (int i = 0; i < n; i++) kova_stop_cancel(events[i].data.ptr, KOVA_CANCELLED, NULL);
+        for (int i = 0; i < n; i++) {
+            struct kova_sock *s = events[i].data.ptr;
+            s->watch_fired = true;
+            if (s->watch != NULL) kova_stop_cancel(s->watch, KOVA_CANCELLED, NULL);
+        }
         kova_word_lock_drop(&kova_net_watch_lock);
     }
 }
 
 // Watch only end-of-stream or errors (EPOLLERR and EPOLLHUP are implicit),
 // never readability. RDHUP sees FIN even behind unread bytes.
-KOVA_SYS void kova_sys_hangup_watch(int fd, void *gone, const char *at) {
+KOVA_SYS void kova_real_net_watch(struct kova_sock *s, void *gone, const char *at) {
     kova_word_lock_take(&kova_net_watch_lock);
     const bool start = kova_net_watch_epoll < 0;
     if (start) {
@@ -36,17 +39,41 @@ KOVA_SYS void kova_sys_hangup_watch(int fd, void *gone, const char *at) {
         if (kova_net_watch_epoll < 0)
             kova_panic("could not start the HTTP disconnect watcher", at);
     }
-    struct epoll_event event = {.events = EPOLLRDHUP | EPOLLONESHOT, .data.ptr = gone};
-    if (epoll_ctl(kova_net_watch_epoll, EPOLL_CTL_ADD, fd, &event) != 0)
-        kova_panic("could not register a socket with the HTTP disconnect watcher", at);
+    // Reuse the registration across handlers. A disconnect between
+    // handlers can consume the one shot too: sample the level again.
+    s->watch = gone;
+    if (!s->watch_registered || s->watch_fired) {
+        struct epoll_event event = {.events = EPOLLRDHUP | EPOLLONESHOT, .data.ptr = s};
+        if (epoll_ctl(kova_net_watch_epoll, s->watch_registered ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, s->fd, &event) != 0)
+            kova_panic("could not register a socket with the HTTP disconnect watcher", at);
+        s->watch_registered = true;
+        s->watch_fired = false;
+    }
     kova_word_lock_drop(&kova_net_watch_lock);
     if (start && kova_service_start(kova_net_watch_run, &kova_net_watch_epoll) != 0)
         kova_panic("could not start the HTTP disconnect watcher", at);
 }
 
-KOVA_SYS void kova_sys_hangup_unwatch(int fd, const char *at) {
-    kova_word_lock_take(&kova_net_watch_lock);
-    if (epoll_ctl(kova_net_watch_epoll, EPOLL_CTL_DEL, fd, NULL) != 0)
+static void kova_net_remove_watch(struct kova_sock *s, const char *at) {
+    if (epoll_ctl(kova_net_watch_epoll, EPOLL_CTL_DEL, s->fd, NULL) != 0)
         kova_panic("could not unregister a socket from the HTTP disconnect watcher", at);
+    s->watch_registered = false;
+}
+
+KOVA_SYS void kova_real_net_unwatch(struct kova_sock *s, const char *at) {
+    kova_word_lock_take(&kova_net_watch_lock);
+    s->watch = NULL;
+    // Keep a watch only once the socket has been reused. Otherwise
+    // closing a one-request connection wakes the watcher for nothing.
+    if (!s->watch_seen) {
+        kova_net_remove_watch(s, at);
+        s->watch_seen = true;
+    }
+    kova_word_lock_drop(&kova_net_watch_lock);
+}
+
+KOVA_SYS void kova_sys_hangup_close(struct kova_sock *s, const char *at) {
+    kova_word_lock_take(&kova_net_watch_lock);
+    kova_net_remove_watch(s, at);
     kova_word_lock_drop(&kova_net_watch_lock);
 }

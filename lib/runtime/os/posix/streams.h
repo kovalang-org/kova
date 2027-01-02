@@ -119,6 +119,12 @@ static void kova_stream_run(void *data) {
 }
 
 #ifdef KOVA_INTERNAL_IO_EPOLL
+#ifdef KOVA_CPU_FIBERS
+static bool kova_stream_direct(void (*run)(void *), void *data) {
+    return run == kova_stream_run && ((struct kova_stream_transfer *)data)->mode == KOVA_STREAM_DIRECT;
+}
+#endif
+
 // Borrowed calls that can finish on the worker. Even a read-only close goes to a helper:
 // it can drop the last reference to an unlinked file and free its blocks.
 static bool kova_disk_now(void (*run)(void *), void *data) {

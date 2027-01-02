@@ -507,12 +507,12 @@ KOVA_SYS void kova_io_park_until(const struct kova_stop *stop, uint64_t until, c
 #ifdef KOVA_SYS_THREAD_NEVER_SLEEPS
 KOVA_SYS void kova_io_switch(void);
 #endif
+#ifndef KOVA_CPU_FIBERS
 // Whether this thread is the one that empties the inbox `wake`, and is sure to before it next sleeps
 // or goes back to the event loop: a wake then needs no post. False is never wrong. On any thread,
 // under `wake`'s lock and the waker's.
 KOVA_SYS bool kova_wake_is_local(const struct kova_wait_wake *wake);
 
-#ifndef KOVA_CPU_FIBERS
 // Takes over `kova_thread_go(kova_cpu_worker, t, t->at)`, the start of a thread for the `cpu` task
 // `t`, to make it soon and off the running task's stack; false to have it made at once. On any
 // thread, which may hold the group's lock.

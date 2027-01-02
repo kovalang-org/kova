@@ -165,6 +165,40 @@ static void kova_io_release(void *data) {
     } while (job != NULL);
 }
 
+#ifdef KOVA_CPU_FIBERS
+static bool kova_stream_direct(void (*run)(void *), void *data);
+
+// A direct transfer may block, but needs no helper's own waiter or
+// callbacks. Lend this very thread instead. Count it against the native
+// bound, leaving room for a normal helper to drain queued jobs.
+static bool kova_io_lend(void (*run)(void *), void *data, const struct kova_stop *stop) {
+    kova_word_lock_take(&kova_native.lock);
+    if (kova_native.threads + 1 >= kova_native_threads || kova_native.count ||
+        kova_native.submitters.first != NULL || kova_stop_reason(stop)) {
+        kova_word_lock_drop(&kova_native.lock);
+        return false;
+    }
+    kova_native.threads++;
+    kova_native.running++;
+    kova_word_lock_drop(&kova_native.lock);
+    struct kova_cpu_slots *cpu = kova_cpu_current();
+    kova_word_lock_take(&cpu->lock);
+    cpu->io_running--;
+    kova_cpu_unlock(cpu);
+    run(data);
+    const int saved = errno;
+    kova_word_lock_take(&kova_native.lock);
+    kova_native.threads--;
+    kova_native.running--;
+    kova_word_lock_drop(&kova_native.lock);
+    kova_word_lock_take(&cpu->lock);
+    cpu->io_running++;
+    kova_io_turn_locked(cpu);
+    errno = saved;
+    return true;
+}
+#endif
+
 // A disk call made on the worker doesn't park, as one that a helper makes does. So that a task
 // with only such calls doesn't keep the worker, every 16th gives the others a turn.
 KOVA_LOCAL(unsigned, kova_io_disk_calls)
@@ -183,7 +217,10 @@ static uint8_t kova_io_borrow_until(void (*run)(void *), void *data, const struc
         return 0;
     }
     errno = initial_errno;
-    struct kova_io_job job = {.run = run, .data = data, .stop = stop, .error = errno};
+#ifdef KOVA_CPU_FIBERS
+    if (kova_stream_direct(run, data) && kova_io_lend(run, data, stop)) return 0;
+#endif
+    struct kova_io_job job = {.run = run, .data = data, .stop = stop, .error = initial_errno};
     kova_word_lock_take(&kova_native.lock);
     uint8_t stopped = 0;
     if ((kova_native.running + kova_native.count >= kova_native_threads ||

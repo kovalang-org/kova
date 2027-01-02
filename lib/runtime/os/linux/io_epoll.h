@@ -15,30 +15,37 @@ struct kova_io_bucket {
     struct kova_io_fd *by_fd, *by_token;
 };
 
-// Each worker owns its dispatcher and started stacks. Only its queue of
+// With movable stacks one poller owns the fd and timer indexes under
+// the scheduler lock. Otherwise each worker owns its dispatcher and started stacks. Only its queue of
 // admitted, unstarted records and its wake inbox are shared. The root drives from its
 // native stack at waits and successful accepts; the other workers run a loop.
 struct kova_io_worker {
     struct kova_io_pool *pool;
+#ifdef KOVA_CPU_FIBERS
+    size_t pending, outside_io;
+#else
     pthread_t thread;
     // Under pool->lock. Load includes running/parked stacks; queued does not.
     struct kova_task *first, *last;
     size_t load, queued;
 
-#ifndef KOVA_CPU_FIBERS
     // Reserved CPU starts from this worker's current fiber; only it sees them.
     struct kova_task *cpu_first, *cpu_last;
-#endif
     struct kova_fiber_context native;
     struct kova_io_wait *parked;
+#endif
+
     struct kova_io_heap timers, ready;
     struct kova_io_bucket *fds;
     size_t fd_count, fd_cap;
     uint64_t generation, age;
     size_t page;
     int epoll;
+#ifndef KOVA_CPU_FIBERS
     size_t stack_count;
     void *stacks[16];
+#endif
+
     // Buffered kernel records contain only tokens, never pointers to arms.
     struct epoll_event events[32];
     size_t event_next, event_count;
@@ -53,6 +60,7 @@ struct kova_io_worker {
 #endif
 };
 
+#ifndef KOVA_CPU_FIBERS
 struct kova_io_pool {
     struct kova_group *root;
     struct kova_word_lock lock; // Below the group lock. Never held across dispatch.
@@ -76,6 +84,8 @@ struct kova_io_fiber {
     bool done;
 };
 
+#endif
+
 // One registration per live fd *on this worker*. Sockets can move between
 // workers. Independent halves can wait in different epolls at the same time;
 // each call keeps its part live through retirement (see net.h).
@@ -96,9 +106,14 @@ struct kova_io_arm {
 // Lives on the waiting stack, native or fiber. A native wait drives dispatch
 // on that same stack until retired; it needs no second stack or fiber switch.
 struct kova_io_wait {
+#ifdef KOVA_CPU_FIBERS
+    struct kova_waiter *target;
+    bool outside_io;
+#else
     struct kova_io_fiber *fiber;
     struct kova_io_wait *next, **link;
     struct kova_waiter waiter;
+#endif
     // In exactly one indexed heap, or neither (slot == 0).
     size_t slot; // One-based.
     uint64_t rank, age;
@@ -113,6 +128,13 @@ struct kova_io_wait {
     bool armed;
 };
 
+// A join parks rather than running another I/O task on its own stack.
+static inline struct kova_task *kova_io_help(struct kova_group *g) {
+    (void)g;
+    return NULL;
+}
+
+#ifndef KOVA_CPU_FIBERS
 // Runtime helpers on this thread share the worker and its current fiber.
 #define kova_io_current (kova_state_here()->io_current)
 #define kova_io_owner (kova_state_here()->io_owner)
@@ -165,12 +187,6 @@ static void kova_io_enqueue(struct kova_task *t, const char *at) {
     kova_word_lock_drop(&pool->lock);
 }
 
-// An epoll worker never helps a CPU join: a computation could stall its I/O tasks.
-static inline struct kova_task *kova_io_help(struct kova_group *g) {
-    (void)g;
-    return NULL;
-}
-
 static void kova_io_unmap_stack(struct kova_io_worker *w, void *mapping) {
     // Another stack may be mapped over a part of this one: forget its bounds.
     kova_stack_asked = (struct kova_stack_room){0};
@@ -190,6 +206,8 @@ static void kova_io_cache_stack(struct kova_io_worker *w, void *mapping) {
     }
 }
 
+#endif
+
 // Both CPU and I/O stacks grow down towards a guard page.
 static char *kova_fiber_map(size_t page, const char *at) {
     const size_t len = page + KOVA_STACK_SIZE;
@@ -199,6 +217,7 @@ static char *kova_fiber_map(size_t page, const char *at) {
     return stack;
 }
 
+#ifndef KOVA_CPU_FIBERS
 static char *kova_io_stack(struct kova_io_worker *w, const char *at) {
     if (w->stack_count != 0) return w->stacks[--w->stack_count];
     return kova_fiber_map(w->page, at);
@@ -383,7 +402,6 @@ static void *kova_io_hold_watch(void *arg) {
 }
 #endif
 
-#ifndef KOVA_CPU_FIBERS
 // Retain the reserved slot, but leave thread supply (which may have to create
 // a pthread) to the dispatcher. Spawn and any group locks stay on the fiber.
 static bool kova_io_defer_cpu_start(struct kova_task *t) {
@@ -395,7 +413,6 @@ static bool kova_io_defer_cpu_start(struct kova_task *t) {
     w->cpu_last = t;
     return true;
 }
-#endif
 
 #if __has_feature(thread_sanitizer)
 // ThreadSanitizer runs a signal handler at once only on a thread blocked in a call it
@@ -447,7 +464,6 @@ static void kova_io_run(struct kova_io_fiber *f) {
     state->io_current = NULL;
     kova_io_restore_state(state, root);
     struct kova_io_worker *w = f->owner;
-#ifndef KOVA_CPU_FIBERS
     if (w->cpu_first != NULL) {
         // The fiber closed its watchdog turn before swapping back here.
         struct kova_task *t = w->cpu_first;
@@ -459,7 +475,6 @@ static void kova_io_run(struct kova_io_fiber *f) {
             t = next;
         } while (t != NULL);
     }
-#endif
     if (!f->done) return; // Parked; its stack and stop chain are still live.
 
 #if __has_feature(thread_sanitizer)
@@ -528,6 +543,8 @@ static void kova_io_start(struct kova_io_worker *w, struct kova_task *t) {
                                .owner = w, .job = t};
     kova_io_run(f);
 }
+
+#endif
 
 static size_t kova_io_bucket(uint64_t key, size_t cap) {
     key ^= key >> 33;
@@ -675,6 +692,7 @@ static void kova_io_heap_remove(struct kova_io_worker *w, struct kova_io_wait *w
     wait->slot = 0;
 }
 
+#ifndef KOVA_CPU_FIBERS
 static void kova_io_make_ready(struct kova_io_worker *w, struct kova_io_wait *wait) {
     if (wait->ready) return;
     kova_io_heap_remove(w, wait);
@@ -690,22 +708,37 @@ static void kova_io_set_timer(struct kova_io_worker *w, struct kova_io_wait *wai
     if (due != UINT64_MAX) kova_io_heap_add(&w->timers, wait, due);
 }
 
+#endif
+
 // Retire only this operation. Rearm survivors before retry or cleanup, and
 // unlink from the stop registry before the waiting stack can be freed.
 static void kova_io_retire(struct kova_io_worker *w, struct kova_io_wait *wait) {
+#ifndef KOVA_CPU_FIBERS
     *wait->link = wait->next;
     if (wait->next != NULL) wait->next->link = wait->link;
+#endif
     kova_io_heap_remove(w, wait);
     for (size_t i = 0; i < wait->count; i++) {
         struct kova_io_arm *a = &wait->arms[i];
         *a->link = a->next;
         if (a->next != NULL) a->next->link = a->link;
+#ifdef KOVA_CPU_FIBERS
+        // A socket keeps its one-shot registration until close.
+        // A later wait replaces the token and samples the level with MOD.
+        if (a->fd->arms == NULL && wait->socket_waits != NULL) continue;
+#endif
         kova_io_sync_fd(w, a->fd, false, "a block's wait");
     }
+#ifdef KOVA_CPU_FIBERS
+    w->pending--;
+    if (wait->outside_io) w->outside_io--;
+    wait->armed = false;
+#else
     kova_wait_retire(&wait->waiter);
     if (wait->socket_waits != NULL) __atomic_sub_fetch(wait->socket_waits, 1, __ATOMIC_RELAXED);
     wait->armed = false;
     if (wait->fiber != NULL) kova_io_run(wait->fiber);
+#endif
 }
 
 // Keep sub-millisecond timers when the kernel supports them (Linux 5.11).
@@ -732,6 +765,7 @@ static void kova_io_poll(struct kova_io_worker *w, uint64_t until) {
     w->event_count = n > 0 ? (size_t)n : 0;
 }
 
+#ifndef KOVA_CPU_FIBERS
 static void kova_io_enter_worker(struct kova_io_worker *w, const char *at) {
 #ifdef KOVA_TRACE
     w->held_tid = (pid_t)syscall(SYS_gettid);
@@ -750,6 +784,8 @@ static void kova_io_enter_worker(struct kova_io_worker *w, const char *at) {
     kova_io_group = w->pool->root;
 }
 
+#endif
+
 static void kova_io_init_worker(struct kova_io_worker *w, struct kova_io_pool *pool, size_t page, const char *at) {
     // The first park can be a standard stream write, even with another
     // standard stream closed. Never leave a private fd in a stdio slot.
@@ -761,6 +797,7 @@ static void kova_io_init_worker(struct kova_io_worker *w, struct kova_io_pool *p
         kova_panic("can't start the internal epoll worker", at);
 }
 
+#ifndef KOVA_CPU_FIBERS
 // Only inbox entries need a stop recheck. Timeouts and grace cutoffs already
 // known to the worker are represented by one timer per operation.
 static bool kova_io_dispatch_wait(struct kova_io_worker *w) {
@@ -788,6 +825,10 @@ static bool kova_io_dispatch_wait(struct kova_io_worker *w) {
     return true;
 }
 
+#else
+static void kova_poll_notify(struct kova_waiter *me);
+#endif
+
 // An arm can retire or acquire a new token while its event is buffered.
 // Resolve on delivery, then run only the oldest matching arm on this fd.
 static bool kova_io_deliver(struct kova_io_worker *w, struct epoll_event event) {
@@ -803,9 +844,29 @@ static bool kova_io_deliver(struct kova_io_worker *w, struct epoll_event event) 
     }
     if (matched == NULL) return false;
     kova_io_retire(w, matched);
+#ifdef KOVA_CPU_FIBERS
+    kova_poll_notify(matched->target);
+#endif
     return true;
 }
 
+static bool kova_io_arm_fds(struct kova_io_worker *w, struct kova_io_wait *wait, const int *fds,
+                            size_t count, bool shared, const char *at) {
+    for (size_t i = 0; i < count; i++) {
+        struct kova_io_fd *fd = kova_io_get_fd(w, fds[i], at);
+        struct kova_io_arm *a = &wait->arms[i];
+        *a = (struct kova_io_arm){.fd = fd, .wait = wait, .next = fd->arms, .link = &fd->arms};
+        if (fd->arms != NULL) fd->arms->link = &a->next;
+        fd->arms = a;
+        // Only a single shared fd can be refused. Owned fds must arm.
+        if (!kova_io_sync_fd(w, fd, shared && count == 1, at)) return false;
+    }
+    return true;
+}
+
+#ifdef KOVA_CPU_FIBERS
+static void kova_io_park_fds(const int *, size_t, uint32_t, unsigned *, const struct kova_stop *, uint64_t, bool, const char *);
+#else
 // One start, one non-fd wake and one fd operation per turn, even with a
 // full kernel batch. Rearming survivors asks epoll for the current level.
 static bool kova_io_step(struct kova_io_worker *w, bool block) {
@@ -923,15 +984,7 @@ static void kova_io_park_fds(const int *fds, size_t count, uint32_t interests, u
     struct kova_io_wait wait = {.fiber = kova_io_current, .waiter = {.owner = &w->wake, .active = true},
                                 .count = count, .socket_waits = socket_waits, .interests = interests, .until = until};
     if (kova_wait_begin(&wait.waiter, stop) != 0) goto not_armed;
-    for (size_t i = 0; i < count; i++) {
-        struct kova_io_fd *fd = kova_io_get_fd(w, fds[i], at);
-        struct kova_io_arm *a = &wait.arms[i];
-        *a = (struct kova_io_arm){.fd = fd, .wait = &wait, .next = fd->arms, .link = &fd->arms};
-        if (fd->arms != NULL) fd->arms->link = &a->next;
-        fd->arms = a;
-        // Only a single shared fd can be refused. Owned fds must arm.
-        if (!kova_io_sync_fd(w, fd, shared && count == 1, at)) goto not_armed;
-    }
+    if (!kova_io_arm_fds(w, &wait, fds, count, shared, at)) goto not_armed;
     if (socket_waits != NULL) __atomic_add_fetch(socket_waits, 1, __ATOMIC_RELAXED);
     kova_io_suspend(w, &wait, at);
     errno = saved;
@@ -967,14 +1020,21 @@ static void kova_io_park_notified(struct kova_word_lock *lock, struct kova_waite
     errno = saved;
 }
 
+#endif
+
 // A readiness hint for one real TCP operation (or just a stop, with fd -1).
 // The caller rechecks the stock stop before retrying the syscall.
 KOVA_FN bool kova_io_park(int fd, uint32_t interests, unsigned *socket_waits, const struct kova_stop *stop, const char *at) {
+#ifdef KOVA_CPU_FIBERS
+    if (!kova_cpu_can_park()) return false;
+#else
     if (kova_io_group == NULL) return false;
+#endif
     kova_io_park_fds(&fd, fd < 0 ? 0 : 1, interests, socket_waits, stop, UINT64_MAX, false, at);
     return true;
 }
 
+#ifndef KOVA_CPU_FIBERS
 static void kova_io_end(struct kova_group *g) {
     if (kova_io_group != g) return;
     const char *at = "a block's wait";
@@ -1017,6 +1077,7 @@ static void kova_io_end(struct kova_group *g) {
     kova_io_group = NULL;
     errno = saved;
 }
+#endif
 #endif
 
 #ifndef KOVA_IO_TASK_SITE

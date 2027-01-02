@@ -44,7 +44,11 @@ KOVA_RT uint8_t kova_os_sleep(void *world, void *stop, uint64_t ns, const char *
     }
 #endif
 #ifdef KOVA_TASKS_SUSPEND
+#ifdef KOVA_CPU_FIBERS
+    if (world == NULL && kova_cpu_can_park()) {
+#else
     if (world == NULL && kova_io_group != NULL) {
+#endif
         if (ns != 0) {
             const uint64_t now = kova_sys_monotonic();
             const uint64_t until = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;

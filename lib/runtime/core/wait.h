@@ -22,7 +22,11 @@ struct kova_stop_wait {
 struct kova_wait_links {
     struct kova_wait_links *more;
     size_t used;
+#ifdef KOVA_CPU_FIBERS
+    struct kova_stop_wait entries[4];
+#else
     struct kova_stop_wait entries[8];
+#endif
 };
 
 enum { KOVA_NOTE_WAKEUP, KOVA_NOTE_IDLE, KOVA_NOTE_PARKED, KOVA_NOTE_READY };
@@ -41,7 +45,7 @@ struct kova_waiter {
     // A movable stack also publishes its saved frames through note.
     struct kova_cpu_stack *stack;
 #endif
-#ifdef KOVA_TASKS_SUSPEND
+#if defined(KOVA_TASKS_SUSPEND) && !defined(KOVA_CPU_FIBERS)
     struct kova_wait_wake *owner; // NULL for the native thread waiter.
     // Under owner->lock. The source may still hold a subscription after
     // retirement, but a retired wait must never reenter the inbox.
@@ -60,9 +64,9 @@ KOVA_LOCAL(struct kova_waiter, kova_me)
 KOVA_STATE struct kova_word_lock kova_stop_wait_lock = KOVA_WORD_LOCK_INIT;
 
 #ifdef KOVA_TASKS_SUSPEND
-// The outermost real-I/O group whose workers this thread dispatches on. Non-NULL only on those
-// workers, through the group's structured cleanup: `core/` asks no more of it than whether a wait
-// here suspends its task. A transport whose thread always does sets it once, to any group.
+// Non-NULL in an I/O place, through the group's structured cleanup.
+// The opener recognizes its outer group by address; other stacks only
+// need the marker. A transport that always suspends sets it once.
 #ifdef KOVA_SYS_THREAD_NEVER_SLEEPS
 // Every wait does, which the C compiler knows: a program has nothing of a thread's own waits.
 static struct kova_group *const kova_io_group = (struct kova_group *)-1;
@@ -89,7 +93,7 @@ __attribute__((unused)) static void kova_waiter_close(void) {
     kova_sys_wakeup_close(&kova_me.wakeup);
 }
 
-#ifdef KOVA_TASKS_SUSPEND
+#if defined(KOVA_TASKS_SUSPEND) && !defined(KOVA_CPU_FIBERS)
 static void kova_wake_unlink(struct kova_waiter *w) {
     if (w->pending_link == NULL) return;
     *w->pending_link = w->pending_next;
@@ -145,7 +149,7 @@ static void kova_wake(struct kova_waiter *w, bool source) {
         return;
     }
 #endif
-#ifdef KOVA_TASKS_SUSPEND
+#if defined(KOVA_TASKS_SUSPEND) && !defined(KOVA_CPU_FIBERS)
     struct kova_wait_wake *owner = w->owner;
     if (owner != NULL) {
         struct kova_thread_state *state = kova_word_lock_take(&owner->lock);
@@ -268,7 +272,7 @@ __attribute__((unused)) static void kova_wait_end(struct kova_waiter *me) {
 // worker's inbox. A second call does nothing.
 static void kova_wait_retire(struct kova_waiter *me) {
     kova_wait_end(me);
-#ifdef KOVA_TASKS_SUSPEND
+#if defined(KOVA_TASKS_SUSPEND) && !defined(KOVA_CPU_FIBERS)
     if (me->owner != NULL) kova_wake_retire(me);
 #endif
 }

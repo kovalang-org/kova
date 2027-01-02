@@ -5,7 +5,7 @@
 // arm64 one, on the hardware: an emulator runs on its host's order. A wake that a hand-off loses
 // hangs the suite, which its runner ends as a failure.
 //
-// Each pattern runs on an `io` group, whose tasks are fibers on the epoll workers or threads,
+// Each pattern runs on an `io` group, whose tasks use movable stacks, pinned fibers or threads,
 // as the build's I/O backend is, and on a `cpu` group, whose tasks run on the CPU pool:
 // - a channel passes records between producers and consumers, buffered and unbuffered;
 // - two tasks pass a record back and forth through unbuffered channels, each parking each time;
@@ -671,7 +671,7 @@ static bool block_carrier(struct job *j) {
 // but before it subscribes. No request remains to wake this stack.
 static void test_grace_before_subscription(void) {
     struct kova_stop base = {.until = UINT64_MAX};
-    struct kova_stop delayed = {.after = &base, .grace = UINT64_C(60000000000), .due = KOVA_CANCELLED};
+    struct kova_stop delayed = {.after = &base, .grace = UINT64_C(2000000), .due = KOVA_CANCELLED};
     CHECK(kova_stop_until(&delayed) == UINT64_MAX);
     struct kova_waiter me = {.stack = kova_cpu_on, .note = KOVA_NOTE_IDLE};
     kova_stop_cancel(&base, KOVA_CANCELLED, NULL);
@@ -680,7 +680,100 @@ static void test_grace_before_subscription(void) {
     kova_word_lock_take(&lock);
     kova_park_source(&lock, &waiting, &me, &delayed, kova_cpu_park_source, here);
     kova_word_lock_drop(&lock);
-    CHECK(waiting == NULL && delayed.waits == NULL && kova_stop_until(&delayed) != UINT64_MAX);
+    CHECK(waiting == NULL && delayed.waits == NULL && kova_stop_reason(&delayed) == KOVA_CANCELLED);
+}
+
+// The first deadline is far away. Once epoll has committed to that
+// sleep, an earlier I/O timer must interrupt it even on one CPU.
+struct poll_race {
+    int fd;
+    unsigned waits;
+    bool busy, done;
+};
+
+static bool watch_peer(struct job *j) {
+    struct poll_race *p = j->test;
+    struct kova_stop stop = {.until = kova_sys_monotonic() + UINT64_C(5000000000), .due = KOVA_TIMED_OUT};
+    errno = EDOM;
+    CHECK(kova_io_park(p->fd, EPOLLIN, &p->waits, &stop, here));
+    CHECK(errno == EDOM);
+    CHECK(kova_sys_monotonic() < stop.until);
+    char byte;
+    CHECK(read(p->fd, &byte, 1) == (ssize_t)j->index);
+    sigset_t mask;
+    stack_t alt;
+    CHECK(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0 && !sigismember(&mask, SIGSEGV));
+    CHECK(sigaltstack(NULL, &alt) == 0 && !(alt.ss_flags & SS_DISABLE));
+    __atomic_store_n(&p->done, true, __ATOMIC_RELEASE);
+    return false;
+}
+
+// A short transfer can finish before the looker runs, every time. On
+// one I/O place the returning writer must sample the socket itself.
+static void test_returning_writer(void) {
+    struct kova_cpu_slots *cpu = kova_cpu_current();
+    struct kova_group *io = open_group(true);
+    cpu->io_limit = 1;
+    cpu->looking = true; // Hold the looker back before the first worker starts.
+    int pair[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) == 0);
+    struct poll_race p = {.fd = pair[0]};
+    spawn(io, watch_peer, &p, 1);
+    kova_io_after_accept(here);
+    CHECK(p.waits == 1);
+    const uint8_t byte = 42;
+    struct kova_stream_transfer out = {.fd = pair[1], .events = POLLOUT, .buf.out = &byte, .count = 1};
+    CHECK(kova_io_lend(kova_stream_run, &out, NULL));
+    CHECK(out.n == 1 && p.done);
+    CHECK(close(pair[1]) == 0);
+    cpu->looking = false;
+    CHECK(!end_group(io));
+    kova_poll_close(p.fd, here);
+    CHECK(close(p.fd) == 0);
+}
+
+static bool busy_compute(struct job *j) {
+    struct poll_race *p = j->test;
+    __atomic_store_n(&p->busy, true, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&p->done, __ATOMIC_ACQUIRE)) { }
+    return false;
+}
+
+static void test_poll(void) {
+    struct kova_cpu_slots *cpu = kova_cpu_current();
+    for (int i = 0; i < 8; i++) {
+        int pair[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) == 0);
+        struct poll_race p = {.fd = pair[0]};
+        struct kova_group *g = open_group(false);
+        struct kova_group *io = open_group(true);
+        // In alternate rounds the socket itself has to make progress
+        // while the sole compute slot runs a task that never yields.
+        const bool socket_io = i % 2;
+        if (socket_io) {
+            kova_word_lock_take(&cpu->lock);
+            cpu->io_limit = 2; // Main and the reader, even on one CPU.
+            kova_word_lock_drop(&cpu->lock);
+        }
+        spawn(socket_io ? io : g, watch_peer, &p, 0);
+        for (;;) {
+            kova_word_lock_take(&cpu->lock);
+            const bool asleep = kova_poll_sleep && kova_poll_sleep != UINT64_MAX && kova_poller.pending;
+            kova_word_lock_drop(&cpu->lock);
+            if (asleep) break;
+            sched_yield();
+        }
+        spawn(g, busy_compute, &p, 0);
+        while (!__atomic_load_n(&p.busy, __ATOMIC_ACQUIRE)) sched_yield();
+        CHECK(kova_os_sleep(NULL, NULL, 1000000, here) == 0);
+        CHECK(close(pair[1]) == 0);
+        if (!socket_io) __atomic_store_n(&p.done, true, __ATOMIC_RELEASE);
+        CHECK(!end_group(io));
+        CHECK(!end_group(g));
+        CHECK(p.waits == 0);
+        kova_poll_close(p.fd, here);
+        CHECK(close(p.fd) == 0);
+    }
 }
 
 static void test_migration(void) {
@@ -696,6 +789,7 @@ static void test_migration(void) {
     // Still one slot. Every receiver must park before the last task can
     // request the stop. The whole wake list is sent after the lock drops.
     halt_parked(false, 2048);
+    test_poll();
     kova_word_lock_take(&cpu->lock);
     cpu->limit = kova_usable_cpus();
     kova_word_lock_drop(&cpu->lock);
@@ -726,6 +820,7 @@ static const struct {
 int main(int argc, char **argv) {
     kova_start();
 #ifdef KOVA_CPU_FIBERS
+    test_returning_writer();
     test_migration();
     test_grace_before_subscription();
 #endif

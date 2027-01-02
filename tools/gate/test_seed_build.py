@@ -524,7 +524,7 @@ class NativeBuild(unittest.TestCase):
                 # Only the static x86-64 release for the built-in linker may move CPU stacks.
                 movable = self.root / 'obj/x86_64-linux-musl/runtime-release/object.o'
                 self.assertEqual([cmd[-1] for cmd in commands if '-DKOVA_CPU_FIBERS=1' in cmd], [movable])
-                checked.assert_any_call(movable)
+                checked.assert_any_call(movable, movable=True)
                 for command in commands:
                     if '-fPIC' in command or f'--target={arch}-linux-musl' in command:
                         self.assertLessEqual(flags, set(command))

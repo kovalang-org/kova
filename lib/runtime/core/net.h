@@ -46,6 +46,9 @@ struct kova_sock {
     // What tells the active HTTP handler that its peer has gone. In a simulated world its stop, registered
     // in this world's turn; on the real OS what the system keeps for it.
     void *watch;
+    // A persistent disconnect registration belongs to the socket, not
+    // to any one handler. An event consumes its one shot.
+    bool watch_seen, watch_registered, watch_fired;
     bool reading;
     // Whether an idle http::Client pool owns this simulated connection.
     bool http_idle;

@@ -1,13 +1,15 @@
-"""Exhaust small CPU scheduler programs, including infinite polling schedules.
+"""Exhaust small scheduler programs, including infinite polling schedules.
 
 A step ends at a lock boundary, publication of a saved stack or a note exchange.
 Carriers are interchangeable: a continuation belongs to its stack, never to the
 thread that saved it. A carrier between saving and dispatch still owns its slot.
-The looker's finite delay is a choice of when to dispatch, not a clock tick.
-I/O work runs independently. Ignore allocation failure and assume fair OS threads,
-finite runtime critical sections and advancing time. Check the turn rule rather
-than assuming fair selection from the two queues.
+The queue model treats a finite delay as a choice of when to dispatch.
+Check separately that a looker can't keep renewing that delay.
+I/O has separate places but the same carriers and looker. Ignore allocation
+failure and assume fair OS threads, finite runtime critical sections and
+advancing time. Check the turn rule rather than assuming fair selection.
 """
+from itertools import permutations
 from typing import NamedTuple
 
 
@@ -29,6 +31,9 @@ class State(NamedTuple):
     looking: bool = False
     ready: tuple = ()
     woken: tuple = ()
+    io: tuple = ()
+    io_running: int = 0
+    io_carriers: int = 0
     events: frozenset = frozenset()
     panic: str = ''
     passes: int = 0  # consecutive poll quanta that passed the same ready head
@@ -42,6 +47,8 @@ class State(NamedTuple):
     def free(self, status):
         if status == 'cpu':
             return self._replace(carriers=self.carriers + 1)
+        if status == 'io':
+            return self._replace(io_carriers=self.io_carriers + 1)
         if status == 'main':
             return self._replace(loose=self.loose + 1)
         return self
@@ -54,11 +61,14 @@ class State(NamedTuple):
         return self.enqueue(i, status[5:], code, limit)
 
     def enqueue(self, i, kind, code, limit):
+        return self.publish(i, kind, code).signal(limit)
+
+    def publish(self, i, kind, code):
         if kind == 'io':
-            return self.stack(i, kind, code)
+            return self.stack(i, 'io-ready', code)._replace(io=self.io + (i,))
         if kind == 'main':
-            return self.stack(i, 'loose', code).signal(limit)
-        return self.stack(i, 'queued', code)._replace(woken=self.woken + (i,)).signal(limit)
+            return self.stack(i, 'loose', code)
+        return self.stack(i, 'queued', code)._replace(woken=self.woken + (i,))
 
     def signal(self, limit):
         if not self.looking and self.work(limit):
@@ -66,7 +76,8 @@ class State(NamedTuple):
         return self
 
     def work(self, limit):
-        return self.stacks[0][0] == 'loose' or (self.running < limit and bool(self.ready or self.woken))
+        return (self.stacks[0][0] == 'loose' or (self.running < limit and bool(self.ready or self.woken))
+                or (self.io_running < min(limit, 4) and bool(self.io)))
 
 
 def replace(items, i, value):
@@ -80,8 +91,12 @@ class Program:
         self.tasks = [None]
         self.groups = []
         code = self.compile(body)
-        stacks = (('cpu' if host else 'main', code),) + (('unused', ()),) * (len(self.tasks) - 1)
-        self.start = State(tuple(self.groups), stacks, int(host))
+        # A program consisting of one outer I/O block includes its
+        # opener in the place count. Nested blocks don't add a place.
+        outer = not host and len(body) == 1 and body[0][0] == 'io'
+        root = 'cpu' if host else 'io' if outer else 'main'
+        stacks = ((root, code),) + (('unused', ()),) * (len(self.tasks) - 1)
+        self.start = State(tuple(self.groups), stacks, int(host), io_running=int(outer))
 
     def compile(self, body):
         code = []
@@ -102,7 +117,7 @@ class Program:
     def submit(self, s, t):
         g, _ = self.tasks[t]
         if s.groups[g].kind == 'io':
-            return s.stack(t, 'io', (('start', t),))
+            return s.enqueue(t, 'io', (('start', t),), self.limit)
         return s._replace(ready=s.ready + (t,)).signal(self.limit)
 
     def take(self, s, poll=False):
@@ -137,9 +152,17 @@ class Program:
     def reserve(self, s, held):
         if s.stacks[0][0] == 'loose':
             yield s.stack(0, 'main', s.stacks[0][1])._replace(running=s.running - held)
-        elif (held or s.running < self.limit) and (s.ready or s.woken):
+            return
+        # Either order when both classes have room: even if the carrier
+        # takes the other one, a looker has to remain.
+        io = s.io and s.io_running < min(self.limit, 4)
+        if io:
+            i = s.io[0]
+            yield s.stack(i, 'io', s.stacks[i][1])._replace(
+                io=s.io[1:], io_running=s.io_running + 1, running=s.running - held)
+        if (held or s.running < self.limit) and (s.ready or s.woken):
             yield from self.take(s._replace(running=s.running + (not held)))
-        else:
+        elif not io:
             yield s._replace(running=s.running - held)
 
     def execute(self, s, i, status, code):
@@ -205,7 +228,7 @@ class Program:
                     yield helped.stack(i, 'cpu', (('start', t),) + code)
                     # A fresh stack takes the whole join when room runs out.
                     apart = (('start', t), ('join', g), ('return', i))
-                    yield helped.stack(i, 'apart', rest).enqueue(t, 'cpu', apart, self.limit).free(status)
+                    yield helped.stack(i, 'apart', rest).publish(t, 'cpu', apart).free(status)
                     return
                 yield helped.stack(i, 'cpu', (('start', t), ('release',)) + code)._replace(running=s.running + 1)
             assert group.joiner == -1
@@ -239,6 +262,11 @@ class Program:
             if cpu and demand and (action == 'sw' or op[1] not in s.events):
                 for taken in self.take(s, poll=action == 'poll'):
                     yield taken.enqueue(i, status, rest if action == 'sw' else code, self.limit)
+        elif action == 'accept':
+            # Give the queue a turn. The leaving carrier itself will
+            # dispatch and signal any remaining work, even on one CPU.
+            assert status == 'io'
+            yield s.publish(i, status, rest).free(status) if s.io else after
         elif action == 'wait':
             if s.events.intersection(op[1:]):
                 yield after
@@ -262,6 +290,8 @@ class Program:
             yield from self.dispatch(s._replace(looking=False), False)
         if s.carriers:
             yield from self.dispatch(s._replace(carriers=s.carriers - 1), True)
+        if s.io_carriers:
+            yield from self.dispatch(s._replace(io_carriers=s.io_carriers - 1, io_running=s.io_running - 1), False)
         if s.loose:
             yield from self.dispatch(s._replace(loose=s.loose - 1), False)
         for i, (status, code) in enumerate(s.stacks):
@@ -287,7 +317,10 @@ class Program:
     def check(self, s):
         assert s.running == s.carriers + sum(k in ('cpu', 'saving:cpu') for k, _ in s.stacks), 'slot accounting'
         assert 0 <= s.running <= self.limit
-        assert not s.work(self.limit) or s.looking, 'lost wake'
+        assert s.io_running == s.io_carriers + sum(k in ('io', 'saving:io') for k, _ in s.stacks)
+        assert 0 <= s.io_running <= min(self.limit, 4)
+        assert sorted(s.io) == [i for i, (k, _) in enumerate(s.stacks) if k == 'io-ready']
+        assert not s.work(self.limit) or s.looking or s.carriers or s.io_carriers, 'lost wake'
         assert sorted(s.woken) == [i for i, (k, _) in enumerate(s.stacks) if k == 'queued']
         for t in s.ready:
             j = s.groups[self.tasks[t][0]].joiner
@@ -334,7 +367,7 @@ def explore(program):
         if terminal:
             ends += 1
             if not s.panic:
-                assert not (s.running or s.ready or s.woken or any(g.live for g in s.groups)), ('deadlock', s)
+                assert not (s.running or s.ready or s.woken or s.io_running or s.io or any(g.live for g in s.groups)), ('deadlock', s)
                 assert all(k in ('done', 'unused') for k, _ in s.stacks), ('stranded', s)
         if low == seen[s]:
             component = []
@@ -379,6 +412,9 @@ P = {
     'fail, tree': (cpu((cpu((F,), (sw,)),), (sw, F)),),
     'io in cpu': (cpu((io(L, L),), (sw,)),),
     'cpu in io in cpu': (cpu((io((cpu(L, L),), L),)),),
+    'accept with work queued': (io((('accept',), ('accept',)), L, L),),
+    'io relay': (io((('wait', 'byte'),), (('set', 'byte'),)),),
+    'io and cpu': (io((cpu((('wait', 'byte'),),),), (('set', 'byte'),)),),
     'io handlers': (io((cpu(L, L),), (cpu(L),)),),
     'wait for a later task': (cpu((('wait', 'a'),), (('wait', 'a'),), (('set', 'a'),)),),
     'ping-pong': (cpu((('set', 'a'), ('wait', 'b')), (('wait', 'a'), ('set', 'b')), L),),
@@ -391,7 +427,185 @@ P = {
 }
 
 
+class Poll(NamedTuple):
+    # One operation, then another on the same fd. A kernel record can
+    # outlive its arm. Start cold or asleep on a later deadline.
+    token: int = 1
+    phase: str = 'checking'
+    readable: bool = False
+    buffered: int = 0
+    armed: bool = False
+    ready: bool = False
+    posted: bool = False
+    sleeping: int = 3  # -1 unclaimed, 0 processing, else time of return
+    now: int = 0
+    dispatched: str = ''  # returning writer or looker taking another job
+
+    def steps(self, fault):
+        if self.phase == 'checking':
+            yield self._replace(phase='saving', armed=True,
+                                posted=self.posted or (self.sleeping > self.token and fault != 'late'))
+        if self.phase == 'saving':
+            yield self._replace(phase='running' if self.ready and fault != 'early' else 'parked')
+        if self.phase == 'running':
+            # Close removes the arm under the poll lock before fd reuse.
+            yield self._replace(phase='checking' if self.token == 1 else 'done', token=self.token + 1,
+                                readable=False, ready=False, armed=False)
+        if not self.ready:
+            if not self.readable:
+                yield self._replace(readable=True)
+            if self.phase != 'checking':
+                yield self.notify()  # stop (doesn't remove the timer or fd)
+        if self.sleeping < 0:
+            # Either the leaving carrier or a looker sees the arm. No
+            # post is needed: the cutoff is read after claiming the poll.
+            if self.armed:
+                yield self._replace(sleeping=self.token)
+                # A writer can return before that looker gets the lock on
+                # every transfer. Model one return with no queued starts.
+                if self.phase == 'parked':
+                    if self.now < self.token:
+                        yield self._replace(now=self.now + 1)
+                    # A succession of lookers can each take a CPU job
+                    # and leave the same poll to the next one. Like a
+                    # returning writer, each must sample before leaving.
+                    for dispatch in ('lend', 'sample'):
+                        s = self
+                        if fault != dispatch and (self.readable or self.now >= self.token):
+                            s = self.notify()._replace(armed=False)
+                        yield s._replace(dispatched=dispatch)
+        elif self.sleeping:
+            if self.armed and self.readable:
+                yield self._replace(buffered=self.token, sleeping=0)
+            if self.posted:
+                yield self._replace(posted=False, sleeping=0)
+            if self.now >= self.sleeping:
+                yield self._replace(sleeping=0)
+            elif self.now < self.token:
+                yield self._replace(now=self.now + 1)
+        else:
+            # Only the current token may retire the operation, even when
+            # the kernel returned the previous token before the close.
+            match = self.buffered and (self.buffered == self.token or fault == 'reuse')
+            s = self._replace(buffered=0)
+            if self.armed and (match or self.now >= self.token):
+                assert not match or self.buffered == self.token, 'stale event'
+                s = s.notify()._replace(armed=False)
+            if s.armed:
+                yield s._replace(sleeping=s.token)
+            else:
+                yield s._replace(sleeping=3)
+                yield s._replace(sleeping=-1)
+
+    def notify(self):
+        return self._replace(ready=True, phase='running' if self.phase == 'parked' else self.phase)
+
+
+def check_poll(fault=None):
+    seen = set()
+    work = [Poll(), Poll(sleeping=-1)]
+    while work:
+        s = work.pop()
+        if s in seen or s.phase == 'done':
+            continue
+        seen.add(s)
+        if s.dispatched:
+            assert s.ready or (not s.readable and s.now < s.token), 'starved poll: ' + s.dispatched
+            continue
+        if s.armed and not s.ready and s.now >= s.token:
+            assert s.sleeping <= s.token or s.posted, 'missed deadline'
+        assert s.phase != 'parked' or not s.ready, 'lost event'
+        assert s.phase != 'running' or s.ready
+        work.extend(s.steps(fault))
+    return len(seen)
+
+
+def check_nap(fault=None):
+    # The looker checks under the lock. After it publishes the duration,
+    # unlocking with urgent work clears the word, even before futex entry.
+    # One spare CPU slot on a two-CPU machine; the poller has started.
+    for arrival in ('before', 'after'):
+        for kind in ('outside', 'inside', 'start', 'resume', 'idle pool', 'io burst', 'cpu burst', 'feed'):
+            for spare_io in (False, True):
+                outside = kind == 'outside'
+                poll = (outside or kind == 'inside') and (spare_io or (outside and fault != 'capacity'))
+                running = int(kind != 'idle pool')
+                ready = 2 if kind == 'cpu burst' else int(kind == 'start')
+                woken = kind in ('resume', 'idle pool', 'feed')
+                compute = ready or woken
+                io = 2 if kind == 'io burst' and spare_io else 0
+                many = ((ready > 1 and fault != 'cpu burst') or (io > 1 and fault != 'io burst') or
+                        (woken and ((not running and fault != 'idle pool') or (kind == 'feed' and fault != 'feed'))))
+                urgent = (poll and (outside or fault == 'eager')) or many
+                if arrival == 'before':
+                    nap = 50 if ready else 300 if compute and fault != 'long' else 1000
+                    if urgent and fault != 'before':
+                        nap = 0
+                else:
+                    nap = 1000
+                    if fault != 'after' and (urgent or (compute and fault != 'interrupt')):
+                        nap = 0
+                assert not outside or not nap, 'delayed outside poll'
+                assert kind != 'inside' or nap, 'extra poller'
+                assert kind != 'idle pool' or not nap, 'idle pool'
+                assert not compute or nap < 1000, 'delayed computation'
+                if kind in ('cpu burst', 'feed') or io:
+                    assert not nap, 'delayed burst'
+
+    # One nap with room for either kind of work. Test each remaining
+    # obligation alone: another one can only prevent renewal sooner.
+    # A poll records the push count *before* delivering its events.
+    kinds = ('cpu', 'io', 'poll')
+    actions = (*kinds, 'push')
+    for n in range(len(actions) + 1):
+        for during in permutations(actions, n):
+            seen = pushes = 1
+            turns = dict.fromkeys(kinds, seen)
+            for action in during:
+                if action != 'poll':
+                    pushes += 1
+                if action in turns:
+                    turns[action] = pushes
+            if seen == pushes and fault != 'quiet':
+                continue  # Dispatch, or retire if all the work is gone.
+            assert during, 'idle looker'
+            for kind in (*kinds, 'main', 'start'):
+                main = kind == 'main'
+                # An unstarted task already eligible at the start of
+                # the nap made work true; a new one may wait once.
+                work = kind == 'start'
+                if ((main and fault != 'main') or (work and fault != 'start') or
+                        (kind in turns and turns[kind] <= seen and fault != kind)):
+                    continue
+                assert kind in during, 'stranded ' + kind
+
+
+def check_guards(check, faults):
+    for fault, message in faults:
+        try:
+            check(fault)
+        except AssertionError as error:
+            if str(error) != message:
+                raise
+            print('detected:', message, flush=True)
+        else:
+            raise AssertionError(fault)
+
+
 def main():
+    check_nap()
+    check_guards(check_nap, [('capacity', 'delayed outside poll'), ('before', 'delayed outside poll'),
+                             ('after', 'delayed outside poll'), ('eager', 'extra poller'),
+                             ('idle pool', 'idle pool'), ('long', 'delayed computation'),
+                             ('interrupt', 'delayed computation'), ('feed', 'delayed burst'),
+                             ('cpu burst', 'delayed burst'), ('io burst', 'delayed burst'),
+                             ('main', 'stranded main'), ('start', 'stranded start'),
+                             ('quiet', 'idle looker'), ('cpu', 'stranded cpu'),
+                             ('io', 'stranded io'), ('poll', 'stranded poll')])
+    print('poller', check_poll(), flush=True)
+    check_guards(check_poll, [('late', 'missed deadline'), ('reuse', 'stale event'),
+                              ('early', 'lost event'), ('lend', 'starved poll: lend'),
+                              ('sample', 'starved poll: sample')])
     for fault, message, name, limit in [
         ('lost', 'lost wake', 'flat 3', 2),
         ('double', 'slot accounting', 'flat 3', 2),

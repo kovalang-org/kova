@@ -2628,8 +2628,12 @@ static void test_hangup(void) {
     kova_os_net_drop(ends[1], 1, here);
     kova_os_net_drop(ends[0], 2, here);
     kova_os_net_drop(ends[0], 1, here);
-    // A socket unwatched before anything happens to it.
+    // A reused socket unwatched before anything happens to it.
     net_pair(ends);
+    gone = kova_os_stop_new(here);
+    kova_os_net_watch(NULL, ends[0], gone, here);
+    kova_os_net_unwatch(ends[0], here);
+    kova_os_stop_drop(gone, here);
     gone = kova_os_stop_new(here);
     kova_os_net_watch(NULL, ends[0], gone, here);
     kova_os_net_unwatch(ends[0], here);
@@ -2637,6 +2641,15 @@ static void test_hangup(void) {
     kova_os_net_drop(ends[1], 1, here);
     pause_ms(50);
     CHECK(!kova_os_stop_requested(gone, here));
+    // A later handler must see the end even if the watcher already
+    // consumed the event while no handler was listening.
+    void *again = kova_os_stop_new(here);
+    kova_os_net_watch(NULL, ends[0], again, here);
+    for (int tries = 0; tries < 500 && !kova_os_stop_requested(again, here); tries++) pause_ms(10);
+    CHECK(kova_os_stop_requested(again, here));
+    CHECK(!kova_os_stop_requested(gone, here));
+    kova_os_net_unwatch(ends[0], here);
+    kova_os_stop_drop(again, here);
     kova_os_net_drop(ends[0], 2, here);
     kova_os_net_drop(ends[0], 1, here);
     kova_os_stop_drop(gone, here);

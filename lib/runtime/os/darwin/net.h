@@ -36,7 +36,7 @@ static void *kova_net_watch_run(void *arg) {
     }
 }
 
-KOVA_SYS void kova_sys_hangup_watch(int fd, void *gone, const char *at) {
+KOVA_SYS void kova_real_net_watch(struct kova_sock *s, void *gone, const char *at) {
     kova_word_lock_take(&kova_net_watch_lock);
     const bool start = kova_net_watch_queue < 0;
     if (start) {
@@ -46,7 +46,7 @@ KOVA_SYS void kova_sys_hangup_watch(int fd, void *gone, const char *at) {
             kova_panic("could not start the HTTP disconnect watcher", at);
     }
     struct kevent event;
-    EV_SET(&event, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, gone);
+    EV_SET(&event, (uintptr_t)s->fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, gone);
     if (kevent(kova_net_watch_queue, &event, 1, NULL, 0, NULL) != 0)
         kova_panic("could not register a socket with the HTTP disconnect watcher", at);
     kova_word_lock_drop(&kova_net_watch_lock);
@@ -55,11 +55,17 @@ KOVA_SYS void kova_sys_hangup_watch(int fd, void *gone, const char *at) {
 }
 
 // A registration the watcher removed as it reported the end is gone already (`ENOENT`).
-KOVA_SYS void kova_sys_hangup_unwatch(int fd, const char *at) {
+KOVA_SYS void kova_real_net_unwatch(struct kova_sock *s, const char *at) {
     kova_word_lock_take(&kova_net_watch_lock);
     struct kevent event;
-    EV_SET(&event, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    EV_SET(&event, (uintptr_t)s->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
     if (kevent(kova_net_watch_queue, &event, 1, NULL, 0, NULL) != 0 && errno != ENOENT)
         kova_panic("could not unregister a socket from the HTTP disconnect watcher", at);
     kova_word_lock_drop(&kova_net_watch_lock);
+}
+
+// Each unwatch already removes its registration.
+KOVA_SYS void kova_sys_hangup_close(struct kova_sock *s, const char *at) {
+    (void)s;
+    (void)at;
 }

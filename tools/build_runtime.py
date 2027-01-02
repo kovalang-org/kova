@@ -240,7 +240,7 @@ def fresh_tls(data, at, kind):
     return False
 
 
-def check_fiber_tls(path, *, pic=False):
+def check_fiber_tls(path, *, pic=False, movable=False):
     # Every local-exec address must start with a fresh thread pointer, not
     # one kept across a call. In PIC, and for libc's errno on both paths,
     # only the out-of-line accessor may resolve the thread-local address.
@@ -271,7 +271,10 @@ def check_fiber_tls(path, *, pic=False):
         if not fresh:
             raise ValueError(f'{path}: {section} may reuse a thread-local address: {line}')
         seen.add(symbol)
-    if not {'kova_state', '__errno_location'} <= seen:
+    required = {'kova_state', '__errno_location'}
+    if movable:
+        required.update(('kova_cpu_carrier', 'kova_io_disk_calls', 'kova_stack_asked', 'kova_me', 'kova_caller'))
+    if not required <= seen:
         raise ValueError(f'{path}: missing thread-local relocations for the fiber runtime')
 
 
@@ -306,7 +309,7 @@ def build_musl(runtime, obj, headers, triple, host_linker, full):
     archives = {}
     for (name, *_), path in zip(objects, parallel([partial(compile_one, *args) for _, *args in objects])):
         if sys.platform == 'linux' and name in ('runtime-dev', 'runtime-release'):
-            check_fiber_tls(path)
+            check_fiber_tls(path, movable=triple == TARGET and name == 'runtime-release')
         archives.setdefault(name, []).append(path)
     for name, paths in archives.items():
         subprocess.run(['ar', 'rcsD', target / f'libkova-{name}.a', *paths], check=True, env=C_ENV)

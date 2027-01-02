@@ -462,14 +462,6 @@ KOVA_SYS uint8_t kova_real_net_write_unanswered(struct kova_sock *s, const struc
     }
 }
 
-KOVA_SYS void kova_real_net_watch(struct kova_sock *s, void *gone, const char *at) {
-    kova_sys_hangup_watch(s->fd, gone, at);
-}
-
-KOVA_SYS void kova_real_net_unwatch(struct kova_sock *s, const char *at) {
-    kova_sys_hangup_unwatch(s->fd, at);
-}
-
 KOVA_SYS bool kova_real_net_heard(struct kova_sock *s) {
     return kova_net_heard(s->fd);
 }
@@ -485,6 +477,10 @@ KOVA_SYS void kova_real_net_drop(struct kova_sock *s, uint8_t part, const char *
     if (__atomic_load_n(&s->io_waits, __ATOMIC_RELAXED) != 0)
         kova_panic("can't close a TCP socket with a live internal wait", at);
 #endif
+#ifdef KOVA_CPU_FIBERS
+    kova_poll_close(s->fd, at);
+#endif
+    if (s->watch_registered) kova_sys_hangup_close(s, at);
     close(s->fd);
     free(s);
 }

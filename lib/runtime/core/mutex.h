@@ -182,6 +182,9 @@ struct kova_io_c_work {
 // and restores it as that stack runs again; a new stack starts from zeros and its task's `caller`.
 // A `_Thread_local` of the runtime's that a task needs after a wait goes here too.
 struct kova_io_locals {
+#ifdef KOVA_CPU_FIBERS
+    struct kova_group *io_group;
+#endif
     const char *caller;
     void *task;
     uint64_t root_id;
@@ -198,6 +201,9 @@ struct kova_io_locals {
 
 KOVA_FN struct kova_io_locals kova_io_save_state(const struct kova_thread_state *state) {
     return (struct kova_io_locals){.caller = kova_caller, .task = state->task, .root_id = state->root_id,
+#ifdef KOVA_CPU_FIBERS
+                                  .io_group = state->io_group,
+#endif
 #ifdef KOVA_TRACE
                                   .trace = state->top,
 #endif
@@ -217,6 +223,9 @@ KOVA_FN struct kova_io_locals kova_io_save(void) {
 KOVA_FN void kova_io_restore_state(struct kova_thread_state *state, struct kova_io_locals l) {
     kova_caller = l.caller;
     state->task = l.task;
+#ifdef KOVA_CPU_FIBERS
+    state->io_group = l.io_group;
+#endif
     state->root_id = l.root_id;
 #ifdef KOVA_TRACE
     state->top = l.trace;

@@ -67,11 +67,9 @@ KOVA_SYS int kova_sys_accept(int fd);
 // After `fsync`'s work: what the drive holds in its cache written too, where `fsync` leaves it
 // there (macOS: `F_FULLFSYNC`). True if done; false where `fsync` alone is the way.
 KOVA_SYS bool kova_sys_drive_flush(int fd);
-// The HTTP disconnect watcher: `kova_stop_cancel(gone, KOVA_CANCELLED, NULL)` once the peer of
-// the socket `fd` ends its side or the connection fails, once; unwatched before the socket or
-// the stop goes. Each panics, naming `at`, where the system refuses.
-KOVA_SYS void kova_sys_hangup_watch(int fd, void *gone, const char *at);
-KOVA_SYS void kova_sys_hangup_unwatch(int fd, const char *at);
+// Remove a persistent disconnect registration before freeing its socket.
+struct kova_sock;
+KOVA_SYS void kova_sys_hangup_close(struct kova_sock *s, const char *at);
 // Whether a read of a pipe can end at the stop even when another reader takes the bytes that
 // made the pipe readable (Linux: at a deadline; macOS: at any stop). Then `kova_sys_pipe_read`
 // reads it, never waiting past the stop, and gives `read`'s result: bytes, 0 at the end, or -1

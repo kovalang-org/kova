@@ -102,13 +102,21 @@ struct kova_cpu_slots {
     uint64_t switch_at;
 #ifdef KOVA_CPU_FIBERS
     struct kova_cpu_ready *main; // Needs no slot.
-    bool looking;
+    // One FIFO for starts and resumes. A computation that never parks
+    // cannot take the last place for I/O, or the converse.
+    struct kova_cpu_queue io;
+    size_t io_limit, io_running;
+    bool prefer_io, looking;
     uint32_t nap;
     uint64_t pushes;
 #endif
 };
 
 #ifndef KOVA_LIBRARY
+#ifdef KOVA_CPU_FIBERS
+// Keep the lock and both ends of the ready queue on one cache line.
+_Alignas(64)
+#endif
 KOVA_STATE struct kova_cpu_slots kova_program_cpu = {.lock = KOVA_WORD_LOCK_INIT};
 #define kova_cpu_slot (kova_state_here()->cpu_slot)
 #define kova_foreign_cpu (kova_state_here()->foreign_cpu)

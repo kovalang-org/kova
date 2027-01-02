@@ -29,7 +29,7 @@ Each build also runs `lib/runtime/os/library_test.c`, what a library's runtime d
 program's, and one round of the stress suite, `lib/runtime/os/stress_test.c`: tasks that hand
 data to each other through channels, groups, stops and mutexes, checking that each hand-off makes
 the data visible and wakes its waiter. On Linux x86-64 the stress suite also runs on movable CPU
-stacks, built with Clang as in the static release archive.
+and I/O stacks, built with Clang as in the static release archive.
 
 On Linux without a sanitizer `lib/runtime/os/linux/suspend_test.c` runs too, once: the stress suite's patterns
 where tasks suspend over a transport of its own, with none of the epoll backend built.
