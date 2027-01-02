@@ -1146,8 +1146,18 @@ fn (w: mut Writer)->pieces(m: checked::Module, run: checked::Run<checked::Piece>
     }
 }
 
+// The common type of an expression or value is a built-in or a plain named type.
+fn (w: mut Writer)->short_type(t: checked::Type) {
+    if t.word() < 255 {
+        w->byte(u8(t.word()))
+    } else {
+        w->byte(255)
+        w->ty(t)
+    }
+}
+
 fn (w: mut Writer)->expr(m: checked::Module, node: checked::Expr) {
-    w->ty(node.type)
+    w->short_type(node.type)
     w->expr_kind(m, node.kind)
     w->flag(node.constant_array)
     let run_item: ?checked::RunItem = node.run_item
@@ -1161,12 +1171,13 @@ fn (w: mut Writer)->expr(m: checked::Module, node: checked::Expr) {
     let intent: checked::Intent = node.intent
     w->byte(checked::tag_of(checked::ITEMS_INTENTS, intent.items))
     w->byte(checked::tag_of(checked::OUTPUT_INTENTS, intent.output))
-    w->flag(intent.static_string)
-    w->flag(intent.write_back)
-    w->flag(intent.take)
-    w->flag(intent.run_base)
-    w->flag(intent.copied_at_turn)
-    w->byte(0)
+    w->byte(
+        u8(intent.static_string)
+        | (u8(intent.write_back) << 1)
+        | (u8(intent.take) << 2)
+        | (u8(intent.run_base) << 3)
+        | (u8(intent.copied_at_turn) << 4),
+    )
     w->maybe_loc_ref(node.origin)
 }
 
@@ -1560,9 +1571,19 @@ fn (w: mut Writer)->facts_body(m: checked::Module, facts: checked::Facts) {
     w->maybe_frame(facts.key.lexical)
 }
 
+// Indices within one template are usually small. Keep counts and object offsets fixed width.
+fn (w: mut Writer)->small(v: u32) {
+    if v < 255 {
+        w->byte(u8(v))
+    } else {
+        w->byte(255)
+        w->word(v)
+    }
+}
+
 fn (w: mut Writer)->range(r: checked::Range) {
-    w->word(r.start)
-    w->word(r.len)
+    w->small(r.start)
+    w->small(r.len)
 }
 
 fn (w: mut Writer)->maybe_occ(id: ?checked::OccId) {
@@ -1570,7 +1591,7 @@ fn (w: mut Writer)->maybe_occ(id: ?checked::OccId) {
         w->flag(false)
     } else {
         w->flag(true)
-        w->word(id.index)
+        w->small(id.index)
     }
 }
 
@@ -1579,7 +1600,7 @@ fn (w: mut Writer)->maybe_place(id: ?checked::PlaceId) {
         w->flag(false)
     } else {
         w->flag(true)
-        w->word(id.index)
+        w->small(id.index)
     }
 }
 
@@ -1588,46 +1609,46 @@ fn (w: mut Writer)->maybe_binding(id: ?checked::BindingId) {
         w->flag(false)
     } else {
         w->flag(true)
-        w->word(id.index)
+        w->small(id.index)
     }
 }
 
 fn (w: mut Writer)->tail_id(id: ?checked::TailId) {
     if id == null {
-        w->word(0)
+        w->small(0)
     } else {
-        w->word(id.index + 1)
+        w->small(id.index + 1)
     }
 }
 
 fn (w: mut Writer)->point(p: checked::Point) {
-    w->word(p.site.index)
+    w->small(p.site.index)
     w->byte(checked::tag_of(checked::POINT_ROLES, p.role))
-    w->word(p.ordinal)
+    w->small(p.ordinal)
 }
 
 fn (w: mut Writer)->template(f: checked::FactRows, t: checked::Template) {
     w->word(t.occurrences.count)
     for row in f.occurrence_rows(t) {
-        w->word(row.parent.index)
-        w->word(row.end)
+        w->small(row.parent.index)
+        w->small(row.end)
         w->byte(checked::tag_of(checked::ROLES, row.role))
         let value: ?checked::ValueId = row.value
         if value == null {
-            w->word(NO_VALUE)
+            w->small(0)
         } else {
-            w->word(value.index)
+            w->small(value.index + 1)
         }
     }
     w->word(t.values.count)
     for row in f.value_rows(t) {
         // A cached body checked this run when it queued the facts.
-        w->wide(row.source.word())
+        w->short_type(row.source)
         w->byte(checked::tag_of(checked::MODES, row.mode))
-        w->word(row.place.index)
+        w->small(row.place.index)
         w->byte(checked::tag_of(checked::BACKINGS, row.backing))
     }
-    w->word(t.binding_count)
+    w->small(t.binding_count)
     let s: checked::Signature = t.signature
     w->range(s.formals)
     w->value_type(s.result)
@@ -1642,7 +1663,7 @@ fn (w: mut Writer)->template(f: checked::FactRows, t: checked::Template) {
         }
         checked::Convention.Interface => {
             w->byte(2)
-            w->word(convention.index)
+            w->small(convention.index)
         }
         checked::Convention.Foreign => {
             w->byte(3)
@@ -1653,7 +1674,7 @@ fn (w: mut Writer)->template(f: checked::FactRows, t: checked::Template) {
     let parts: []checked::Part = f.part_rows(t)
     w->word(t.tracked_parts.count)
     for tracked in f.tracked_parts_rows(t) {
-        w->word(tracked.root.index)
+        w->small(tracked.root.index)
         w->word(tracked.paths.len)
         for path in (
             paths[usize(tracked.paths.start)..<usize(tracked.paths.start + tracked.paths.len)]
@@ -1666,20 +1687,20 @@ fn (w: mut Writer)->template(f: checked::FactRows, t: checked::Template) {
     }
     w->word(t.replacements.count)
     for row in f.replacement_rows(t) {
-        w->word(row.site.index)
-        w->word(row.target.index)
-        w->word(row.root.index)
+        w->small(row.site.index)
+        w->small(row.target.index)
+        w->small(row.root.index)
         w->maybe_word(row.exact)
         w->range(row.descendants)
         w->flag(row.rebuild_indirect)
     }
     w->word(t.replacement_parts.count)
     for v in f.replacement_part_rows(t) {
-        w->word(v)
+        w->small(v)
     }
     w->word(t.owners.count)
     for row in f.owner_rows(t) {
-        w->word(row.binding)
+        w->small(row.binding)
         w->byte(checked::tag_of(checked::MODES, row.mode))
     }
     w->word(t.places.count)
@@ -1688,8 +1709,8 @@ fn (w: mut Writer)->template(f: checked::FactRows, t: checked::Template) {
     }
     w->word(t.temporary_homes.count)
     for row in f.temporary_home_rows(t) {
-        w->word(row.site)
-        w->word(row.place.index)
+        w->small(row.site)
+        w->small(row.place.index)
     }
     w->word(t.boundaries.count)
     for row in f.boundary_rows(t) {
@@ -1697,7 +1718,7 @@ fn (w: mut Writer)->template(f: checked::FactRows, t: checked::Template) {
     }
     w->word(t.storage.count)
     for row in f.storage_rows(t) {
-        w->word(row.place.index)
+        w->small(row.place.index)
         w->point(row.begin)
         w->byte(checked::tag_of(checked::EXTENTS, row.extent))
         w->acquisition(row.acquisition)
@@ -1705,56 +1726,56 @@ fn (w: mut Writer)->template(f: checked::FactRows, t: checked::Template) {
     w->word(t.run_effects.count)
     for row in f.run_effect_rows(t) {
         w->point(row.point)
-        w->word(row.run.index)
+        w->small(row.run.index)
         let effect: checked::RunEffectKind = row.effect
         match effect {
             checked::RunEffectKind.Adopt => {
                 w->byte(0)
-                w->word(effect.binding.index)
+                w->small(effect.binding.index)
             }
             checked::RunEffectKind.TakePrefix => {
                 w->byte(1)
-                w->word(effect.take.traversal.index)
-                w->word(effect.take.index.index)
+                w->small(effect.take.traversal.index)
+                w->small(effect.take.index.index)
             }
         }
     }
     w->word(t.components.count)
     for row in f.component_rows(t) {
-        w->word(row.object.index)
-        w->word(row.input.index)
+        w->small(row.object.index)
+        w->small(row.input.index)
         let step: checked::ComponentStep = row.step
         match step {
             checked::ComponentStep.Field => {
                 w->byte(0)
-                w->word(step.field)
+                w->small(step.field)
             }
             checked::ComponentStep.VariantField => {
                 w->byte(1)
-                w->word(step.at.variant)
-                w->word(step.at.field)
+                w->small(step.at.variant)
+                w->small(step.at.field)
             }
         }
     }
     w->word(t.capture_sites.count)
     for row in f.capture_site_rows(t) {
-        w->word(row.site.index)
+        w->small(row.site.index)
         w->range(row.entries)
     }
     w->word(t.task_records.count)
     for row in f.task_record_rows(t) {
-        w->word(row.site.index)
-        w->word(row.call.index)
+        w->small(row.site.index)
+        w->small(row.call.index)
         w->maybe_occ(row.publication)
         w->maybe_place(row.result_home)
-        w->word(row.group.index)
+        w->small(row.group.index)
         w->flag(row.propagates_error)
     }
     w->word(t.iterator_passes.count)
     for row in f.iterator_pass_rows(t) {
-        w->word(row.site.index)
-        w->word(row.call.index)
-        w->word(row.scope.index)
+        w->small(row.site.index)
+        w->small(row.call.index)
+        w->small(row.scope.index)
         w->maybe_binding(row.item)
         w->maybe_binding(row.index)
         w->byte(checked::tag_of(checked::MODES, row.item_mode))
@@ -1774,7 +1795,7 @@ fn (w: mut Writer)->template(f: checked::FactRows, t: checked::Template) {
     }
     w->word(t.point_starts.count)
     for v in f.point_start_rows(t) {
-        w->word(v)
+        w->small(v)
     }
     w->word(t.tails.count)
     for row in f.tail_rows(t) {
@@ -1787,24 +1808,24 @@ fn (w: mut Writer)->template(f: checked::FactRows, t: checked::Template) {
         match target {
             checked::Target.Binding => {
                 w->byte(0)
-                w->word(target.binding.index)
+                w->small(target.binding.index)
             }
             checked::Target.Part => {
                 w->byte(1)
-                w->word(target.part.root.index)
-                w->word(target.part.ordinal)
+                w->small(target.part.root.index)
+                w->small(target.part.ordinal)
             }
             checked::Target.Temporary => {
                 w->byte(2)
-                w->word(target.site.index)
+                w->small(target.site.index)
             }
             checked::Target.Projection => {
                 w->byte(3)
-                w->word(target.place.index)
+                w->small(target.place.index)
             }
             checked::Target.Storage => {
                 w->byte(4)
-                w->word(target.place.index)
+                w->small(target.place.index)
             }
         }
         w->byte(checked::tag_of(checked::ACTION_KINDS, row.kind))
@@ -1816,15 +1837,15 @@ fn (w: mut Writer)->fact_place(p: checked::Place) {
     match p {
         checked::Place.Binding => {
             w->byte(0)
-            w->word(p.binding.index)
+            w->small(p.binding.index)
         }
         checked::Place.Selection => {
             w->byte(1)
-            w->word(p.binding.index)
+            w->small(p.binding.index)
         }
         checked::Place.Synthetic => {
             w->byte(2)
-            w->word(p.synthetic.value.index)
+            w->small(p.synthetic.value.index)
             w->byte(checked::tag_of(checked::SYNTHETIC_ROLES, p.synthetic.role))
         }
         checked::Place.Projected => {
@@ -1834,35 +1855,35 @@ fn (w: mut Writer)->fact_place(p: checked::Place) {
             match base {
                 checked::ProjectionBase.Place => {
                     w->byte(0)
-                    w->word(base.place.index)
+                    w->small(base.place.index)
                 }
                 checked::ProjectionBase.Operand => {
                     w->byte(1)
-                    w->word(base.operand.index)
+                    w->small(base.operand.index)
                 }
             }
             let step: checked::Step = projection.step
             match step {
                 checked::Step.Field => {
                     w->byte(0)
-                    w->word(step.field)
+                    w->small(step.field)
                 }
                 checked::Step.VariantField => {
                     w->byte(1)
-                    w->word(step.at.variant)
-                    w->word(step.at.field)
+                    w->small(step.at.variant)
+                    w->small(step.at.field)
                 }
                 checked::Step.Payload => w->byte(2)
                 checked::Step.ErrorArm => w->byte(3)
                 checked::Step.Item => {
                     w->byte(4)
-                    w->word(step.index.index)
+                    w->small(step.index.index)
                 }
                 checked::Step.ItemAny => w->byte(5)
                 checked::Step.Indirection => w->byte(6)
                 checked::Step.RawItem => {
                     w->byte(7)
-                    w->word(step.index.index)
+                    w->small(step.index.index)
                 }
             }
             w->maybe_occ(projection.result)
@@ -1871,19 +1892,19 @@ fn (w: mut Writer)->fact_place(p: checked::Place) {
 }
 
 fn (w: mut Writer)->boundary(row: checked::Boundary) {
-    w->word(row.ordinal)
-    w->word(row.site.index)
+    w->small(row.ordinal)
+    w->small(row.site.index)
     w->byte(checked::tag_of(checked::BOUNDARY_ROLES, row.role))
-    w->word(row.input.index)
+    w->small(row.input.index)
     let destination: checked::Destination = row.destination
     match destination {
         checked::Destination.Binding => {
             w->byte(0)
-            w->word(destination.binding.index)
+            w->small(destination.binding.index)
         }
         checked::Destination.Place => {
             w->byte(1)
-            w->word(destination.site.index)
+            w->small(destination.site.index)
         }
         checked::Destination.Mode => {
             w->byte(2)
@@ -1891,7 +1912,7 @@ fn (w: mut Writer)->boundary(row: checked::Boundary) {
         }
         checked::Destination.Join => {
             w->byte(3)
-            w->word(destination.site.index)
+            w->small(destination.site.index)
         }
     }
     w->byte(checked::tag_of(checked::ADJUSTMENTS, row.adjustment))
@@ -1924,22 +1945,22 @@ fn (w: mut Writer)->boundary(row: checked::Boundary) {
     match adaptation {
         checked::ItemAdaptation.Snapshot => {
             w->byte(0)
-            w->word(adaptation.place.index)
+            w->small(adaptation.place.index)
         }
         checked::ItemAdaptation.List => {
             w->byte(1)
-            w->word(adaptation.items.owner.index)
-            w->word(adaptation.items.backing.index)
+            w->small(adaptation.items.owner.index)
+            w->small(adaptation.items.backing.index)
             w->maybe_place(adaptation.items.record)
         }
         checked::ItemAdaptation.Array => {
             w->byte(2)
-            w->word(adaptation.items.source.index)
+            w->small(adaptation.items.source.index)
             w->maybe_place(adaptation.items.owner)
         }
         checked::ItemAdaptation.Forward => {
             w->byte(3)
-            w->word(adaptation.place.index)
+            w->small(adaptation.place.index)
         }
     }
 }
@@ -1949,35 +1970,35 @@ fn (w: mut Writer)->acquisition(a: checked::Acquisition) {
         checked::Acquisition.Cell => w->byte(0)
         checked::Acquisition.OwnedValue => {
             w->byte(1)
-            w->word(a.site.index)
+            w->small(a.site.index)
         }
         checked::Acquisition.ItemRun => {
             w->byte(2)
-            w->word(a.site.index)
+            w->small(a.site.index)
         }
         checked::Acquisition.SnapshotBacking => {
             w->byte(3)
-            w->word(a.site.index)
+            w->small(a.site.index)
         }
         checked::Acquisition.TextBuilder => {
             w->byte(4)
-            w->word(a.site.index)
+            w->small(a.site.index)
         }
         checked::Acquisition.ErrorPayload => {
             w->byte(5)
-            w->word(a.site.index)
+            w->small(a.site.index)
         }
         checked::Acquisition.TaskResult => {
             w->byte(6)
-            w->word(a.site.index)
+            w->small(a.site.index)
         }
         checked::Acquisition.TaskArgument => {
             w->byte(7)
-            w->word(a.place.index)
+            w->small(a.place.index)
         }
         checked::Acquisition.ListBacking => {
             w->byte(8)
-            w->word(a.place.index)
+            w->small(a.place.index)
         }
     }
 }
@@ -1987,11 +2008,11 @@ fn (w: mut Writer)->capture(row: checked::Capture) {
     match source {
         checked::CaptureSource.Binding => {
             w->byte(0)
-            w->word(source.binding.index)
+            w->small(source.binding.index)
         }
         checked::CaptureSource.Operand => {
             w->byte(1)
-            w->word(source.operand.index)
+            w->small(source.operand.index)
         }
     }
     let role: checked::CaptureRole = row.role
@@ -1999,16 +2020,16 @@ fn (w: mut Writer)->capture(row: checked::Capture) {
         checked::CaptureRole.Iterator => w->byte(0)
         checked::CaptureRole.Lexical => {
             w->byte(1)
-            w->word(role.binding.index)
+            w->small(role.binding.index)
         }
         checked::CaptureRole.Worker => {
             w->byte(2)
-            w->word(role.index)
+            w->small(role.index)
         }
         checked::CaptureRole.Callee => w->byte(3)
         checked::CaptureRole.SavedOperand => {
             w->byte(4)
-            w->word(role.index)
+            w->small(role.index)
         }
     }
     w->value_type(row.type)

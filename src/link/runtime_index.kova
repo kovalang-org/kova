@@ -7,8 +7,8 @@
 //! size), the mask of the sections every link keeps, the imports the runtime answers in name order,
 //! each with whether it pulls the first member and the mask of what it reaches, then the objects in
 //! binding order. An object is a record a link can skip in parts: its groups, its sections, its
-//! symbols each by section, its fixups in runs by section, each section, symbol and fixup in the
-//! image wire beside its file-link metadata.
+//! symbols each by section, its fixups in runs by section, each section and symbol in the image
+//! wire beside its file-link metadata.
 
 import std
 import std::fs
@@ -20,8 +20,9 @@ import kova_compiler::target
 
 const INDEX_MAGIC: String = "KOVARIX\x03"
 const INDEX_ABSENT: u32 = u32.MAX
-// A fixup in the image wire: section, symbol, offset, kind and addend.
-const WIRE_FIXUP_SIZE: usize = 26
+// The run supplies the section. The installed objects need only symbol and kind (16 bits each),
+// offset and signed addend (32 each). Check these limits at install time, not on the link path.
+const INDEX_FIXUP_SIZE: usize = 12
 
 // An installed input of the index, as the link would read it now.
 pub struct IndexInput {
@@ -97,7 +98,11 @@ pub fn (indexes: mut RuntimeIndexes)->reclaim(program: mut Link) {
     }
 }
 
-fn (indexes: mut RuntimeIndexes)->acquire(path: String, constant: bool, io: std::Io) ?usize {
+fn (indexes: mut RuntimeIndexes)->acquire(
+    path: String,
+    constant: bool,
+    io: std::Io,
+) ?usize!LinkError {
     for i, file in indexes.files {
         if file.file == path {
             return i
@@ -109,7 +114,13 @@ fn (indexes: mut RuntimeIndexes)->acquire(path: String, constant: bool, io: std:
     }
     let file: fs::FileReader = own opened
     let stamp: fs::FileSnapshot!std::IoError = file.snapshot(io)
-    if stamp.error != null || stamp.size == 0 {
+    if stamp.error != null {
+        return null
+    }
+    if stamp.size == 0 || stamp.size > u64(u32.MAX) {
+        if constant {
+            return LinkError.InvalidObject
+        }
         return null
     }
     let data: image::Backing!std::IoError = image::Backing.read(own file, constant, io)
@@ -124,7 +135,8 @@ fn (indexes: mut RuntimeIndexes)->acquire(path: String, constant: bool, io: std:
 // The runtime's objects the index at `path` under `bin` keeps for a program of `face`, linked with
 // the inputs at `inputs` (paths under `bin` in binding order); null where the index doesn't answer
 // for them (missing, stale, another compiler's, an import it doesn't know or one that pulls
-// nothing), which the link binds from the archives instead.
+// nothing), which the link binds from the archives instead. A malformed index or a foreign compiler
+// stamp in a published install is damage, not a miss.
 pub fn (indexes: mut RuntimeIndexes)->load_index(
     bin: String,
     path: String,
@@ -135,21 +147,12 @@ pub fn (indexes: mut RuntimeIndexes)->load_index(
     published: bool,
     io: std::Io,
 ) ?Source!LinkError {
-    let slot: ?usize = indexes->acquire("${bin}/${path}", published, io)
+    let slot: ?usize = try indexes->acquire("${bin}/${path}", published, io)
     if slot == null {
         return null
     }
     let stamp: fs::FileSnapshot = indexes.files[slot].stamp
     let read: []u8 = indexes.files[slot].data.bytes()
-    if (
-        published
-        && (
-            read.len() < INDEX_MAGIC.len() + 32
-            || read[INDEX_MAGIC.len()..<(INDEX_MAGIC.len() + 32)] != compiler
-        )
-    ) {
-        return LinkError.InvalidObject
-    }
     var stamps = List<IndexInput>.new()
     for installed in inputs {
         if published {
@@ -174,6 +177,9 @@ pub fn (indexes: mut RuntimeIndexes)->load_index(
     }
     var selected: ?Source!LinkError = select_index(read, stamps, checked, compiler, face)
     if selected.error != null {
+        if published {
+            return selected.error
+        }
         return null
     }
     if selected != null {
@@ -191,14 +197,6 @@ fn select_index(
     compiler: [32]u8,
     face: Interface,
 ) ?Source!LinkError {
-    if (
-        face.defines.len() != 1
-        || String.over(face.names.scope(face.defines[0])) != "C"
-        || String.over(face.names.spelling(face.defines[0])) != "main"
-    ) {
-        return null
-    }
-    var source = Source.of(image::Packet<image::Image>.new(image::Image.new()))
     var r = IndexReader{ at: 0 }
     let magic: usize = try r->take(data, INDEX_MAGIC.len())
     let digest: usize = try r->take(data, 32)
@@ -207,15 +205,23 @@ fn select_index(
         String.over(data[magic..<(magic + INDEX_MAGIC.len())]) != INDEX_MAGIC
         || data[digest..<(digest + 32)] != mine
     ) {
-        return null
+        return LinkError.InvalidObject
     }
     if usize(try r->int32(data)) != data.len() {
-        return null
+        return LinkError.InvalidObject
     }
     let second = usize(try r->int32(data))
-    if second > data.len() {
+    if second != 0 && (second < r.at || second >= data.len()) {
+        return LinkError.InvalidObject
+    }
+    if (
+        face.defines.len() != 1
+        || String.over(face.names.scope(face.defines[0])) != "C"
+        || String.over(face.names.spelling(face.defines[0])) != "main"
+    ) {
         return null
     }
+    var source = Source.of(image::Packet<image::Image>.new(image::Image.new()))
     if checked && second != 0 {
         r.at = second
     }
@@ -424,23 +430,26 @@ fn (source: mut Source)->read_index_object(
             return LinkError.InvalidObject
         }
         left -= len
-        let rows_at: usize = try r->take(data, WIRE_FIXUP_SIZE * len)
+        let rows_at: usize = try r->take(data, INDEX_FIXUP_SIZE * len)
         if scratch.section_map[section] == INDEX_ABSENT {
             continue
         }
-        var rows = image::RowReader.at(rows_at)
-        for _ in 0..<len {
-            let read: image::Fixup!image::WireError = rows->fixup(data)
-            if read.error != null {
+        for i in 0..<len {
+            let pos: usize = rows_at + i * INDEX_FIXUP_SIZE
+            let row: []u8 = data[pos..<(pos + INDEX_FIXUP_SIZE)]
+            let symbol = usize(u16.from_little_endian(row[..<2]))
+            if symbol >= ny || scratch.symbol_map[symbol] == INDEX_ABSENT {
                 return LinkError.InvalidObject
             }
-            var rel: image::Fixup = read
-            rel.section = scratch.section_map[section]
-            if usize(rel.symbol) >= ny || scratch.symbol_map[usize(rel.symbol)] == INDEX_ABSENT {
-                return LinkError.InvalidObject
-            }
-            rel.symbol = scratch.symbol_map[usize(rel.symbol)]
-            scratch.fixups->push(rel)
+            scratch.fixups->push(
+                image::Fixup{
+                    section: scratch.section_map[section],
+                    offset: u64(u32.from_little_endian(row[4..<8])),
+                    symbol: scratch.symbol_map[symbol],
+                    kind: u16.from_little_endian(row[2..<4]),
+                    addend: i64(i32.wrap(u32.from_little_endian(row[8..]))),
+                },
+            )
         }
     }
     if r.at != data.len() {
@@ -577,6 +586,9 @@ fn index_heaps(
             set32(mut out, header + 4, u64(out.len()))
         }
         try write_heap(bin, m, paths, mut pool, mut out, io)
+        if out.len() > usize(u32.MAX) {
+            return LinkError.InvalidObject
+        }
     }
     set32(mut out, header, u64(out.len()))
     return out
@@ -861,7 +873,18 @@ fn (l: Link).index_record(o: ObjectRef) List<u8>!LinkError {
         put_count(mut out, usize(section))
         put_count(mut out, i - start)
         for rel in fixups[start..<i] {
-            image::put_fixup_row(mut out, rel)
+            if (
+                rel.symbol > u32(u16.MAX)
+                || rel.offset > u64(u32.MAX)
+                || rel.addend < i64(i32.MIN)
+                || rel.addend > i64(i32.MAX)
+            ) {
+                return LinkError.InvalidObject
+            }
+            out->append(u16.to_little_endian(u16(rel.symbol)))
+            out->append(u16.to_little_endian(rel.kind))
+            out->append(u32.to_little_endian(u32(rel.offset)))
+            out->append(i32.to_little_endian(i32(rel.addend)))
         }
     }
     return out

@@ -533,6 +533,7 @@ class NativeBuild(unittest.TestCase):
                 outputs = {cmd[-1] for cmd in commands if '-o' in cmd}
                 gnu = dest / f'{arch}-linux-gnu'
                 self.assertIn(dest / 'std/math.so', outputs)
+                self.assertIn(gnu / 'kova-heap.o', outputs)
                 for mode in ('dev', 'release'):
                     self.assertIn(gnu / f'kova-runtime-{mode}-threads-library.o', outputs)
                 for name, _ in runtime.variants(True):
@@ -794,6 +795,23 @@ class NativeBuild(unittest.TestCase):
                                      DARWIN_MANIFEST=seed.digest(manifest)))
         return bundle
 
+    @patch.object(std_objects.runtime, "host_arch", return_value="x86_64")
+    def test_one_different_pie_member_keeps_the_whole_host_batch(self, _host):
+        (self.root / 'lib/std/kova.toml').write_text('[c]\nsources = ["math/a.c", "math/b.c"]')
+        assets = self.root / 'kit'
+        for triple in std_objects.targets():
+            dest = assets / 'std-pie' / triple
+            (dest / 'math').mkdir(parents=True)
+            (dest / 'abi').write_text('bundled-musl' if triple.endswith('musl') else 'glibc-2.34')
+            (dest / 'math/a.c.o').write_bytes(b'same')
+            (dest / 'math/b.c.o').write_bytes(triple.encode())
+        with chdir(self.root):
+            std_objects.bind(assets, '00' * 32)
+        host = assets / 'std-pie' / std_objects.targets()[0]
+        self.assertEqual((host / 'math/a.c.o').read_bytes(), b'same')
+        self.assertEqual((host / 'math/b.c.o').read_bytes(), host.name.encode())
+        self.assertNotIn('same-as-musl', (host / 'receipts').read_text())
+
     def test_release_install_binds_only_c_and_rechecks_both_transfers_before_publication(self):
         (self.root / 'lib/std/kova.toml').write_text('[c]\nsources = ["math/sin.c"]')
         bundle = self.darwin_bundle()
@@ -902,7 +920,8 @@ class NativeBuild(unittest.TestCase):
         # A second publication has different inodes and must still archive identically.
         release_seed.install(proof, expected, darwin, dest, target, kits=kits)
         self.assertEqual(seed.inventory(dest), seed.inventory(moved))
-        (installed / 'std-pie/x86_64-linux-gnu/math/sin.c.o').write_bytes(b'changed')
+        self.assertFalse((installed / 'std-pie/x86_64-linux-gnu/math/sin.c.o').exists())
+        (installed / 'std-pie/x86_64-linux-musl/math/sin.c.o').write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, 'wrong std PIE receipts'):
             std_objects.verify(installed)
         self.assertEqual((installed / 'aarch64-macos/runtime-release.idx').read_bytes(), b'KOVARIX\x03' + stamp)

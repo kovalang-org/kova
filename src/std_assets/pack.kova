@@ -6,6 +6,7 @@
 //! fragments are read.
 
 import std
+import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::store
 import kova_compiler::target
@@ -47,7 +48,7 @@ pub fn PackForm.of_word(word: String) ?PackForm {
 // The stamp of a pack of `form` that `build` (the compiler's identity) for the host `host` writes:
 // development operators, no handoff, no checking heap, and in release checks.
 pub fn pack_stamp(build: store::Key, host: target::Target, form: PackForm) store::Key {
-    var key = store::Blake3.store_key(build, "std code pack", "5")
+    var key = store::Blake3.store_key(build, "std code pack", "6")
     key->add(host.key())
     key->add(form.word())
     key->add([0, 0, 1])
@@ -102,6 +103,8 @@ pub struct PackRecord implements std::Equality {
     // when `splice`).
     pub modes: [2]usize,
     pub facts: [2]usize,
+    // Bit 2 of the offer word selects the written pack for a shared hosted fragment.
+    pub shared: bool,
     // Where its fragment starts.
     pub body: u32,
 }
@@ -112,6 +115,8 @@ pub struct Pack {
     // Where the record table starts, after the frame.
     table: usize,
     slots: usize,
+    written_size: usize = 0,
+    installed: ?PackForm = null,
 }
 
 // The pack in `bytes`: null unless it is stamped `stamp`, its size is its length, and its table has
@@ -132,7 +137,7 @@ fn Pack.framed(bytes: own image::Backing, table: usize) ?Pack {
     if slots == 0 || slots > (bytes.bytes().len() - table) / 4 {
         return null
     }
-    return Pack{ data: own bytes, table: table, slots: slots }
+    return Pack{ data: own bytes, table: table, slots: slots, .. }
 }
 
 pub fn Pack.open(file: String, stamp: store::Key, modules: HeaderSlots, io: std::Io) ?Pack {
@@ -147,21 +152,33 @@ pub fn (p: Pack).bytes() []u8 in p {
     return p.data.bytes()
 }
 
-// The record of `scope`'s `spelling`, whose spelling hash is `hash`. A malformed record or table
-// ends the search with no record.
+// A missing name is a normal miss. A malformed installed record must not look like one: another
+// body may already have imported the name instead of compiling it.
+pub fn (p: Pack).reject_damage() {
+    if p.installed != null {
+        host::fatal(damaged_file(p.installed.file()))
+    }
+}
+
+fn (p: Pack).malformed() ?PackRecord {
+    p.reject_damage()
+    return null
+}
+
+// The record of `scope`'s `spelling`, whose spelling hash is `hash`.
 pub fn (p: Pack).find(scope: []u8, spelling: []u8, hash: u64) ?PackRecord {
     let all: []u8 = p.bytes()
     var i = usize(hash % u64(p.slots))
     for _ in 0..<p.slots {
         let at = usize(asset_word(all, p.table + i * 4))
-        if at == 0 || at >= all.len() {
+        if at == 0 {
             return null
         }
         var c = PackCursor{ at: at }
         let stored_scope: ?[2]usize = c->run(all)
         let stored_spelling: ?[2]usize = c->run(all)
         if stored_scope == null || stored_spelling == null {
-            return null
+            return p.malformed()
         }
         if view(all, stored_scope) == scope && view(all, stored_spelling) == spelling {
             let flags: ?u32 = c->word(all)
@@ -175,17 +192,23 @@ pub fn (p: Pack).find(scope: []u8, spelling: []u8, hash: u64) ?PackRecord {
                 || modes == null
                 || facts == null
                 || body == null
-                || usize(body) >= all.len()
+                || body == 0
+                || offered > 7
             ) {
-                return null
+                return p.malformed()
+            }
+            let shared: bool = (offered & 4) != 0
+            if (shared && usize(body) >= p.written_size) || (!shared && usize(body) >= all.len()) {
+                return p.malformed()
             }
             var needs: PackFlags = PackFlags.of_bits(flags)
-            needs.splice = offered == 3
+            needs.splice = (offered & 3) == 3
             return PackRecord{
                 flags: needs,
                 offered: (offered & 1) != 0,
                 modes: modes,
                 facts: facts,
+                shared: shared,
                 body: body,
             }
         }
@@ -194,7 +217,7 @@ pub fn (p: Pack).find(scope: []u8, spelling: []u8, hash: u64) ?PackRecord {
             i = 0
         }
     }
-    return null
+    return p.malformed()
 }
 
 // The record a build may link `scope`'s `spelling` from in place of compiling it.
@@ -306,12 +329,18 @@ pub fn InstalledPacks.open(
 ) InstalledPacks {
     var out = InstalledPacks{ missing: null, .. }
     for form in forms {
-        let pack: ?Pack = Pack.open("${dir}/${form.file()}", stamps.of(form), modules, io)
+        var pack: ?Pack = Pack.open("${dir}/${form.file()}", stamps.of(form), modules, io)
         if pack == null {
             return InstalledPacks{ missing: form, .. }
         }
+        pack.installed = form
         match form {
-            PackForm.Hosted => out.hosted = own pack
+            PackForm.Hosted => {
+                if out.written != null {
+                    pack.written_size = out.written.bytes().len()
+                }
+                out.hosted = own pack
+            }
             PackForm.Written, PackForm.Release => out.written = own pack
         }
     }

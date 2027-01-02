@@ -1,5 +1,6 @@
 //! Compile private std definitions in the ordinary development or release pipeline.
 import std
+import std::path
 import kova_compiler::checked
 import kova_compiler::core
 import kova_compiler::diag
@@ -38,13 +39,25 @@ fn verify_std_packs(args: []String, io: std::Io) u8 {
     if library.error != null {
         return probe_output("invalid generated std rows `${image_path}`\n", 1, io)
     }
-    for form in std_assets::PACK_FORMS {
-        let path: String = "${args[0]}/${form.file()}"
-        let stamp: store::Key = std_assets::pack_stamp(build, machine, form)
-        let pack: ?std_assets::Pack = std_assets::Pack.open(path, stamp, files.slots, io)
-        if pack == null || !pack.valid_contents() {
-            return probe_output("invalid generated std pack `${path}`\n", 1, io)
-        }
+    let stamps = std_assets::PackStamps{ build: build, host: machine }
+    let dev: [_]std_assets::PackForm = [std_assets::PackForm.Written, std_assets::PackForm.Hosted]
+    let packs = std_assets::InstalledPacks.open(args[0], dev, stamps, files.slots, io)
+    let release: std_assets::PackForm = std_assets::PackForm.Release
+    let pack: ?std_assets::Pack = std_assets::Pack.open(
+        "${args[0]}/${release.file()}",
+        stamps.of(release),
+        files.slots,
+        io,
+    )
+    if (
+        packs.written == null
+        || !packs.written.valid_contents(null)
+        || packs.hosted == null
+        || !packs.hosted.valid_contents(packs.written)
+        || pack == null
+        || !pack.valid_contents(null)
+    ) {
+        return probe_output("invalid generated std packs in `${args[0]}`\n", 1, io)
     }
     return 0
 }
@@ -155,6 +168,19 @@ fn write_std_pack(args: []String, io: std::Io) u8 {
         return probe_output("invalid std function signature\n", 1, io)
     }
     let stamp: store::Key = std_assets::pack_stamp(build, machine, form)
+    var written: ?std_assets::Pack = null
+    if form == std_assets::PackForm.Hosted {
+        let base: std_assets::PackForm = std_assets::PackForm.Written
+        written = std_assets::Pack.open(
+            "${path::dirname(args[1])}/${base.file()}",
+            std_assets::pack_stamp(build, machine, base),
+            source.slots,
+            io,
+        )
+        if written == null || !written.valid_contents(null) {
+            return probe_output("generate the written pack beside the hosted pack first\n", 1, io)
+        }
+    }
     let bytes: List<u8>!image::WireError = std_assets::encode_pack(
         stamp,
         source.slots,
@@ -162,6 +188,7 @@ fn write_std_pack(args: []String, io: std::Io) u8 {
         jobs,
         !release,
         probe.emitted,
+        written,
     )
     if bytes.error != null {
         return probe_output("could not encode std pack: ${bytes.error}\n", 1, io)

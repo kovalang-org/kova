@@ -331,7 +331,7 @@ def build_host(runtime, obj, base, std, sources, flags, host_linker):
         subprocess.run(['clang', '--no-default-config', *baseline(arch), '-fPIC', '-ffile-prefix-map=lib/=',
                         '-ffunction-sections', '-fdata-sections', *args], env=C_ENV, check=True)
 
-    heap = obj / 'private.o'
+    heap = gnu / 'kova-heap.o'
     clang('-O2', '-fvisibility=hidden', '-Ivendor/mimalloc/include', '-include', 'vendor/mimalloc/kova_names.h',
           '-DNDEBUG', '-DMI_KOVA_LOCAL_THP=1', '-c', 'vendor/mimalloc/src/static.c', '-o', heap)
 
@@ -340,15 +340,14 @@ def build_host(runtime, obj, base, std, sources, flags, host_linker):
               '-o', runtime / f'lib{name}.so')
 
     def private(name, *options):
-        combined, host = gnu / f'{name}.o', obj / f'{name}.o'
+        host = gnu / f'{name}.o'
         clang(*base, *options, '-DKOVA_LINK_PRIVATE_HEAP=1', '-c', 'lib/runtime/object.c', '-o', host)
         if name in ('kova-runtime-dev', 'kova-runtime-release'):
             check_fiber_tls(host, pic=True)
-        subprocess.run([host_linker, '-r', host, heap, '-o', combined], env=C_ENV, check=True)
-        return combined
+        return host
 
     def runtime_shared(name, variant):
-        shared(name, private(name, *variant))
+        shared(name, private(name, *variant), heap)
 
     def module_shared(module):
         exports = obj / f'{module}.map'

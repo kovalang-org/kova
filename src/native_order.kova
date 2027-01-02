@@ -43,6 +43,7 @@ fn order_image(
     code: mut image::Packet<image::Image>,
     roots: []u32,
     pack: ?std_assets::Pack,
+    written: ?std_assets::Pack,
     stored: mut ?StoredCode,
     keep_order: bool,
 ) OrderedImage!image::WireError {
@@ -66,7 +67,7 @@ fn order_image(
         w->place(e.fragment)
     }
     for i in 0..<w.order.len() {
-        try w->push_imports(w.order[i], pack, mut stored, mut code)
+        try w->push_imports(w.order[i], pack, written, mut stored, mut code)
         for {
             let at: ?u32 = w.stack->pop()
             if at == null {
@@ -74,7 +75,7 @@ fn order_image(
             }
             if !w.placed[usize(at)] {
                 w->place(at)
-                try w->push_imports(at, pack, mut stored, mut code)
+                try w->push_imports(at, pack, written, mut stored, mut code)
             }
         }
     }
@@ -106,6 +107,7 @@ fn (w: mut Walk)->place(fragment: u32) {
 fn (w: mut Walk)->push_imports(
     at: u32,
     pack: ?std_assets::Pack,
+    written: ?std_assets::Pack,
     stored: mut ?StoredCode,
     code: mut image::Packet<image::Image>,
 ) !image::WireError {
@@ -116,7 +118,13 @@ fn (w: mut Walk)->push_imports(
         let symbol: image::Symbol = code.rows.symbols(code.rows.fragments()[usize(at)])[left]
         match symbol.linkage {
             image::Linkage.Imported => {
-                let to: u32 = try w->resolve(symbol.linkage.name, pack, mut stored, mut code)
+                let to: u32 = try w->resolve(
+                    symbol.linkage.name,
+                    pack,
+                    written,
+                    mut stored,
+                    mut code,
+                )
                 if to == UNDEFINED {
                     if code_store::is_kova(code.bytes(symbol.linkage.name.scope)) {
                         w.names_checked = false
@@ -168,6 +176,7 @@ fn (w: mut Walk)->define(code: image::Packet<image::Image>) ?image::Name!image::
 fn (w: mut Walk)->resolve(
     name: image::Name,
     pack: ?std_assets::Pack,
+    written: ?std_assets::Pack,
     stored: mut ?StoredCode,
     code: mut image::Packet<image::Image>,
 ) u32!image::WireError {
@@ -194,10 +203,29 @@ fn (w: mut Walk)->resolve(
         return UNDEFINED
     }
     w.needs.threaded = w.needs.threaded || record.flags.threaded
+    let source: []u8
+    if record.shared {
+        if written == null {
+            return image::WireError.BadWire
+        }
+        source = written.bytes()
+    } else {
+        source = pack.bytes()
+    }
     let from = usize(record.body)
-    let end: usize = try code.rows->read_fragment(pack.bytes(), from, true)
-    try image::own_pack_fragment(mut code, w.placed.len(), pack.bytes(), [from, end])
-    try w->define(code)
+    let end: usize!image::WireError = code.rows->read_fragment(source, from, true)
+    if end.error != null {
+        if end.error == image::WireError.BadWire {
+            pack.reject_damage()
+        }
+        return end.error
+    }
+    try image::own_pack_fragment(mut code, w.placed.len(), source, [from, end])
+    let defined: ?image::Name!image::WireError = w->define(code)
+    if defined.error != null || w.defines[id] == UNDEFINED {
+        pack.reject_damage()
+        return image::WireError.BadWire
+    }
     return w.defines[id]
 }
 

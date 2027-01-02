@@ -19,6 +19,7 @@ struct PackEntry {
     job: ?usize = null,
     flags: u32 = 0,
     patch: usize = 0,
+    offer: usize = 0,
 }
 
 fn pack_bytes_field(out: mut List<u8>, bytes: []u8) {
@@ -29,7 +30,7 @@ fn pack_bytes_field(out: mut List<u8>, bytes: []u8) {
 // Walk the writer's dense records in discovery order, but resolve each through the reader's hash
 // table. Bodies must cover the remaining bytes exactly, in that same order, and define the names we
 // looked up.
-pub fn (p: Pack).valid_contents() bool {
+pub fn (p: Pack).valid_contents(written: ?Pack) bool {
     var count: usize = 0
     for i in 0..<p.slots {
         if p.slot(i) != 0 {
@@ -43,7 +44,7 @@ pub fn (p: Pack).valid_contents() bool {
     var first: usize = 0
     var end: usize = 0
     var rows = image::Image.new()
-    for i in 0..<count {
+    for _ in 0..<count {
         let name: ?[2][2]usize = p.record_name(at)
         if name == null {
             return false
@@ -55,7 +56,18 @@ pub fn (p: Pack).valid_contents() bool {
             return false
         }
         at = r.facts[1] + 4
-        if i == 0 {
+        if r.shared {
+            // The written pack is verified separately, including the extent and definition.
+            if written == null {
+                return false
+            }
+            let base: ?PackRecord = written.find(scope, spelling, image::spelling_hash(spelling))
+            if base == null || base.body != r.body {
+                return false
+            }
+            continue
+        }
+        if first == 0 {
             first = usize(r.body)
         } else if usize(r.body) != end {
             return false
@@ -65,7 +77,7 @@ pub fn (p: Pack).valid_contents() bool {
             return false
         }
         end = read
-        let symbols: []image::Symbol = rows.symbols(rows.fragments()[i])
+        let symbols: []image::Symbol = rows.symbols(rows.fragments()[rows.fragments().len() - 1])
         if symbols.len() == 0 {
             return false
         }
@@ -82,6 +94,9 @@ pub fn (p: Pack).valid_contents() bool {
             }
             _ => return false
         }
+    }
+    if first == 0 {
+        return at == p.bytes().len()
     }
     return at == first && end == p.bytes().len()
 }
@@ -127,6 +142,7 @@ pub fn encode_pack(
     jobs: []PackJob,
     offer_rest: bool,
     p: image::Packet<image::Image>,
+    written: ?Pack,
 ) List<u8>!image::WireError {
     let fragments: []image::Fragment = p.rows.fragments()
     let dirs: []String = modules.names()
@@ -220,6 +236,7 @@ pub fn encode_pack(
         pack_bytes_field(mut out, p.bytes(name.scope))
         pack_bytes_field(mut out, p.bytes(name.spelling))
         out->append(u32.to_little_endian(entries[i].flags))
+        entries[i].offer = out.len()
         let job: ?usize = entries[i].job
         if job != null {
             let sections: []image::Section = p.rows.sections(fragments[i])
@@ -250,8 +267,23 @@ pub fn encode_pack(
         if out.len() > MAX_ASSET {
             return image::WireError.TooLarge
         }
+        let bytes: List<u8> = try image::encode_fragment(p, u32(i))
+        if written != null {
+            let name: image::Name = entries[i].name
+            let base: ?PackRecord = written.find(
+                p.bytes(name.scope),
+                p.bytes(name.spelling),
+                name.hash,
+            )
+            // Fragments are self-delimiting. Equal wire bytes include every count and fixup.
+            if base != null && written.bytes()[usize(base.body)..].starts_with(bytes) {
+                out[entries[i].offer] |= 4
+                patch_word(mut out, entries[i].patch, usize(base.body))
+                continue
+            }
+        }
         patch_word(mut out, entries[i].patch, out.len())
-        out->append(try image::encode_fragment(p, u32(i)))
+        out->append(own bytes)
     }
     if out.len() > MAX_ASSET {
         return image::WireError.TooLarge

@@ -69,10 +69,14 @@ def build(assets, headers):
         runtime.parallel([partial(compile_one, words) for words in jobs(root)])
 
 
-def receipts(root, dest, digest, abi):
+def receipts(root, dest, digest, abi, shared):
     yield abi
+    objects = dest
+    if shared:
+        yield 'same-as-musl'
+        objects = dest.with_name(dest.name.removesuffix('-gnu') + '-musl')
     for words in jobs(root):
-        payload = (dest / (words[-1] + '.o')).read_bytes()
+        payload = (objects / (words[-1] + '.o')).read_bytes()
         yield key(['kova store/v2', digest, 'std PIE/v1', dest.name, abi, *words, payload]).hex()
 
 
@@ -85,8 +89,17 @@ def bind(assets, stamp):
         dest = assets / 'std-pie' / triple
         abi = (dest / 'abi').read_text()
         (dest / 'abi').unlink()
+        # Build for both ABIs. Share a batch only when every object matches exactly.
+        shared = False
+        if triple.endswith('-gnu'):
+            musl = dest.with_name(triple.removesuffix('-gnu') + '-musl')
+            members = [words[-1] + '.o' for words in jobs(root)]
+            shared = all((dest / name).read_bytes() == (musl / name).read_bytes() for name in members)
+            if shared:
+                for name in members:
+                    (dest / name).unlink()
         with (dest / 'receipts').open('x') as out:
-            for line in receipts(root, dest, digest, abi):
+            for line in receipts(root, dest, digest, abi, shared):
                 print(line, file=out)
 
 
@@ -97,5 +110,6 @@ def verify(assets):
     for triple in targets():
         dest = assets / 'std-pie' / triple
         lines = (dest / 'receipts').read_text().splitlines()
-        if not lines or lines != list(receipts(assets / 'snapshot/lib/std', dest, digest, lines[0])):
+        shared = triple.endswith('-gnu') and lines[1:2] == ['same-as-musl']
+        if not lines or lines != list(receipts(assets / 'snapshot/lib/std', dest, digest, lines[0], shared)):
             raise ValueError(f'wrong std PIE receipts: {triple}')

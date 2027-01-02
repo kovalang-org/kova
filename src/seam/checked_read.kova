@@ -48,8 +48,8 @@ pub fn (k: ObjectKind).key() u64 {
     }
 }
 
-// The value word of an occurrence with no value row.
-const NO_VALUE: u32 = 0x1fffffff
+// Occurrence values use zero for absent and a one-based index otherwise.
+const MAX_VALUE: u32 = 0x1fffffff
 
 const NO_ID: u32 = 0xffffffff
 
@@ -1909,8 +1909,16 @@ fn (r: mut Reader)->operand(c: mut Cursor, b: []u8) checked::ExprId!WireError {
     return try r->expr_ref(mut c, b)
 }
 
+fn (c: mut Cursor)->short_type(b: []u8) checked::Type!WireError {
+    let v: u64 = try c->int(b, 1)
+    if v == 255 {
+        return try c->ty(b)
+    }
+    return checked::Type.of_word(v)
+}
+
 fn (r: mut Reader)->expr(c: mut Cursor, b: []u8) checked::Expr!WireError {
-    let type: checked::Type = try c->ty(b)
+    let type: checked::Type = try c->short_type(b)
     let kind_: checked::ExprKind = try r->expr_kind(mut c, b)
     let constant_array: bool = try c->flag(b)
     let run_item: ?checked::RunItem
@@ -1922,22 +1930,9 @@ fn (r: mut Reader)->expr(c: mut Cursor, b: []u8) checked::Expr!WireError {
     }
     let items: checked::ItemsIntent = try c->tag(b, checked::ITEMS_INTENTS)
     let output: checked::OutputIntent = try c->tag(b, checked::OUTPUT_INTENTS)
-    let static_string: bool = try c->flag(b)
-    let write_back: bool = try c->flag(b)
-    let take: bool = try c->flag(b)
-    let run_base: bool = try c->flag(b)
-    let copied_at_turn: bool = try c->flag(b)
-    if try c->int(b, 1) != 0 {
+    let intent: ?checked::Intent = tables::expression_intent(items, output, u8(try c->int(b, 1)))
+    if intent == null {
         return WireError.BadFixture
-    }
-    let intent = checked::Intent{
-        items: items,
-        output: output,
-        static_string: static_string,
-        write_back: write_back,
-        take: take,
-        run_base: run_base,
-        copied_at_turn: copied_at_turn,
     }
     return checked::Expr{
         type: type,
@@ -2253,7 +2248,7 @@ fn (r: mut Reader)->facts_body(c: mut Cursor, b: []u8, id: checked::FactsId) !Wi
         let value: u32 = try c->word(b)
         edits->push(checked::TypeEdit{ value: value, type: try c->ty(b) })
     }
-    let n_holes: u32 = try c->count(b, 8)
+    let n_holes: u32 = try c->count(b, 2)
     var holes = List<checked::Range>.new()
     for _ in 0..<n_holes {
         holes->push(try c->range(b))
@@ -2285,13 +2280,21 @@ fn (r: mut Reader)->facts_body(c: mut Cursor, b: []u8, id: checked::FactsId) !Wi
     r.facts->push(id)
 }
 
+fn (c: mut Cursor)->small(b: []u8) u32!WireError {
+    let v = u32(try c->int(b, 1))
+    if v == 255 {
+        return try c->word(b)
+    }
+    return v
+}
+
 fn (c: mut Cursor)->range(b: []u8) checked::Range!WireError {
-    let start: u32 = try c->word(b)
-    return checked::Range{ start: start, len: try c->word(b) }
+    let start: u32 = try c->small(b)
+    return checked::Range{ start: start, len: try c->small(b) }
 }
 
 fn (c: mut Cursor)->occ(b: []u8) checked::OccId!WireError {
-    return checked::OccId{ index: try c->word(b) }
+    return checked::OccId{ index: try c->small(b) }
 }
 
 fn (c: mut Cursor)->maybe_occ(b: []u8) ?checked::OccId!WireError {
@@ -2302,7 +2305,7 @@ fn (c: mut Cursor)->maybe_occ(b: []u8) ?checked::OccId!WireError {
 }
 
 fn (c: mut Cursor)->place_id(b: []u8) checked::PlaceId!WireError {
-    return checked::PlaceId{ index: try c->word(b) }
+    return checked::PlaceId{ index: try c->small(b) }
 }
 
 fn (c: mut Cursor)->maybe_place(b: []u8) ?checked::PlaceId!WireError {
@@ -2313,7 +2316,7 @@ fn (c: mut Cursor)->maybe_place(b: []u8) ?checked::PlaceId!WireError {
 }
 
 fn (c: mut Cursor)->binding(b: []u8) checked::BindingId!WireError {
-    return checked::BindingId{ index: try c->word(b) }
+    return checked::BindingId{ index: try c->small(b) }
 }
 
 fn (c: mut Cursor)->maybe_binding(b: []u8) ?checked::BindingId!WireError {
@@ -2324,7 +2327,7 @@ fn (c: mut Cursor)->maybe_binding(b: []u8) ?checked::BindingId!WireError {
 }
 
 fn (c: mut Cursor)->tail_id(b: []u8) ?checked::TailId!WireError {
-    let raw: u32 = try c->word(b)
+    let raw: u32 = try c->small(b)
     if raw == 0 {
         return null
     }
@@ -2334,33 +2337,33 @@ fn (c: mut Cursor)->tail_id(b: []u8) ?checked::TailId!WireError {
 fn (c: mut Cursor)->point(b: []u8) checked::Point!WireError {
     let site: checked::Id<checked::Occurrence> = try c->occ(b)
     let role: checked::PointRole = try c->tag(b, checked::POINT_ROLES)
-    return checked::Point{ site: site, role: role, ordinal: try c->word(b) }
+    return checked::Point{ site: site, role: role, ordinal: try c->small(b) }
 }
 
 fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) !WireError {
     let from: checked::FactMark = r.m.bodies.fact_rows().mark()
-    let n_occ: u32 = try c->count(b, 13)
+    let n_occ: u32 = try c->count(b, 4)
     for _ in 0..<n_occ {
         let parent: checked::Id<checked::Occurrence> = try c->occ(b)
-        let end: u32 = try c->word(b)
+        let end: u32 = try c->small(b)
         let role: checked::Role = try c->tag(b, checked::ROLES)
-        let raw: u32 = try c->word(b)
-        if raw > NO_VALUE {
+        let raw: u32 = try c->small(b)
+        if raw > MAX_VALUE {
             return WireError.BadFixture
         }
         let value: ?checked::ValueId
-        if raw == NO_VALUE {
+        if raw == 0 {
             value = null
         } else {
-            value = checked::ValueId{ index: raw }
+            value = checked::ValueId{ index: raw - 1 }
         }
         r.m.bodies->fact_rows()->push_occurrence(
             checked::Occurrence{ parent: parent, end: end, role: role, value: value },
         )
     }
-    let n_values: u32 = try c->count(b, 14)
+    let n_values: u32 = try c->count(b, 4)
     for _ in 0..<n_values {
-        let source: checked::Type = try c->ty(b)
+        let source: checked::Type = try c->short_type(b)
         let mode: checked::Mode = try c->tag(b, checked::MODES)
         let place: checked::Id<checked::Place> = try c->place_id(b)
         let backing: checked::Backing = try c->tag(b, checked::BACKINGS)
@@ -2368,7 +2371,7 @@ fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) 
             checked::ValueRow{ source: source, mode: mode, place: place, backing: backing },
         )
     }
-    let binding_count: u32 = try c->word(b)
+    let binding_count: u32 = try c->small(b)
     let formals: checked::Range = try c->range(b)
     let result: checked::ValueType = try c->value_type(b)
     let result_role: checked::ResultRole = try c->tag(b, checked::RESULT_ROLES)
@@ -2377,7 +2380,7 @@ fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) 
     match try c->int(b, 1) {
         0 => convention = checked::Convention.Kova
         1 => convention = checked::Convention.Indirect{ type: try c->ty(b) }
-        2 => convention = checked::Convention.Interface{ index: try c->word(b) }
+        2 => convention = checked::Convention.Interface{ index: try c->small(b) }
         3 => convention = checked::Convention.Foreign{ type: try r->export_fn_ref(mut c, b) }
         _ => return WireError.BadFixture
     }
@@ -2390,7 +2393,7 @@ fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) 
     }
     var paths: u32 = 0
     var parts: u32 = 0
-    let n_tracked: u32 = try c->count(b, 8)
+    let n_tracked: u32 = try c->count(b, 5)
     for _ in 0..<n_tracked {
         let root: checked::Id<checked::Place> = try c->place_id(b)
         let n_paths: u32 = try c->count(b, 4)
@@ -2407,7 +2410,7 @@ fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) 
         }
         paths += n_paths
     }
-    let n_replacements: u32 = try c->count(b, 22)
+    let n_replacements: u32 = try c->count(b, 7)
     for _ in 0..<n_replacements {
         let site: checked::Id<checked::Occurrence> = try c->occ(b)
         let target: checked::Id<checked::Place> = try c->place_id(b)
@@ -2424,33 +2427,33 @@ fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) 
         }
         r.m.bodies->fact_rows()->push_replacement(row)
     }
-    let n_rparts: u32 = try c->count(b, 4)
+    let n_rparts: u32 = try c->count(b, 1)
     for _ in 0..<n_rparts {
-        r.m.bodies->fact_rows()->push_replacement_part(try c->word(b))
+        r.m.bodies->fact_rows()->push_replacement_part(try c->small(b))
     }
-    let n_owners: u32 = try c->count(b, 5)
+    let n_owners: u32 = try c->count(b, 2)
     for _ in 0..<n_owners {
-        let binding_: u32 = try c->word(b)
+        let binding_: u32 = try c->small(b)
         r.m.bodies->fact_rows()->push_owner(
             checked::BindingOwner{ binding: binding_, mode: try c->tag(b, checked::MODES) },
         )
     }
-    let n_places: u32 = try c->count(b, 5)
+    let n_places: u32 = try c->count(b, 2)
     for _ in 0..<n_places {
         r.m.bodies->fact_rows()->push_place(try c->fact_place(b))
     }
-    let n_homes: u32 = try c->count(b, 8)
+    let n_homes: u32 = try c->count(b, 2)
     for _ in 0..<n_homes {
-        let site: u32 = try c->word(b)
+        let site: u32 = try c->small(b)
         r.m.bodies->fact_rows()->push_temporary_home(
             checked::TemporaryHome{ site: site, place: try c->place_id(b) },
         )
     }
-    let n_boundaries: u32 = try c->count(b, 20)
+    let n_boundaries: u32 = try c->count(b, 15)
     for _ in 0..<n_boundaries {
         r.m.bodies->fact_rows()->push_boundary(try c->boundary(b))
     }
-    let n_storage: u32 = try c->count(b, 15)
+    let n_storage: u32 = try c->count(b, 6)
     for _ in 0..<n_storage {
         let place: checked::Id<checked::Place> = try c->place_id(b)
         let begin: checked::Point = try c->point(b)
@@ -2465,7 +2468,7 @@ fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) 
             },
         )
     }
-    let n_effects: u32 = try c->count(b, 18)
+    let n_effects: u32 = try c->count(b, 6)
     for _ in 0..<n_effects {
         let p: checked::Point = try c->point(b)
         let run: checked::Id<checked::Local> = try c->binding(b)
@@ -2484,17 +2487,17 @@ fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) 
             checked::RunEffect{ point: p, run: run, effect: effect },
         )
     }
-    let n_components: u32 = try c->count(b, 13)
+    let n_components: u32 = try c->count(b, 4)
     for _ in 0..<n_components {
         let object: checked::Id<checked::Occurrence> = try c->occ(b)
         let input: checked::Id<checked::Occurrence> = try c->occ(b)
         let step: checked::ComponentStep
         match try c->int(b, 1) {
-            0 => step = checked::ComponentStep.Field{ field: try c->word(b) }
+            0 => step = checked::ComponentStep.Field{ field: try c->small(b) }
             1 => {
-                let variant: u32 = try c->word(b)
+                let variant: u32 = try c->small(b)
                 step = checked::ComponentStep.VariantField{
-                    at: checked::VariantField{ variant: variant, field: try c->word(b) },
+                    at: checked::VariantField{ variant: variant, field: try c->small(b) },
                 }
             }
             _ => return WireError.BadFixture
@@ -2503,14 +2506,14 @@ fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) 
             checked::Component{ object: object, input: input, step: step },
         )
     }
-    let n_sites: u32 = try c->count(b, 12)
+    let n_sites: u32 = try c->count(b, 3)
     for _ in 0..<n_sites {
         let site: checked::Id<checked::Occurrence> = try c->occ(b)
         r.m.bodies->fact_rows()->push_capture_site(
             checked::CaptureSite{ site: site, entries: try c->range(b) },
         )
     }
-    let n_tasks: u32 = try c->count(b, 15)
+    let n_tasks: u32 = try c->count(b, 6)
     for _ in 0..<n_tasks {
         let site: checked::Id<checked::Occurrence> = try c->occ(b)
         let call: checked::Id<checked::Occurrence> = try c->occ(b)
@@ -2527,7 +2530,7 @@ fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) 
         }
         r.m.bodies->fact_rows()->push_task_record(row)
     }
-    let n_passes: u32 = try c->count(b, 19)
+    let n_passes: u32 = try c->count(b, 7)
     for _ in 0..<n_passes {
         let site: checked::Id<checked::Occurrence> = try c->occ(b)
         let call: checked::Id<checked::Occurrence> = try c->occ(b)
@@ -2546,11 +2549,11 @@ fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) 
         }
         r.m.bodies->fact_rows()->push_iterator_pass(row)
     }
-    let n_captures: u32 = try c->count(b, 22)
+    let n_captures: u32 = try c->count(b, 19)
     for _ in 0..<n_captures {
         r.m.bodies->fact_rows()->push_capture(try c->capture(b))
     }
-    let n_points: u32 = try c->count(b, 33)
+    let n_points: u32 = try c->count(b, 9)
     for _ in 0..<n_points {
         let p: checked::Point = try c->point(b)
         let actions: checked::Range = try c->range(b)
@@ -2566,18 +2569,18 @@ fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) 
             },
         )
     }
-    let n_starts: u32 = try c->count(b, 4)
+    let n_starts: u32 = try c->count(b, 1)
     for _ in 0..<n_starts {
-        r.m.bodies->fact_rows()->push_point_start(try c->word(b))
+        r.m.bodies->fact_rows()->push_point_start(try c->small(b))
     }
-    let n_tails: u32 = try c->count(b, 12)
+    let n_tails: u32 = try c->count(b, 3)
     for _ in 0..<n_tails {
         let parent: ?checked::TailId = try c->tail_id(b)
         r.m.bodies->fact_rows()->push_tail(
             checked::Tail{ parent: parent, actions: try c->range(b) },
         )
     }
-    let n_actions: u32 = try c->count(b, 7)
+    let n_actions: u32 = try c->count(b, 4)
     for _ in 0..<n_actions {
         let target: checked::Target
         match try c->int(b, 1) {
@@ -2585,7 +2588,7 @@ fn (r: mut Reader)->template(c: mut Cursor, b: []u8, slot: checked::TemplateId) 
             1 => {
                 let root: checked::Id<checked::Place> = try c->place_id(b)
                 target = checked::Target.Part{
-                    part: checked::PartId{ root: root, ordinal: try c->word(b) },
+                    part: checked::PartId{ root: root, ordinal: try c->small(b) },
                 }
             }
             2 => target = checked::Target.Temporary{ site: try c->occ(b) }
@@ -2628,11 +2631,11 @@ fn (c: mut Cursor)->fact_place(b: []u8) checked::Place!WireError {
             }
             let step: checked::Step
             match try c->int(b, 1) {
-                0 => step = checked::Step.Field{ field: try c->word(b) }
+                0 => step = checked::Step.Field{ field: try c->small(b) }
                 1 => {
-                    let variant: u32 = try c->word(b)
+                    let variant: u32 = try c->small(b)
                     step = checked::Step.VariantField{
-                        at: checked::VariantField{ variant: variant, field: try c->word(b) },
+                        at: checked::VariantField{ variant: variant, field: try c->small(b) },
                     }
                 }
                 2 => step = checked::Step.Payload
@@ -2653,7 +2656,7 @@ fn (c: mut Cursor)->fact_place(b: []u8) checked::Place!WireError {
 }
 
 fn (c: mut Cursor)->boundary(b: []u8) checked::Boundary!WireError {
-    let ordinal: u32 = try c->word(b)
+    let ordinal: u32 = try c->small(b)
     let site: checked::Id<checked::Occurrence> = try c->occ(b)
     let role: checked::BoundaryRole = try c->tag(b, checked::BOUNDARY_ROLES)
     let input: checked::Id<checked::Occurrence> = try c->occ(b)
@@ -2744,9 +2747,9 @@ fn (c: mut Cursor)->capture(b: []u8) checked::Capture!WireError {
     match try c->int(b, 1) {
         0 => role = checked::CaptureRole.Iterator
         1 => role = checked::CaptureRole.Lexical{ binding: try c->binding(b) }
-        2 => role = checked::CaptureRole.Worker{ index: try c->word(b) }
+        2 => role = checked::CaptureRole.Worker{ index: try c->small(b) }
         3 => role = checked::CaptureRole.Callee
-        4 => role = checked::CaptureRole.SavedOperand{ index: try c->word(b) }
+        4 => role = checked::CaptureRole.SavedOperand{ index: try c->small(b) }
         _ => return WireError.BadFixture
     }
     let type: checked::ValueType = try c->value_type(b)
