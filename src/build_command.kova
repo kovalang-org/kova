@@ -1582,20 +1582,26 @@ fn (p: mut ProgramProduct)->build_image(
     let cpu = io.cpu()
     let tests: bool = is_test_image(m)
     var early: ?EarlyPackage = null
+    let mac_edit: bool = t == target::MACOS_ARM64 && pipeline.stored != null
+    // An edit's checked module can be tiny. The stored definitions still need placement.
+    var work: usize = m.function_rows().len()
+    if mac_edit && pipeline.stored != null {
+        work = pipeline.stored.code.store.count()
+    }
     if (
         p.budget != null
         && system
         && !p.library
-        && pipeline.stored == null
+        && (pipeline.stored == null || (mac_edit && command == "build"))
         && p.origins.c.sources.len() != 0
         && opts.keeps_product(dump)
         && t == host::running_target()
         && t.os != target::Os.Windows
-        && m.function_rows().len() >= 2 * LOWERED_BODIES
+        && work >= 2 * LOWERED_BODIES
         && settings.packet_order != PacketOrder.Direct
         && !dump.only
     ) {
-        p.budget->start_tools(worker_limit(false, m.function_rows().len() / LOWERED_BODIES))
+        p.budget->start_tools(worker_limit(false, work / LOWERED_BODIES))
         if p.budget.workers > 1 {
             early = early_package(p.budget.workers - 1, release, mut scratch, io)
         }
@@ -1724,10 +1730,15 @@ fn (p: mut ProgramProduct)->build_image(
         bin = null
     }
     let kind: u32 = code_kind(system, p.use_packs)
+    if mac_edit && early != null && p.budget != null {
+        p.budget->start_tools(worker_limit(false, work / LOWERED_BODIES))
+        probe.tail_workers = p.budget.workers
+    }
     // The store and C imports both read the ordered fragments. Only the caller appends sides and
     // publishes the store, after a successful link. Keep diagnostic reporting in serial order.
     if early != null && bin != null && probe.tail_workers > 1 && !tells(io) {
         early.batch.limit = probe.tail_workers - 1
+        var draft: ?link::MachoDraft = null
         let inputs: PackageInputs!c_build::SystemLinkError
         taskgroup (io) {
             inputs = spawn package_inputs(
@@ -1745,11 +1756,21 @@ fn (p: mut ProgramProduct)->build_image(
                 io,
             )
             p.code->leave(pipeline, m, probe.emitted, kind, io)
+            // Nothing may reorder or replace the fragments after the draft is made from them.
+            if (
+                t == target::MACOS_ARM64
+                && !settings.llvm
+                && pipeline.native.layout.is_empty()
+                && env::get("KOVA_INTERNAL_FUNCTION_ORDER", io) == null
+            ) {
+                draft = link::MachoDraft.of(probe.emitted)
+            }
         }
         if inputs.error != null {
             early.failure = own inputs.error
         } else {
             early.prepared = own inputs
+            early.prepared.draft = own draft
         }
     } else {
         p.code->leave(pipeline, m, probe.emitted, kind, io)

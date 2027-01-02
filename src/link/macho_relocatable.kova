@@ -176,9 +176,39 @@ fn put_word(out: mut List<u8>, at: usize, x: u32) {
     out[at..<(at + 4)] = u32.to_little_endian(x)
 }
 
+// Draft with ordinary spellings beside the C jobs. Every name that ObjectNames.external contributes
+// to the file is in globals, prefixed with the Mach-O underscore, whether defined or imported. An
+// alias outside that set cannot affect a byte of the object.
+pub struct MachoDraft {
+    pub bytes: List<u8>,
+    globals: Map<String, u32>,
+}
+
+pub fn MachoDraft.of(p: image::Packet<image::Image>) ?MachoDraft {
+    let result: MachoDraft!ObjectError = mac_object(p, ObjectNames.new())
+    if result.error != null {
+        return null
+    }
+    return result
+}
+
+pub fn (d: MachoDraft).agrees(names: ObjectNames) bool {
+    for entry in names.aliases.entries() {
+        if d.globals.contains("_${entry.key}") {
+            return false
+        }
+    }
+    return true
+}
+
 // An arm64 `MH_OBJECT` of `p`'s fragments, its external names spelled by `names` behind Mach-O's
 // `_`. Nothing is returned on refusal.
 pub fn write_macho_object(p: image::Packet<image::Image>, names: ObjectNames) List<u8>!ObjectError {
+    let made: MachoDraft = try mac_object(p, names)
+    return made.bytes
+}
+
+fn mac_object(p: image::Packet<image::Image>, names: ObjectNames) MachoDraft!ObjectError {
     let os: u32 = min_os(target::MACOS_MIN)
     return try macho_object(p, names, [1, os, os, 0])
 }
@@ -195,14 +225,15 @@ pub fn write_ios_object(
         target::Slice.Native => platform = 2
         target::Slice.Simulator => platform = 7
     }
-    return try macho_object(p, names, [platform, min_os(target::IOS_MIN), sdk, 0])
+    let made: MachoDraft = try macho_object(p, names, [platform, min_os(target::IOS_MIN), sdk, 0])
+    return made.bytes
 }
 
 fn macho_object(
     p: image::Packet<image::Image>,
     names: ObjectNames,
     version: [4]u32,
-) List<u8>!ObjectError {
+) MachoDraft!ObjectError {
     let im: image::Image = p.rows
     let fragments: []image::Fragment = im.fragments()
     var o = MachoObject{ .. }
@@ -216,6 +247,7 @@ fn macho_object(
     var starts = List<u32>.new()
     var symbol_firsts = List<usize>.new()
     var targets = List<MachoTarget>.new()
+    var fixup_count: usize = 0
     let pointer: u16 = abi::ArmFixup.Abs64.tag()
     for f in fragments {
         firsts->push(places.len())
@@ -224,6 +256,7 @@ fn macho_object(
             targets->push(MachoTarget{ .. })
         }
         let fixups: []image::Fixup = im.fixups(f)
+        fixup_count += fixups.len()
         for i, s in im.sections(f) {
             var pointers = false
             for fix in fixups {
@@ -403,42 +436,36 @@ fn macho_object(
             temporary += 1
         }
     }
-    for fi, f in fragments {
-        for k, s in im.symbols(f) {
-            let t: usize = symbol_firsts[fi] + k
-            let range: ?image::Range = s.range()
-            if targets[t].symbol != NO_SYMBOL || range == null {
-                continue
-            }
-            // An empty section has no symbol: a fixup naming one is refused.
-            let start: u32 = starts[firsts[fi] + usize(range.section)]
-            if start != NO_SYMBOL {
-                targets[t] = MachoTarget{ symbol: start, offset: range.offset }
-            }
-        }
-    }
-    // Each qualified name a fragment defines (by its ID in `bindings`), to its target.
+    // Bind each definition when its target is known. Interning gives the next ID unless this name
+    // was already defined. The image carries the spelling hash for both sides of a call.
     var bindings = Names.new()
     var bound = List<MachoTarget>.new()
     for fi, f in fragments {
         for k, s in im.symbols(f) {
-            var qualified: ?image::Name = null
-            match s.linkage {
-                image::Linkage.Global => qualified = s.linkage.definition.name
-                image::Linkage.Exported => qualified = s.linkage.definition.name
-                _ => {}
-            }
-            if qualified == null {
+            let range: ?image::Range = s.range()
+            if range == null {
                 continue
             }
-            let scope: []u8 = p.bytes(qualified.scope)
-            let spelling: []u8 = p.bytes(qualified.spelling)
-            let t: MachoTarget = targets[symbol_firsts[fi] + k]
-            if bindings.find(scope, spelling) != null || t.symbol == NO_SYMBOL {
+            let t: usize = symbol_firsts[fi] + k
+            if targets[t].symbol == NO_SYMBOL {
+                let start: u32 = starts[firsts[fi] + usize(range.section)]
+                if start != NO_SYMBOL {
+                    targets[t] = MachoTarget{ symbol: start, offset: range.offset }
+                }
+            }
+            let name: ?image::Name = s.name()
+            if name == null {
+                continue
+            }
+            let id: u32 = bindings->intern_hashed(
+                p.bytes(name.scope),
+                p.bytes(name.spelling),
+                name.hash,
+            )
+            if usize(id) != bound.len() || targets[t].symbol == NO_SYMBOL {
                 return ObjectError.InvalidImage
             }
-            bindings->intern(scope, spelling)
-            bound->push(t)
+            bound->push(targets[t])
         }
     }
     // Imports: a definition of the image, else an undefined symbol by its C name.
@@ -453,7 +480,11 @@ fn macho_object(
                     }
                     let n: image::Name = s.linkage.name
                     let t: usize = symbol_firsts[fi] + k
-                    let binding: ?u32 = bindings.find(p.bytes(n.scope), p.bytes(n.spelling))
+                    let binding: ?u32 = bindings.find_hashed(
+                        p.bytes(n.scope),
+                        p.bytes(n.spelling),
+                        n.hash,
+                    )
                     if binding != null {
                         targets[t] = bound[usize(binding)]
                         continue
@@ -503,8 +534,13 @@ fn macho_object(
         }
     }
     // The header and load commands, written last over their place; each section's bytes at its
-    // address past them.
-    var bytes = List<u8>.filled(usize(align_forward(written_end, 8)), 0)
+    // address past them. A fixup emits at most two relocations. Leave room for those and both
+    // tables so appending them need not move all the code and data.
+    let strsize: u64 = align_forward(1 + u64(o.names.len()) + u64(o.symbols.len()), 8)
+    var bytes = List<u8>.new()
+    let prefix: u64 = align_forward(written_end, 8)
+    bytes->reserve(usize(prefix + strsize + u64(o.symbols.len()) * NLIST_SIZE) + fixup_count * 16)
+    pad_to(mut bytes, prefix)
     for place in places {
         if place.bytes.len != 0 {
             let at = usize(base + addresses[place.out] + place.offset)
@@ -732,7 +768,9 @@ fn macho_object(
             )
         }
     }
-    var strings = List<u8>.from([u8(0)])
+    var strings = List<u8>.new()
+    strings->reserve(usize(strsize))
+    strings->push(0)
     for group in [GROUP_LOCAL, GROUP_DEFINED, GROUP_UNDEFINED] {
         for id, s in o.symbols {
             if s.group != group {
@@ -764,8 +802,7 @@ fn macho_object(
             push64(mut bytes, addresses[s.out] + s.offset)
         }
     }
-    pad_to(mut strings, align_forward(u64(strings.len()), 8))
-    let strsize: u64 = u64(strings.len())
+    pad_to(mut strings, strsize)
     if stroff + strsize > u64(u32.MAX) {
         return ObjectError.Unsupported
     }
@@ -862,5 +899,5 @@ fn macho_object(
         null,
     )
     bytes[0..<head.len()] = head
-    return bytes
+    return MachoDraft{ bytes: own bytes, globals: own globals }
 }

@@ -2,6 +2,8 @@
 //! rule and no preprocessed text show what `.incbin` and `.include` read.
 
 import std::ascii
+import kova_compiler::host
+import kova_compiler::target
 
 const ASM_WORDS: [4]String = ["asm", "__asm", "__asm__", "_asm"]
 const ASM_QUALIFIERS: [7]String = [
@@ -15,9 +17,9 @@ const ASM_QUALIFIERS: [7]String = [
 ]
 const RAW_PREFIXES: [5]String = ["R", "LR", "uR", "UR", "u8R"]
 
-// True only where every string of every assembly statement and label holds a symbol's characters
-// alone. Those can't name a file, however the strings join (`".inc" "bin \"f\""` is `.incbin`) or
-// an assembler macro splices them. Apple's headers give labels such as
+// Apart from plain instructions on Darwin, require symbol characters alone in assembly strings.
+// Those can't name a file, however the strings join (`".inc" "bin \"f\""` is `.incbin`) or an
+// assembler macro splices them. Apple's headers give labels such as
 // `__asm("_" "fopen" "$DARWIN_EXTSN")`. `text` is Clang's own spelling of the tokens, with no
 // comments, trigraphs or line splices; where this scan could split it differently, it refuses.
 pub fn asm_reads_no_file(text: []u8) bool {
@@ -53,6 +55,7 @@ fn asm_end(text: []u8, start: usize) ?usize {
         }
         i = end
     }
+    let open: usize = i
     var depth: usize = 0
     for i < text.len() {
         let end: ?usize = token_end(text, i)
@@ -69,11 +72,46 @@ fn asm_end(text: []u8, start: usize) ?usize {
         } else if text[i] == '"' {
             for b in text[(i + 1)..<(end - 1)] {
                 if !in_name(b) && b != '.' {
+                    if host::running_target() == target::MACOS_ARM64 {
+                        return plain_instructions(text, open + 1)
+                    }
                     return null
                 }
             }
         }
         i = end
+    }
+    return null
+}
+
+// Basic assembly only: no operands or substitutions, and no way to spell a directive. Check the
+// entire concatenation, not just the first string with a space. The only escape is a newline.
+fn plain_instructions(text: []u8, start: usize) ?usize {
+    var i: usize = start
+    for i < text.len() {
+        if text[i] == ')' {
+            return i + 1
+        }
+        if is_space(text[i]) {
+            i += 1
+            continue
+        }
+        if text[i] != '"' {
+            return null
+        }
+        i += 1
+        for i < text.len() && text[i] != '"' {
+            let b: u8 = text[i]
+            if b == '\\' && i + 1 < text.len() && text[i + 1] == 'n' {
+                i += 2
+                continue
+            }
+            if !ascii::is_letter(b) && !ascii::is_digit(b) && !" ,[]#!-:".bytes().contains(b) {
+                return null
+            }
+            i += 1
+        }
+        i += 1
     }
     return null
 }
