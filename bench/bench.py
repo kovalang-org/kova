@@ -955,6 +955,11 @@ def session(out, conf, args, previous):
     if previous is not None:
         save(out / 'previous.json', previous)
     if args.smoke:
+        # The extra wide-integer ports have their own dependencies and no scoreboard weight.
+        if 'wide_ints' in (args.only or []) and not (args.build_only or args.pair):
+            peers = ROOT / 'bench/wide_ints/peers/run.py'
+            if sp.run([*queued('test'), sys.executable, '-B', peers, out / 'wide-peers']).returncode:
+                return 1
         # A child, not an exec: under an outer `heavy.sh test` this PID already owns a scope.
         print('Checking outputs' + (' in one test admission' if SHARED_HOST else ''), flush=True)
         return sp.run([*queued('test'), *SCRIPT, '_timing', out]).returncode

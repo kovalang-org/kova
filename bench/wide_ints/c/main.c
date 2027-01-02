@@ -6,11 +6,15 @@
 #include <string.h>
 #include <time.h>
 
-#define DIGITS 5000
+#define PI_DIGITS 5000
 #define ITEMS 100000000
 #define SEED UINT64_C(88172645463325252)
 
-#ifdef SPLIT_LIMBS
+#ifdef INTX
+#include <intx/intx.hpp>
+typedef uint64_t Word;
+typedef intx::uint128 Wide;
+#elif defined(SPLIT_LIMBS)
 // Diagnostic: use 32-bit limbs and split the hash product into partial products.
 typedef uint32_t Word;
 typedef uint64_t Wide;
@@ -28,7 +32,7 @@ typedef struct { Limb *data; size_t len, cap; } Limbs;
 static void push(Limbs *xs, Limb x) {
     if (xs->len == xs->cap) {
         xs->cap = xs->cap ? 2 * xs->cap : 8;
-        Limb *data = realloc(xs->data, xs->cap * sizeof(*data));
+        Limb *data = (Limb *)realloc(xs->data, xs->cap * sizeof(*data));
         if (!data) abort();
         xs->data = data;
     }
@@ -110,7 +114,7 @@ static uint64_t pidigits(void) {
     push(&xs, (Limb){3, 1, 1});
     uint16_t k = 0;
     uint64_t digest = UINT64_C(14695981039346656037);
-    for (size_t i = 0; i < DIGITS; ++i) {
+    for (size_t i = 0; i < PI_DIGITS; ++i) {
         int digit;
         while ((digit = extract(&xs)) < 0) refine(&xs, ++k);
         digest = (digest ^ (uint64_t)digit) * UINT64_C(1099511628211);

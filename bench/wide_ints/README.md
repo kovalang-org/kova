@@ -21,3 +21,40 @@ From the repository root:
 ```sh
 python3 bench/bench.py bench/out/wide-ints-check --kova "$(command -v kova)" --smoke --only wide_ints
 ```
+
+## Extended comparison
+
+Selecting `--smoke --only wide_ints` also checks five ports of both the limb program above and a second program for fixed-width arithmetic. This does not add rows or weight to the scoreboard. An unfiltered scoreboard smoke run needs no extra dependencies. To check just the five ports, run `python3 bench/wide_ints/peers/run.py OUT` with a fresh output directory. Add `--v3` for x86-64-v3 or `--full` for the full pass counts. By default the limb inputs run in full and each fixed-width row runs three passes.
+
+Use Clang 23.1.8 with libstdc++, Zig 0.17.1, Rust and Cargo 1.101.0, and Go 1.27.5 on `PATH`. Fetch the dependencies once:
+
+```sh
+git clone --branch v0.16.1 --single-branch https://github.com/chfast/intx.git bench/out/intx
+export INTX_INCLUDE="$PWD/bench/out/intx/include"
+cargo fetch --locked --manifest-path bench/wide_ints/peers/Cargo.toml
+go -C bench/wide_ints/peers mod download github.com/holiman/uint256
+```
+
+The runner checks the intx header digest. Cargo locks ruint 1.21.1; Go pins holiman/uint256 v1.3.2. The [C++20 source](peers/main.cpp) builds twice with Clang `-O3`: once with `unsigned __int128` and `unsigned _BitInt(256)`, once with intx, including its double-width product and division. The latter also builds the limb program as C++ with `intx::uint128`. [Zig](peers/main.zig) uses `ReleaseFast` with explicit overflow checks on checked operations. [Rust](peers/main.rs) uses `cargo build --release`, native `u128`, and ruint for wider operations. [Go](peers/main.go) uses `go build`, `math/bits` for pairs of words and uint256 for wider products, division of those products and text at both widths. Each build targets baseline x86-64 unless `--v3` is given.
+
+[The input generator and Python integer oracle](peers/cases.py) define every row. Each executable takes `OP BITS CHAINS PASSES`, reads 256 triples of little-endian integers from stdin followed by the interpreter bytecode, and prints a decimal checksum. Each pass traverses the same triples. A final state alone can forget almost all the work: for example, a quotient of zero resets a chain. Each chain also keeps a 64-bit trace, initially zero. For each result, multiply the trace by 33 and add all the result’s 64-bit words, wrapping. XOR the trace into the low word of the final state, then fold every word of every state, low word first, with the FNV-style checksum in the oracle. Timings include this work. The trace covers each trade’s reserve XOR, each interpreter output, each ledger group’s total XOR mean and every arithmetic or text result.
+
+- `ledger`: 256 signed prices at six fractional places times positive quantities, then total and weighted mean in signed 128-bit arithmetic, division toward zero. Quantities are below a billion, so their sum fits one word. The next group uses the previous result's low 16 bits. Totals fit 38 decimal digits.
+- `swap`: alternating directions in a constant-product pool, initially one million and two million tokens with 18 decimals. Each transfer pays 0.3% and rounds output down. Transfers are below 1,000 tokens. The product before division is exact. Both fee-adjusted amounts and reserves fit two words, as does the denominator; the product fits 256 bits. This exercises short operands, not a full 512-bit numerator.
+- `evm`: a stack machine starts with the previous output and executes 21 instructions per triple, including wrapping ADD, MUL, left shift, unsigned DIV, MOD, less-than, and MULMOD with a 512-bit intermediate. The three random arguments occupy four words each. DIV and MOD often have a dividend below the divisor; MULMOD reduces a double-width product. Divisors are nonzero and shift counts are reduced modulo 256.
+- `decimal`, `hex`: format an unsigned value without leading zeros, parse it back and add the digit count, excluding any prefix. Rust and Zig use standard formatting and parsing, intx and Go their library conversions. Clang's extended types have no standard conversion, so the port prints in word-sized groups and parses digits directly.
+- Arithmetic loops: one dependency chain for latency or four interleaved chains for throughput, with equal operation counts. Each step XORs the first input into the state before the operation. `less` returns an all-ones or zero mask. `div64`, `div128` and `div256` describe the divisor's value range, not a different static type. `muldiv` and `mulmod` retain the full intermediate; `muldiv` inputs guarantee the quotient fits. Add, subtract, multiply and shift discard high bits. Separate `checked_` rows stop on overflow; their operands are bounded so the checks succeed. Checked addition uses two operands of at most width minus one bits. Checked subtraction sets the left top bit and clears the right one. Checked multiplication shifts the left operand down by half the width and reads a half-width value in a full-width field. Only the left bound is visible to the compiler. Compare lanes within a row, not checked times against wrapping times with different inputs.
+
+### Division inputs
+
+Each arithmetic row starts with uniform random full-width triples from the same fixed seed. The first field mixes with the previous output, so the dividend is not a fresh independent draw. The ordinary division rows truncate the second field to the named width. Actual divisor bit lengths in the 256 records:
+
+| Row | 128-bit arithmetic | 256-bit arithmetic |
+|---|---:|---:|
+| `div64` | 56–64 | 52–64 |
+| `div128` | 119–128 | 121–128 |
+| `div256` | — | 249–256 |
+| `muldiv` | 124–128 | 252–256 |
+| `mulmod` | 121–128 | 246–256 |
+
+Equal-width division gives zero on 134 of 256 records at 128 bits and 136 at 256 bits in each pass, with small quotients otherwise. Shorter divisors leave one or more high words zero and produce long quotients. The product rows multiply by a full-width field before reducing by another. `muldiv` uses the smaller field as multiplier and the larger as divisor; `mulmod` leaves them independent. Neither fixes the divisor across records.
