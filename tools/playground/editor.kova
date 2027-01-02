@@ -1,0 +1,169 @@
+//! One open document. The library text is optional and independent of the checked prefix.
+import std::json
+import std::serde
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::lsp
+
+pub struct Editor {
+    docs: Map<String, String> = Map<String, String>.new(),
+}
+
+pub fn Editor.new() Editor {
+    return Editor{ .. }
+}
+
+pub fn (editor: mut Editor)->source(path: own String, text: own String) {
+    editor.docs->put(own path, own text)
+}
+
+fn (editor: Editor).heads(
+    wanted: Map<String, HeadFile>,
+    src: diag::Source,
+    names: checker::NamesTable,
+) HelpFiles {
+    var help = HelpFiles{ .. }
+    for entry in wanted.entries() {
+        if entry.key == src.name {
+            help->read(entry.key, entry.value, src, names)
+        } else if editor.docs.contains(entry.key) {
+            let file = diag::Source.init(entry.key.clone(), editor.docs.at(entry.key).clone())
+            help->read(entry.key, entry.value, file, names)
+        }
+    }
+    return help
+}
+
+fn encoded(value: serde::Serialize) String {
+    let text: String!serde::SerializeError = json::serialize(value)
+    if text.error != null {
+        return "null"
+    }
+    return text
+}
+
+struct CursorHelp implements serde::Serialize {
+    answer: lsp::CursorAnswer #key("answer"),
+    doc: String = "" #key("doc"),
+}
+
+struct HoverAnswer implements serde::Serialize {
+    range: List<u32> #key("range"),
+    content: lsp::Hover #key("content"),
+}
+
+fn (editor: Editor).hover(src: diag::Source, names: checker::NamesTable, at: u32) String {
+    for row in names.names {
+        if row.start > at || at >= row.end || row.file != src.name {
+            continue
+        }
+        if row.role == checker::NameRole.Unresolved {
+            break
+        }
+        var declaration: ?lsp::Declaration = null
+        if row.declaration != null {
+            let d: checker::NameDeclaration = names.declarations[usize(row.declaration)]
+            var item = lsp::Declaration{ range: null, kind: d.kind.label(), head: "", doc: "", .. }
+            if has_hover_head(d) {
+                var wanted = Map<String, HeadFile>.new()
+                want_head(mut wanted, d)
+                let help: HelpFiles = editor.heads(wanted, src, names)
+                let head: ?Head = help.head(d)
+                if head != null {
+                    item.head = head.text.clone()
+                    item.doc = head.doc.clone()
+                }
+            }
+            declaration = own item
+        }
+        let content: ?lsp::Hover = lsp::hover_text(
+            row.type,
+            row.role == checker::NameRole.Use,
+            declaration,
+        )
+        if content != null {
+            return encoded(
+                HoverAnswer{ range: worker_range(src, row.start, row.end), content: content },
+            )
+        }
+        break
+    }
+    return "null"
+}
+
+pub fn (session: mut Session)->editor_help(
+    editor: Editor,
+    src: diag::Source,
+    line: u32,
+    col: u32,
+    hover: bool,
+) SessionResult {
+    let point: ?checker::Cursor = source_cursor(src, line, col)
+    if point == null {
+        return SessionResult{ status: SessionStatus.Source, .. }
+    }
+    var cursor: ?checker::Cursor = null
+    if !hover {
+        cursor = point.clone()
+    }
+    let wanted = checker::NamesOf.Files{
+        names: List<String>.from([src.name.clone()]),
+        cursor: own cursor,
+    }
+    var result: SessionResult = session->inspect(
+        List<diag::Source>.from([src.clone()]),
+        false,
+        own wanted,
+    )
+    let names: ?checker::NamesTable = result.names
+    if names != null {
+        if hover {
+            result.text = editor.hover(src, names, point.at)
+        } else if names.cursor != null {
+            let help: HelpFiles = editor.heads(cursor_files(names.cursor, src), src, names)
+            var answer: lsp::CursorAnswer = help.completion(names.cursor, src)
+            if answer.completion != null {
+                let dot: ?List<u32> = answer.completion.dot.clone()
+                for item in mut answer.completion.items {
+                    item.insertion = item.extra(dot)
+                }
+            }
+            var data = CursorHelp{ answer: own answer, .. }
+            if names.cursor.signature != null && names.cursor.signature.declaration != null {
+                let head: ?Head = help.head(names.cursor.signature.declaration)
+                if head != null {
+                    data.doc = head.doc.clone()
+                }
+            }
+            result.text = encoded(data)
+        }
+    }
+    return result
+}
+
+pub fn diagnostic_column(src: diag::Source, line: u32, col: u32) u32 {
+    return worker_column(src.line_text(line), col)
+}
+
+pub fn exact_edits(src: diag::Source, d: diag::Diagnostic) String {
+    if d.verify_edit != diag::VerifyEdit.None || d.edit.len() == 0 {
+        return ""
+    }
+    var edits = List<lsp::Insertion>.new()
+    for piece in d.edit {
+        if (
+            (piece.file ?? d.file) != src.name
+            || piece.start > piece.end
+            || usize(piece.end) > src.text.len()
+        ) {
+            return ""
+        }
+        edits->push(
+            lsp::Insertion{
+                range: worker_range(src, piece.start, piece.end),
+                text: piece.text.clone(),
+            },
+        )
+    }
+    return encoded(edits)
+}

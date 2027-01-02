@@ -1,0 +1,135 @@
+import std::serde
+
+pub struct CursorAnswer implements serde::Serialize, serde::Deserialize {
+    pub completion: ?Completion = null #key("completion"),
+    pub signature: ?Signature = null #key("signature"),
+}
+
+pub struct Completion implements serde::Serialize, serde::Deserialize {
+    pub range: List<u32> #key("range"),
+    pub recheck: bool = false #key("recheck"),
+    pub dot: ?List<u32> = null #key("dot"),
+    pub items: List<Item> = List<Item>.new() #key("items"),
+}
+
+pub struct Item implements serde::Serialize, serde::Deserialize {
+    pub label: String #key("label"),
+    pub kind: String #key("kind"),
+    pub detail: String #key("detail"),
+    pub doc: String = "" #key("doc"),
+    pub arrow: bool = false #key("arrow"),
+    pub arguments: ?List<String> = null #key("arguments"),
+    pub insertion: ?Insertion = null #key("import"),
+}
+
+pub struct Insertion implements serde::Serialize, serde::Deserialize {
+    pub range: List<u32> #key("range"),
+    pub text: String #key("text"),
+}
+
+pub struct Signature implements serde::Serialize, serde::Deserialize {
+    pub label: String #key("label"),
+    pub parameters: List<String> #key("parameters"),
+    pub active: ?u32 = null #key("active"),
+}
+
+fn valid_range(r: List<u32>) bool {
+    if r.len() != 4 || r[0] > r[2] || (r[0] == r[2] && r[1] > r[3]) {
+        return false
+    }
+    for n in r {
+        if n > 2147483647 {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn (item: Item).extra(dot: ?List<u32>) ?Insertion {
+    if item.insertion != null && valid_range(item.insertion.range) {
+        return item.insertion.clone()
+    }
+    if item.arrow && dot != null {
+        return Insertion{ range: dot.clone(), text: "->" }
+    }
+    return null
+}
+
+// A file can have thousands of rows but only a few hundred types and a handful of source files.
+// Send each string once. Keep indices local to the message: typo recovery can combine rows from
+// different answers.
+pub struct PackedNames implements serde::Serialize, serde::Deserialize {
+    pub files: List<PackedFile> = List<PackedFile>.new() #key("files"),
+    pub declarations: List<PackedDeclaration> = List<PackedDeclaration>.new() #key("declarations"),
+    pub sources: List<NameSource> = List<NameSource>.new() #key("sources"),
+    pub types: List<String> = List<String>.new() #key("types"),
+}
+
+pub struct NameSource implements serde::Serialize, serde::Deserialize {
+    pub path: String #key("path"),
+    pub digest: String #key("digest"),
+}
+
+pub struct PackedFile implements serde::Serialize, serde::Deserialize {
+    pub path: String #key("path"),
+    // Four range coordinates, role, declaration and type (one-based, zero if absent).
+    pub names: List<List<u32>> = List<List<u32>>.new() #key("names"),
+    pub outline: List<Outline> = List<Outline>.new() #key("outline"),
+}
+
+pub struct PackedDeclaration implements serde::Serialize, serde::Deserialize {
+    pub source: ?usize = null #key("source"),
+    pub range: ?List<u32> = null #key("range"),
+    pub kind: String #key("kind"),
+    pub head: String = "" #key("head"),
+    pub doc: String = "" #key("doc"),
+}
+
+pub struct Outline implements serde::Serialize, serde::Deserialize {
+    pub range: List<u32> #key("range"),
+    pub name_range: List<u32> #key("name_range"),
+    pub name: String #key("name"),
+    pub kind: String #key("kind"),
+    pub children: List<Outline> = List<Outline>.new() #key("children"),
+}
+
+pub struct Declaration {
+    pub path: ?String = null,
+    pub range: ?List<u32>,
+    pub kind: String,
+    pub digest: ?String = null,
+    pub head: String,
+    pub doc: String,
+}
+
+pub struct Hover implements serde::Serialize {
+    pub code: String #key("code"),
+    pub doc: String #key("doc"),
+}
+
+pub fn hover_text(type: ?String, use_site: bool, d: ?Declaration) ?Hover {
+    var code = ""
+    var doc = ""
+    if d != null {
+        code = d.head.trim().clone()
+        // Leading spaces can introduce a Markdown code example.
+        if d.doc.trim() != "" {
+            doc = d.doc.clone()
+        }
+    }
+    if type != null && type.trim() != "" {
+        if code == "" {
+            code = type.clone()
+        } else if d != null {
+            let local: bool = d.kind == "local" || d.kind == "parameter"
+            let call: bool = (d.kind == "function" || d.kind == "method") && use_site
+            if (local && !code.ends_with(": ${type}")) || (call && !code.ends_with(" ${type}")) {
+                code->append("\n// Here: ${type}")
+            }
+        }
+    }
+    if code == "" && doc == "" {
+        return null
+    }
+    return Hover{ code: own code, doc: own doc }
+}

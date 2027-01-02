@@ -38,24 +38,68 @@ async function load() {
     }
 }
 
-function answer(lib, session, reply, text) {
+// The shared compiler code converts byte positions to zero-based UTF-16 line/column pairs.
+// Only this boundary knows that the page addresses the whole string instead.
+function positions(text) {
+    const starts = [0];
+    for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
+    return {
+        point(offset) {
+            let line = starts.length - 1;
+            while (line && starts[line] > offset) line--;
+            return [line, offset - starts[line]];
+        },
+        range([a, b, c, d]) { return {from: starts[a] + b, to: starts[c] + d}; },
+    };
+}
+
+function answer(lib, session, editor, reply, text, offset) {
     const {op} = reply;
-    const result = op === 'format' ? lib.format(text)
+    const help = op === 'cursor' || op === 'hover';
+    if (help && (!Number.isInteger(offset) || offset < 0 || offset > text.length)) {
+        reply.status = 'error';
+        return;
+    }
+    const pos = help ? positions(text) : null;
+    const result = help ? lib.editor_help(session, editor, text, ...pos.point(offset), op === 'hover')
+        : op === 'format' ? lib.format(text)
         : op === 'run' ? lib.compile(session, text) : lib.check(session, text);
     try {
+        const rows = lib.has_diagnostics(result) ? lib.diagnostics(result, text) : [];
         reply.status = lib.status(result);
         reply.discard = lib.discard(result);
         reply.truncated = lib.truncated(result);
-        const rows = lib.diagnostics(result);
-        for (let i = 0; i < rows.length; i += 4) {
+        const {range} = pos ?? (rows.length ? positions(text) : {});
+        const edit = ({range: span, text}) => ({...range(span), text});
+        for (let i = 0; i < rows.length; i += 6) {
             const severity = rows[i], line = Number(rows[i + 1]), column = Number(rows[i + 2]);
             const diagnostic = {severity, message: rows[i + 3]};
-            if (line && column) Object.assign(diagnostic, {line, column});
+            if (line && column) {
+                const col = Number(rows[i + 4]);
+                Object.assign(diagnostic, {line, column}, range([line - 1, col, line - 1, col]));
+                if (rows[i + 5]) diagnostic.edits = JSON.parse(rows[i + 5]).map(edit);
+            }
             reply.diagnostics.push(diagnostic);
         }
-        if (reply.status === 'ok') {
+        if (reply.status === 'text-limit' || reply.status === 'program-limit') return;
+        if (help) {
+            const data = JSON.parse(lib.formatted(result) || 'null');
+            if (op === 'hover') {
+                reply.hover = data && {...range(data.range), ...data.content};
+            } else {
+                const list = data?.answer.completion;
+                if (data?.answer.signature) reply.signature = {...data.answer.signature, doc: data.doc};
+                reply.completion = list ? {...range(list.range), recheck: list.recheck,
+                    items: list.items.map(item => ({label: item.label, kind: item.kind, detail: item.detail,
+                        doc: item.doc, insert: item.label, args: item.arguments ?? null,
+                        edits: item.import ? [edit(item.import)] : []}))} : null;
+            }
+        } else if (reply.status === 'ok') {
             if (op === 'format') reply.text = lib.formatted(result);
             if (op === 'run') reply.bytes = lib.program(result);
+        } else if (op === 'run') {
+            const message = lib.formatted(result);
+            if (message) reply.diagnostics.push({severity: 'error', message});
         }
     } finally {
         result.free();
@@ -63,17 +107,27 @@ function answer(lib, session, reply, text) {
 }
 
 async function boot() {
-    const [lib, {manifest, prefix, runtime, std, tables}] = await load();
+    const [lib, {manifest, prefix, runtime, std, tables, docs}] = await load();
     const stamp = Uint8Array.from(manifest.stamp.match(/../g), pair => parseInt(pair, 16));
     const session = lib.open(prefix, stamp, manifest.paths, manifest.modules, runtime, std);
     if (!session) throw Error('Cannot open the compiler bundle. Reload the page.');
     manifest.headers.forEach(({path, file, line, col, text}, i) =>
         lib.header(session, path, file, line, col, text, tables[i]));
-    onmessage = ({data: {op, generation, revision, text}}) => {
+    const editor = lib.open_editor();
+    let sources;
+    onmessage = ({data: {op, generation, revision, text, offset}}) => {
         const reply = {op, generation, revision, diagnostics: []};
+        if (op === 'hover') reply.hover = null;
+        if (op === 'cursor') reply.completion = reply.signature = null;
         try {
             if (new TextEncoder().encode(text).length > 65536) reply.status = 'text-limit';
-            else answer(lib, session, reply, text);
+            else {
+                if (sources && (op === 'cursor' || op === 'hover')) {
+                    for (const [path, source] of sources) lib.source(editor, path, source);
+                    sources = null;
+                }
+                answer(lib, session, editor, reply, text, offset);
+            }
         } catch (error) {
             const detail = error.message;
             reply.status = /call stack|too much recursion|stack overflow|compiler stack low/i.test(detail) ? 'depth'
@@ -84,7 +138,9 @@ async function boot() {
         if (reply.discard || reply.status === 'internal') close();
     };
     postMessage({op: 'progress', percent: 100});
-    postMessage({op: 'ready'});
+    postMessage({op: 'ready', features: ['cursor', 'hover', 'fixes']});
+    // A missing or stale download must not disable checking or the checker's own signatures.
+    sources = await docs().catch(() => null);
 }
 boot().catch(() => {
     postMessage({op: 'failed', message: 'Couldn’t load the compiler. Reload the page or try again.'});

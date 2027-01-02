@@ -39,5 +39,10 @@ export async function readStd(read, { build, sha256 }) {
     const [prefix, runtime, std, ...tables] = await Promise.all([...files, ...headers.map(h => h.table)]
         .map(f => checked(f.name, f.sha256)));
     if (hex(prefix.subarray(0, 32)) !== stamp) mismatch('std.bin');
-    return { manifest, prefix, runtime, std, tables };
+    async function docs() {
+        const bytes = await checked('std.docs.json', manifest.docs.sha256);
+        const texts = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+        return sources.map((path, i) => ['std/' + path, texts[i]]);
+    }
+    return { manifest, prefix, runtime, std, tables, docs };
 }

@@ -39,55 +39,87 @@ fn input(text: own String) List<diag::Source> {
 }
 
 export js fn check(session: mut kova_compiler::Session, text: own String) Reply {
-    return reply(session->snapshot(input(own text), false))
+    return Reply{ result: session->snapshot(input(own text), false), .. }
 }
 
 export js fn compile(session: mut kova_compiler::Session, text: own String) Reply {
-    return reply(session->snapshot(input(own text), true))
+    return Reply{ result: session->snapshot(input(own text), true), .. }
 }
 
 export js fn format(text: own String) Reply {
-    return reply(kova_compiler::format_snapshot(diag::Source.init("main.kova", own text)))
+    let src = diag::Source.init("main.kova", own text)
+    return Reply{ result: kova_compiler::format_snapshot(own src), .. }
+}
+
+export js fn open_editor() kova_compiler::Editor {
+    return kova_compiler::Editor.new()
+}
+
+export js fn source(editor: mut kova_compiler::Editor, path: own String, text: own String) {
+    editor->source(own path, own text)
+}
+
+export js fn editor_help(
+    session: mut kova_compiler::Session,
+    editor: kova_compiler::Editor,
+    text: own String,
+    line: u32,
+    col: u32,
+    hover: bool,
+) Reply {
+    let src = diag::Source.init("main.kova", own text)
+    return Reply{ result: session->editor_help(editor, src, line, col, hover), .. }
 }
 
 struct Reply {
-    status: String,
+    result: kova_compiler::SessionResult,
     truncated: bool = false,
-    discard: bool,
     left: usize = 262144,
-    messages: List<String> = List<String>.new(),
-    text: String = "",
-    bytes: List<u8> = List<u8>.new(),
 }
 
-// Each group is severity, line, byte column and message. Keep whole records only.
-fn (r: mut Reply)->add(warning: bool, line: u32, column: u32, message: own String) {
-    let size: usize = message.len() + 32
+struct Messages {
+    rows: List<String> = List<String>.new(),
+    truncated: bool = false,
+    left: usize,
+}
+
+// Each group is severity, line, byte column, message, UTF-16 column and edits. Keep whole records
+// only.
+fn (r: mut Messages)->add(
+    warning: bool,
+    line: u32,
+    column: u32,
+    message: own String,
+    units: u32,
+    edits: own String,
+) {
+    let size: usize = message.len() + edits.len() + 48
     if size > r.left {
         r.truncated = true
         return
     }
     r.left -= size
     if warning {
-        r.messages->push("warning")
+        r.rows->push("warning")
     } else {
-        r.messages->push("error")
+        r.rows->push("error")
     }
-    r.messages->push("${line}")
-    r.messages->push("${column}")
-    r.messages->push(own message)
+    r.rows->push("${line}")
+    r.rows->push("${column}")
+    r.rows->push(own message)
+    r.rows->push("${units}")
+    r.rows->push(own edits)
 }
 
-fn reply(result: own kova_compiler::SessionResult) Reply {
-    var r = Reply{ status: "ok", discard: result.discard, .. }
-    match result.status {
-        kova_compiler::SessionStatus.Source => r.status = "error"
-        kova_compiler::SessionStatus.Unsupported => r.status = "unsupported"
-        kova_compiler::SessionStatus.Gap => r.status = "gap"
-        kova_compiler::SessionStatus.Internal => r.status = "internal"
-        kova_compiler::SessionStatus.Ok => {}
-    }
-    for d in result.reports.items {
+// The input was moved into the compiler. Only send it again for diagnostic positions.
+export js fn has_diagnostics(r: Reply) bool {
+    return r.result.reports.items.len() != 0 || r.result.gap != null
+}
+
+export js fn diagnostics(reply: mut Reply, text: own String) List<String> {
+    let src = diag::Source.init("main.kova", own text)
+    var r = Messages{ left: reply.left, .. }
+    for d in reply.result.reports.items {
         var message: String = d.message.clone()
         if d.fix != null {
             message->append("\nfix: ${d.fix}")
@@ -100,39 +132,55 @@ fn reply(result: own kova_compiler::SessionResult) Reply {
             message->append("\nnote: ${note}")
         }
         if d.file == "main.kova" {
-            r->add(d.warning, d.line, d.col, own message)
+            r->add(
+                d.warning,
+                d.line,
+                d.col,
+                own message,
+                kova_compiler::diagnostic_column(src, d.line, d.col),
+                kova_compiler::exact_edits(src, d),
+            )
         } else {
-            r->add(d.warning, 0, 0, own message)
+            r->add(d.warning, 0, 0, own message, 0, "")
         }
         if r.truncated {
             break
         }
     }
-    let gap: ?tables::CheckGap = result.gap
+    let gap: ?tables::CheckGap = reply.result.gap
     if gap != null {
         if gap.file == "main.kova" {
-            r->add(false, gap.at.line, gap.at.col, gap.reason.clone())
+            r->add(
+                false,
+                gap.at.line,
+                gap.at.col,
+                gap.reason.clone(),
+                kova_compiler::diagnostic_column(src, gap.at.line, gap.at.col),
+                "",
+            )
         } else {
-            r->add(false, 0, 0, gap.reason.clone())
+            r->add(false, 0, 0, gap.reason.clone(), 0, "")
         }
     }
-    if r.status != "ok" {
-        if result.text != "" {
-            r->add(false, 0, 0, own result.text)
-        }
-    } else if result.text.len() > r.left {
-        r.status = "text-limit"
-    } else if result.bytes.len() > 4194304 {
-        r.status = "program-limit"
-    } else {
-        r.text = own result.text
-        r.bytes = own result.bytes
-    }
-    return r
+    reply.left = r.left
+    reply.truncated = r.truncated
+    return r.rows
 }
 
 export js fn status(r: Reply) String {
-    return r.status.clone()
+    if r.result.text.len() > r.left {
+        return "text-limit"
+    }
+    if r.result.bytes.len() > 4194304 {
+        return "program-limit"
+    }
+    match r.result.status {
+        kova_compiler::SessionStatus.Source => return "error"
+        kova_compiler::SessionStatus.Unsupported => return "unsupported"
+        kova_compiler::SessionStatus.Gap => return "gap"
+        kova_compiler::SessionStatus.Internal => return "internal"
+        kova_compiler::SessionStatus.Ok => return "ok"
+    }
 }
 
 export js fn truncated(r: Reply) bool {
@@ -140,17 +188,13 @@ export js fn truncated(r: Reply) bool {
 }
 
 export js fn discard(r: Reply) bool {
-    return r.discard
-}
-
-export js fn diagnostics(r: Reply) List<String> {
-    return r.messages.clone()
+    return r.result.discard
 }
 
 export js fn formatted(r: Reply) String {
-    return r.text.clone()
+    return r.result.text.clone()
 }
 
 export js fn program(r: Reply) List<u8> {
-    return r.bytes.clone()
+    return r.result.bytes.clone()
 }
