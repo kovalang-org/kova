@@ -1356,6 +1356,55 @@ fn (s: Selector).select_switch(
     s.add(mut m, Op.Switch{ id: id }, uses[0..<n], null, clobbers)
 }
 
+// A Boolean test can reverse a carry (unsigned <= tests that the reverse subtraction did not
+// borrow). Its only intervening definition may be the test's own dead literal: nothing may
+// materialize after the new terminator.
+fn (s: mut Selector)->tested_carry(
+    m: mut Func,
+    g: core::Graph,
+    cmp: IntComparison,
+    adjacent: bool,
+    yes: BlockId,
+    no: BlockId,
+) bool {
+    if m.insts.len() == 0 || (cmp.op != core::Comparison.Eq && cmp.op != core::Comparison.Ne) {
+        return false
+    }
+    let last: usize = m.insts.len() - 1
+    let prev: Inst = m.insts[last]
+    let check: BranchCompare
+    match prev.op {
+        Op.ReadCarry => check = BranchCompare.Carry{ input: prev.op.input, sub: prev.op.sub }
+        _ => return false
+    }
+    let d: ?Operand = prev.dst
+    if prev.block != s.block || d == null || d.value != cmp.pair[0] || s.sole(cmp.pair[0]) == null {
+        return false
+    }
+    let literal: ?bool = s.bool_literal(g, cmp.pair[1])
+    if literal == null {
+        return false
+    }
+    if !adjacent {
+        let n: usize = s.deferred.len()
+        if (
+            s.deferred[n - 1].value != cmp.pair[1]
+            || s.sole(cmp.pair[1]) == null
+            || (n > 1 && s.deferred[n - 2].before == u32(m.insts.len()))
+        ) {
+            return false
+        }
+        s.deferred->pop()
+    }
+    if (cmp.op == core::Comparison.Eq) == literal {
+        m.insts[last].op = Op.Branch{ yes: yes, no: no, cmp: check }
+    } else {
+        m.insts[last].op = Op.Branch{ yes: no, no: yes, cmp: check }
+    }
+    m.insts[last].dst = null
+    return true
+}
+
 fn (s: mut Selector)->select_term(
     m: mut Func,
     g: core::Graph,
@@ -1387,7 +1436,11 @@ fn (s: mut Selector)->select_term(
             let no: BlockId = s.forward(term.no, laid)
             let cmp: ?IntComparison = s.sunk_comparison(g, term.cond)
             if cmp != null {
-                let sel: Selected = s->int_compare(mut m, g, g.lane(cmp.pair[0]), cmp)
+                let ty: Lane = g.lane(cmp.pair[0])
+                if ty == Lane.Bool && s->tested_carry(mut m, g, cmp, adjacent, yes, no) {
+                    return
+                }
+                let sel: Selected = s->int_compare(mut m, g, ty, cmp)
                 s.add(
                     mut m,
                     Op.Branch{ yes: yes, no: no, cmp: BranchCompare.Int{ cmp: sel.op } },

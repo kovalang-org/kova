@@ -270,3 +270,53 @@ test "only addition can consume its left load from memory" {
         }
     }
 }
+
+test "a branch can test a borrow against a Boolean literal without reading it back" {
+    for retained in [false, true] {
+        for literal in [false, true] {
+            var g = core::Graph.new(NATIVE)
+            g->start([WORD, WORD, Lane.Ptr, Lane.Ptr])
+            let yes: BlockId = g->block([])
+            let no: BlockId = g->block([])
+            let pair: [2]ValueId = [value_at(0), value_at(1)]
+            let bit: ValueId = g->emit(
+                Lane.Bool,
+                core::Op.Carry{ pair: pair, input: null, sub: true, bit: true },
+            )
+            let constant: ValueId = g->emit(Lane.Bool, core::Op.Iconst{ bits: u64(literal) })
+            let cond: ValueId = compared(mut g, core::Comparison.Eq, bit, constant)
+            g->end(core::Term.Branch{ cond: cond, yes: yes, no: no })
+            g->begin(yes)
+            if retained {
+                g->effect(core::Op.Store{ disp: 0, pointer: value_at(2), value: constant })
+            }
+            g->end(core::Term.Ret{ value: pair[0] })
+            g->begin(no)
+            g->end(core::Term.Ret{ value: pair[1] })
+            for isa in TEST_ISAS {
+                let p = core::Payloads.new()
+                let m: Func = select_graph(g, p, [WORD, WORD, Lane.Ptr], WORD, isa, RELEASE)
+                var found = false
+                for i in m.insts {
+                    match i.op {
+                        Op.Branch => {
+                            let cmp: ?BranchCompare = i.op.cmp
+                            match cmp {
+                                BranchCompare.Carry => {
+                                    found = true
+                                    testing::expect(
+                                        (i.op.yes == yes) == literal && (i.op.no == no) == literal,
+                                    )
+                                }
+                                null, _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                testing::expect(found == !retained)
+                testing::expect(emitted(g, p, m, Mode.Full).len() != 0)
+            }
+        }
+    }
+}
