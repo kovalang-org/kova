@@ -74,12 +74,12 @@ fn full_product(a: u256, b: u256, upper: mut u256) u256 {
 // saturated case the high subtraction leaves mid + top; a carry there covers even the largest lower
 // product. After an add-back the residue is still negative exactly when the addition did not wrap
 // (result >= d).
-fn long_digit(rest: mut u256, lo: u64, d: u256) u64 {
+fn long_digit(rest: mut u256, lo: u64, d: u256, v: u64) u64 {
     let prefix: u256 = rest
     let hi: u64 = u64.wrap(prefix >> 192)
     let mid: u64 = u64.wrap(prefix >> 128)
     let top: u64 = u64.wrap(d >> 192)
-    let digit: Division = divide_pair(hi, mid, top)
+    let digit: Division = estimate(hi, mid, top, v)
     var q: u64 = digit.quotient
     var r: u64 = digit.rest
     var carried: bool = false
@@ -136,21 +136,22 @@ fn by_long(extra: u256, x: u256, divisor: u256, remainder: bool) u256 {
         r = normalized(r, u64.wrap(low >> 192), shift)
         low = normalized(low, 0, shift)
     }
+    let v: u64 = digit_inverse(u64.wrap(d >> 192))
     var first: u64 = 0
     var second: u64 = 0
     if extra != 0 {
-        first = long_digit(mut r, u64.wrap(low >> 192), d)
-        second = long_digit(mut r, u64.wrap(low >> 128), d)
+        first = long_digit(mut r, u64.wrap(low >> 192), d, v)
+        second = long_digit(mut r, u64.wrap(low >> 128), d, v)
     } else {
         r = (r << 128) | (low >> 128)
     }
     var third: u64 = 0
     if extra != 0 || padding != 0 {
-        third = long_digit(mut r, u64.wrap(low >> 64), d)
+        third = long_digit(mut r, u64.wrap(low >> 64), d, v)
     } else {
         r = (r << 64) | u256(u64.wrap(low >> 64))
     }
-    let last: u64 = long_digit(mut r, u64.wrap(low), d)
+    let last: u64 = long_digit(mut r, u64.wrap(low), d, v)
     if remainder {
         return r >> u256(shift + padding)
     }
@@ -186,6 +187,31 @@ fn divide_pair(hi: u64, lo: u64, d: u64) Division {
     return Division{ quotient: q, rest: r >> shift }
 }
 
+// Folded by the checker on targets where divide_pair is a single machine operation.
+fn has_native_pair_division() bool {
+    return false
+}
+
+fn digit_inverse(top: u64) u64 {
+    if has_native_pair_division() {
+        return 0
+    }
+    return reciprocal(top)
+}
+
+// The divisor is already normalized; share its reciprocal across quotient digits.
+fn estimate(hi: u64, lo: u64, top: u64, v: u64) Division {
+    if has_native_pair_division() {
+        return divide_pair(hi, lo, top)
+    }
+    if hi >= top {
+        return Division{ quotient: u64.MAX, rest: lo }
+    }
+    var r: u64 = 0
+    let q: u64 = step_one(hi, lo, top, v, mut r)
+    return Division{ quotient: q, rest: r }
+}
+
 fn cross(hi: u64, lo: u64, shift: u64) u64 {
     return (hi << shift) | ((lo >> 1) >> (63 - shift))
 }
@@ -194,11 +220,11 @@ fn cross(hi: u64, lo: u64, shift: u64) u64 {
 // remainder less than d. The leading-word estimate is at most two too high. For a saturated
 // estimate hi == top; then subtracting (B-1)*top leaves mid + top. A carry makes the estimate
 // exact.
-fn trial(prefix: u128, lo: u64, d: u128, rest: mut u128) u64 {
+fn trial(prefix: u128, lo: u64, d: u128, v: u64, rest: mut u128) u64 {
     let hi: u64 = u64.wrap(prefix >> 64)
     let mid: u64 = u64.wrap(prefix)
     let top: u64 = u64.wrap(d >> 64)
-    let digit: Division = divide_pair(hi, mid, top)
+    let digit: Division = estimate(hi, mid, top, v)
     var q: u64 = digit.quotient
     var r: u64 = digit.rest
     var carried: bool = false
@@ -226,6 +252,7 @@ fn trial(prefix: u128, lo: u64, d: u128, rest: mut u128) u64 {
 fn by_pair(extra: u128, x: u256, d: u128, remainder: bool) u256 {
     let shift: u64 = u64(leading_zeros(u64.wrap(d >> 64)))
     let divisor: u128 = d << u128(shift)
+    let v: u64 = digit_inverse(u64.wrap(divisor >> 64))
     let a: u64 = u64.wrap(x >> 192)
     let b: u64 = u64.wrap(x >> 128)
     let c: u64 = u64.wrap(x >> 64)
@@ -238,29 +265,50 @@ fn by_pair(extra: u128, x: u256, d: u128, remainder: bool) u256 {
     var second: u64 = 0
     if extra != 0 {
         let start: u128 = r
-        first = trial(start, cross(a, b, shift), divisor, mut r)
+        first = trial(start, cross(a, b, shift), divisor, v, mut r)
     } else {
         r = pair(u64.wrap(r), cross(a, b, shift))
     }
     if a != 0 || extra != 0 {
         let start: u128 = r
-        second = trial(start, cross(b, c, shift), divisor, mut r)
+        second = trial(start, cross(b, c, shift), divisor, v, mut r)
     } else {
         r = pair(u64.wrap(r), cross(b, c, shift))
     }
     let middle: u128 = r
-    let third: u64 = trial(middle, cross(c, e, shift), divisor, mut r)
+    let third: u64 = trial(middle, cross(c, e, shift), divisor, v, mut r)
     let end: u128 = r
-    let last: u64 = trial(end, e << shift, divisor, mut r)
+    let last: u64 = trial(end, e << shift, divisor, v, mut r)
     if remainder {
         return u256(r >> u128(shift))
     }
-    return (u256(pair(first, second)) << 128) | u256(pair(third, last))
+    return halves(pair(first, second), pair(third, last))
 }
 
 fn by_word(extra: u64, x: u256, d: u64, remainder: bool) u256 {
     if d == 0 {
         panic("division by zero")
+    }
+    if !has_native_pair_division() {
+        let shift: u64 = u64(leading_zeros(d))
+        let top: u64 = d << shift
+        let v: u64 = reciprocal(top)
+        let a: u64 = u64.wrap(x >> 192)
+        let b: u64 = u64.wrap(x >> 128)
+        let c: u64 = u64.wrap(x >> 64)
+        let e: u64 = u64.wrap(x)
+        var r: u64 = 0
+        let q3: u64 = step_one(cross(extra, a, shift), cross(a, b, shift), top, v, mut r)
+        let r3: u64 = r
+        let q2: u64 = step_one(r3, cross(b, c, shift), top, v, mut r)
+        let r2: u64 = r
+        let q1: u64 = step_one(r2, cross(c, e, shift), top, v, mut r)
+        let r1: u64 = r
+        let q0: u64 = step_one(r1, e << shift, top, v, mut r)
+        if remainder {
+            return u256(r >> shift)
+        }
+        return halves(pair(q3, q2), pair(q1, q0))
     }
     let first: Division = divide_pair(extra, u64.wrap(x >> 192), d)
     let second: Division = divide_pair(first.rest, u64.wrap(x >> 128), d)
@@ -269,10 +317,7 @@ fn by_word(extra: u64, x: u256, d: u64, remainder: bool) u256 {
     if remainder {
         return u256(last.rest)
     }
-    return (
-        (u256(pair(first.quotient, second.quotient)) << 128)
-        | u256(pair(third.quotient, last.quotient))
-    )
+    return halves(pair(first.quotient, second.quotient), pair(third.quotient, last.quotient))
 }
 
 fn short_division(a: u128, d: u64, remainder: bool) u128 {
@@ -377,15 +422,17 @@ pub fn checked_mul_div<T: std::Integer>(a: T, b: T, d: T) ?T {
     if d == 0 {
         return null
     }
+    if u256.wrap(T.MAX) <= u256(u128.MAX) {
+        return short_product_part(a, b, d, false)
+    }
     let divisor: u256 = magnitude(d)
     var extra: u256 = 0
     let low: u256 = full_product(magnitude(a), magnitude(b), mut extra)
-    // Any high quotient bit beyond the low 256 means overflow.
     if extra >= divisor {
         return null
     }
     let q: u256 = divide_product(extra, low, divisor, false)
-    return checked_product<T>(q, ((a < 0) != (b < 0)) != (d < 0))
+    return product_result<T, u256>(q, ((a < 0) != (b < 0)) != (d < 0))
 }
 
 // The remainder of the exact product of `a` and `b` divided by `m`, with the sign of the product.
@@ -394,10 +441,13 @@ pub fn mul_mod<T: std::Integer>(a: T, b: T, m: T) T {
     if m == 0 {
         panic("division by zero")
     }
+    if u256.wrap(T.MAX) <= u256(u128.MAX) {
+        // Only the quotient can overflow. The remainder is strictly smaller than |m|.
+        return short_product_part(a, b, m, true) ?? T(0)
+    }
     let divisor: u256 = magnitude(m)
     var extra: u256 = 0
     let low: u256 = full_product(magnitude(a), magnitude(b), mut extra)
-    // Reducing the high half discards only quotient bits.
     if extra >= divisor {
         extra %= divisor
     }
@@ -408,11 +458,90 @@ pub fn mul_mod<T: std::Integer>(a: T, b: T, m: T) T {
     return r
 }
 
-fn magnitude<T: std::Integer>(x: T) u256 {
-    if x < 0 {
-        return magnitude256(i256.wrap(x))
+fn short_product_part<T: std::Integer>(a: T, b: T, d: T, remainder: bool) ?T {
+    if u256.wrap(T.MAX) <= u256(u64.MAX) {
+        return word_product_part(a, b, d, remainder)
     }
-    return u256.wrap(x)
+    return pair_product_part(a, b, d, remainder)
+}
+
+// Up to 32 bits the entire product fits in a machine word. Above that, the high half must be
+// smaller than the divisor for a one-word quotient. For a remainder reduce it first: removing whole
+// multiples cannot change the result.
+fn word_product_part<T: std::Integer>(a: T, b: T, d: T, remainder: bool) ?T {
+    let x: u64 = absolute_word<T, u64>(a)
+    let y: u64 = absolute_word<T, u64>(b)
+    let divisor: u64 = absolute_word<T, u64>(d)
+    let negative: bool = (a < 0) != (b < 0)
+    if u256.wrap(T.MAX) <= u256(u32.MAX) {
+        let product: u64 = x *% y
+        if remainder {
+            return product_result<T, u64>(product % divisor, negative)
+        }
+        return product_result<T, u64>(product / divisor, negative != (d < 0))
+    }
+    let product: Product = widening_mul(x, y)
+    var high: u64 = product.high
+    if high >= divisor {
+        if !remainder {
+            return null
+        }
+        high %= divisor
+    }
+    let digit: Division = divide_pair(high, product.low, divisor)
+    if remainder {
+        return product_result<T, u64>(digit.rest, negative)
+    }
+    return product_result<T, u64>(digit.quotient, negative != (d < 0))
+}
+
+fn pair_product_part<T: std::Integer>(a: T, b: T, d: T, remainder: bool) ?T {
+    let divisor: u128 = absolute_word<T, u128>(d)
+    let product: u256 = double_product(absolute_word<T, u128>(a), absolute_word<T, u128>(b))
+    var high: u128 = u128.wrap(product >> 128)
+    if high >= divisor {
+        if !remainder {
+            return null
+        }
+        high %= divisor
+    }
+    let value: u128 = divide_double(high, u128.wrap(product), divisor, remainder)
+    let negative: bool = (a < 0) != (b < 0)
+    return product_result<T, u128>(value, negative != (!remainder && d < 0))
+}
+
+// With high < d, exactly two quotient digits suffice.
+fn divide_double(high: u128, low: u128, d: u128, remainder: bool) u128 {
+    let top: u64 = u64.wrap(d >> 64)
+    let a: u64 = u64.wrap(low >> 64)
+    let b: u64 = u64.wrap(low)
+    if top == 0 {
+        let first: Division = divide_pair(u64.wrap(high), a, u64.wrap(d))
+        let last: Division = divide_pair(first.rest, b, u64.wrap(d))
+        if remainder {
+            return u128(last.rest)
+        }
+        return pair(first.quotient, last.quotient)
+    }
+    let shift: u64 = u64(leading_zeros(top))
+    let divisor: u128 = d << u128(shift)
+    let v: u64 = digit_inverse(u64.wrap(divisor >> 64))
+    let start: u128 = pair(
+        cross(u64.wrap(high >> 64), u64.wrap(high), shift),
+        cross(u64.wrap(high), a, shift),
+    )
+    var r: u128 = 0
+    let first: u64 = trial(start, cross(a, b, shift), divisor, v, mut r)
+    let middle: u128 = r
+    let last: u64 = trial(middle, b << shift, divisor, v, mut r)
+    if remainder {
+        return r >> u128(shift)
+    }
+    return pair(first, last)
+}
+
+fn magnitude<T: std::Integer>(x: T) u256 {
+    return absolute_word<T, u256>(x)
 }
 
 fn divide_product(extra: u256, low: u256, divisor: u256, remainder: bool) u256 {

@@ -131,7 +131,7 @@ def faults(kova, work, bits):
         ('a * b', 1 << (bits // 2), 1 << (bits // 2), 'overflow'),
         ('a / b', top, 0, 'division by zero'),
         ('a % b', top, 0, 'division by zero'),
-        (mul_div, top, top - 1, 'range' if bits == 128 else 'overflow'),
+        (mul_div, top, top - 1, 'integer overflow'),
         (mul_div, top, 0, 'division by zero'),
         ('(a + a) / (b / b)', top, 0, 'overflow'),
         ('(b / b) + (a + a)', top, 0, 'division by zero'),
@@ -164,12 +164,14 @@ ARMS
 '''.replace('U', f'u{bits}').replace('ARMS', arms))
     for flags in ([], ['--release'], ['--sanitize']):
         sp.run([kova, 'build', *flags, f'--out-dir={work}', path], check=True)
+        lines = path.read_text().splitlines()
         for i, (expr, a, b, expected) in enumerate(cases):
             r = sp.run([work / path.stem, str(i), str(a), str(b)], text=True, capture_output=True)
             if isinstance(expected, int):
                 ok = r.returncode == 0 and r.stdout.strip() == str(expected)
             else:
-                ok = r.returncode != 0 and expected in r.stderr.partition('\n')[0] and 'fault.kova:' in r.stderr
+                line = next(j for j, s in enumerate(lines, 1) if f'"{i}" =>' in s)
+                ok = r.returncode != 0 and expected in r.stderr.partition('\n')[0] and f'fault.kova:{line}:' in r.stderr
             if not ok:
                 raise ValueError((bits, flags, expr, a, b, expected, r.stdout, r.stderr))
         print(bits, flags, len(cases), 'boundaries passed')

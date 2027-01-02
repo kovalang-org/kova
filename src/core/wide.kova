@@ -619,8 +619,9 @@ fn (w: mut BodyLowering)->wide_product(
     return out
 }
 
-// The same two unsigned library entries serve direct, generic and compound operators. Check the
-// operands at the source operator before discarding their signs. A remainder never overflows.
+// The same two unsigned library entries serve direct, generic and compound operators. Check for a
+// zero divisor before the call and for signed overflow before applying the sign, both at the source
+// operator. A remainder never overflows.
 fn (w: mut BodyLowering)->wide_divide(
     m: checked::Module,
     input: checked::Type,
@@ -653,22 +654,6 @@ fn (w: mut BodyLowering)->wide_divide(
             divisor = w->arithmetic(WIDE, Arithmetic.BitOr, [divisor, words[i][1]])
         }
         w->check(m.bodies, Predicate.Nonzero{ value: divisor }, loc)
-        if input.is_signed_number() && !remainder {
-            let ones: ValueId = w.graph->constant(WIDE, u64.MAX)
-            let top: ValueId = w.graph->constant(WIDE, 1 << 63)
-            var diff: ValueId = zero
-            for i in 0..<usize(n) {
-                var a: ValueId = words[i][0]
-                if i + 1 == usize(n) {
-                    a = w->arithmetic(WIDE, Arithmetic.BitXor, [a, top])
-                }
-                let b: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [words[i][1], ones])
-                diff = w->arithmetic(WIDE, Arithmetic.BitOr, [diff, a])
-                diff = w->arithmetic(WIDE, Arithmetic.BitOr, [diff, b])
-            }
-            let overflow: ValueId = w.graph->compare(Comparison.Eq, diff, zero)
-            w->fail_if(m.bodies, overflow, loc, "integer overflow")
-        }
     }
     var left: ValueId = x
     var right: ValueId = y
@@ -693,6 +678,19 @@ fn (w: mut BodyLowering)->wide_divide(
         var result = [5]ValueId.filled(zero)
         for i in 0..<n {
             result[usize(i)] = w.graph->read_at(WIDE, home, i * 8)
+        }
+        // The quotient magnitude cannot exceed |MIN|. Its sign bit is set only for that magnitude,
+        // which overflows exactly when the requested sign is positive.
+        if w.graph.checked && !remainder {
+            let top: ValueId = w.graph->constant(WIDE, 1 << 63)
+            let positive: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [mask, top])
+            let excess: ValueId = w->arithmetic(
+                WIDE,
+                Arithmetic.BitAnd,
+                [result[usize(n - 1)], positive],
+            )
+            let overflow: ValueId = w.graph->compare(Comparison.Ge, excess, top)
+            w->fail_if(m.bodies, overflow, loc, "integer overflow")
         }
         w->apply_sign(mut result, usize(n), mask)
         for i in 0..<n {
