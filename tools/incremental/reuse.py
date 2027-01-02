@@ -3136,12 +3136,18 @@ def apple_receipts(kova, root):
         assert not result[0] and 'warning[unused-local]' in result[2], result
         return result, product.read_bytes()
 
-    def pair():
+    def pair(*, reusable=True):
         before = product.stat().st_ino if product.exists() else None
         result = build()
         current = product.stat().st_ino
         assert current != before, 'stale receipt'
-        assert build() == result and product.stat().st_ino == current, 'no receipt or lost warning'
+        again = build()
+        assert again[0] == result[0], ('different diagnostics on repeat', result[0], again[0])
+        assert again[1] == result[1], 'different executable on repeat'
+        if reusable:
+            assert product.stat().st_ino == current, 'unchanged build replaced the executable'
+        else:
+            assert product.stat().st_ino != current, 'trusted a user-owned compiler'
         assert build('--no-cache') == result, 'receipt differs from clean build'
         return result[1]
 
@@ -3159,10 +3165,7 @@ def apple_receipts(kova, root):
     wrapper.write_text('#!/bin/sh\nexec /usr/bin/cc "$@"\n')
     wrapper.chmod(0o755)
     env['CC'] = str(wrapper)
-    build()
-    inode = product.stat().st_ino
-    build()
-    assert product.stat().st_ino != inode, 'trusted a user-owned compiler'
+    pair(reusable=False)
     env['CC'] = '/usr/bin/cc'
     pair()
     developer = subprocess.check_output(['/usr/bin/xcode-select', '-p'], text=True).strip()
