@@ -6,6 +6,7 @@ import std::testing
 import kova_compiler::abi
 import kova_compiler::core
 import kova_compiler::host
+import kova_compiler::hosted
 import kova_compiler::reach
 import kova_compiler::mir
 import kova_compiler::opt
@@ -849,8 +850,119 @@ test "private verification failures are reported in entry order even when lowere
     }
 }
 
-test "development workers preserve code, makers and inlined operators" (io: std::Io) {
+test "sanitizers, WebAssembly and graph recording keep emission on the caller" {
+    let w = NativePipeline.new(NATIVE)
+    var settings = NativeSettings.development(target::LINUX_X86_64)
+    var out: ImageBuild = settings.image_build()
+    testing::expect(w.native.can_packet(settings, out))
+    out.demand.recorder = GraphRecorder{ operators: false, .. }
+    testing::expect(!w.native.can_packet(settings, out))
+    for sanitizer in [core::Sanitizer.Address, core::Sanitizer.Thread] {
+        settings.plan.sanitizer = sanitizer
+        testing::expect(!w.native.can_packet(settings, settings.image_build()))
+    }
+    let wasm = NativeSettings.development(target::BROWSER_WASM)
+    testing::expect(!w.native.can_packet(wasm, wasm.image_build()))
+}
+
+// What a command takes from the pipeline after the image is made. The probe `kept-programs`
+// compares whole commands, with the installed packs.
+struct DevelopmentImage {
+    fragments: List<List<u8>>,
+    makers: List<String>,
+    inlined: List<[2]u32>,
+    callees: List<List<u32>>,
+    tests: List<?u32>,
+    raw_pointers: List<String>,
+}
+
+enum DevelopmentForm implements std::Equality {
+    Build,
+    Run,
+    Test,
+    Library,
+}
+
+fn (fixture: CheckedFixture).developed(
+    form: DevelopmentForm,
+    order: PacketOrder,
+    cpu: std::Cpu,
+) DevelopmentImage!NativeFault {
+    let m: checked::Module = fixture.module
+    let t: target::Target = target::LINUX_X86_64
+    var w = NativePipeline.new(NATIVE)
+    var settings = NativeSettings.development(t)
+    settings.packet_order = order
+    settings.keep_makers = true
+    settings.verify_lowered = true
+    settings.plan.library = form == DevelopmentForm.Library
+    settings.plan.system_link = settings.plan.library
+    let probe: NativeProbe = try w->probe_image(
+        m,
+        settings,
+        null,
+        null,
+        form == DevelopmentForm.Run || form == DevelopmentForm.Test,
+        null,
+        fixture.tables,
+        form == DevelopmentForm.Test,
+        cpu,
+    )
+    testing::expect(probe.holes.len() == 0)
+    testing::expect(w.makers.len() == probe.emitted.rows.fragments().len())
+    var made = DevelopmentImage{
+        fragments: List<List<u8>>.new(),
+        makers: List<String>.new(),
+        inlined: w.inlined.clone(),
+        callees: List<List<u32>>.new(),
+        tests: List<?u32>.new(),
+        raw_pointers: List<String>.new(),
+    }
+    for i, by in w.makers {
+        let bytes: List<u8>!image::WireError = image::encode_fragment(probe.emitted, u32(i))
+        if bytes.error != null {
+            panic("a fragment has no encoding")
+        }
+        made.fragments->push(own bytes)
+        match by {
+            MadeBy.Function => made.makers->push("function ${by.slot}")
+            MadeBy.Inbound => made.makers->push("inbound ${by.row}")
+            MadeBy.Generated => made.makers->push("generated")
+            MadeBy.Constant => made.makers->push("constant")
+            MadeBy.Image => made.makers->push("image")
+            MadeBy.Pack, MadeBy.Stored => panic("unexpected stored code")
+        }
+    }
+    if form == DevelopmentForm.Test {
+        let entries: List<core::TestEntry> = w.plan.test_entries(m)
+        for entry in entries {
+            made.tests->push(entry.function)
+        }
+        let code: image::Packet<image::Image> = try w.native->hosted_tests(
+            m,
+            entries,
+            settings,
+            own probe.emitted,
+        )
+        let graph: hosted::TestGraph = pass_fixture(hosted::TestGraph.of(code))
+        for i in 0..<graph.foreign.len() {
+            made.callees->push(List<u32>.from(graph.callees_of(i)))
+        }
+    }
+    let raw: ?Set<String>!core::PlanFault = w.plan.raw_pointer_names(m)
+    if raw.error != null || raw == null {
+        panic("a function that shows an address has no name")
+    }
+    for name in raw.items() {
+        made.raw_pointers->push(name.clone())
+    }
+    return made
+}
+
+test "development workers preserve what every command takes from an image" (io: std::Io) {
     let source = """
+        import std::ptr
+
         struct Count {
             n: usize,
         }
@@ -873,53 +985,71 @@ test "development workers preserve code, makers and inlined operators" (io: std:
             return Count{ n: WORDS[i + 1].len() } + Count{ n: 2 }
         }
 
-        fn main() u8 {
+        fn apply(n: usize, f: fn(usize) usize) usize {
+            return f(n)
+        }
+
+        fn sum() usize {
             let total: Count = left(1) + right(0)
-            return u8(total.n)
+            if !at_home(total.n) {
+                return 0
+            }
+            return apply(total.n, fn(n: usize) usize { return n + WORDS.len() })
+        }
+
+        fn at_home(n: usize) bool {
+            var here: usize = n
+            return ptr::read(ptr::of(mut here)) == n
+        }
+
+        export c fn captures_sum() usize {
+            return sum()
+        }
+
+        fn main() u8 {
+            return u8(sum())
+        }
+        """
+    let tests = """
+        import std::testing
+
+        test "one side" {
+            testing::expect(left(1).n == 4)
+        }
+
+        test "both sides" {
+            testing::expect(sum() == 13)
         }
         """
     let t: target::Target = target::LINUX_X86_64
-    let fixture: CheckedFixture = try checked_fixture(source, null, t, io)
-    var expected = List<List<u8>>.new()
-    var slots = List<u32>.new()
-    var inlined = List<[2]u32>.new()
-    for order in [PacketOrder.Direct, PacketOrder.Reverse, PacketOrder.Shuffle] {
-        var w = NativePipeline.new(NATIVE)
-        var settings = NativeSettings.development(t)
-        settings.packet_order = order
-        settings.keep_makers = true
-        let cpu = io.cpu()
-        let probe: NativeProbe = try w->probe_image(
-            fixture.module,
-            settings,
-            null,
-            null,
-            false,
-            null,
-            [],
-            false,
-            cpu,
-        )
-        testing::expect(probe.holes.len() == 0 && w.inlined.len() == 3)
-        for i in 1..<w.inlined.len() {
-            testing::expect(w.inlined[i - 1][0] <= w.inlined[i][0])
-        }
-        testing::expect(w.makers.len() == probe.emitted.rows.fragments().len())
-        var bytes = List<List<u8>>.new()
-        var makers = List<u32>.new()
-        for i, by in w.makers {
-            bytes->push(try image::encode_fragment(probe.emitted, u32(i)))
-            match by {
-                MadeBy.Function => makers->push(by.slot)
-                _ => makers->push(u32.MAX)
-            }
-        }
-        if order == PacketOrder.Direct {
-            expected = own bytes
-            slots = own makers
-            inlined = own w.inlined
+    let program: CheckedFixture = try checked_fixture(source, null, t, io)
+    let tested: CheckedFixture = try checked_with_tests(source, null, tests, t, io)
+    let cpu = io.cpu()
+    for form in [
+        DevelopmentForm.Build,
+        DevelopmentForm.Run,
+        DevelopmentForm.Test,
+        DevelopmentForm.Library,
+    ] {
+        let fixture: CheckedFixture
+        if form == DevelopmentForm.Test {
+            fixture = tested
         } else {
-            testing::expect(expected == bytes && slots == makers && inlined == w.inlined)
+            fixture = program
+        }
+        let direct: DevelopmentImage = try fixture.developed(form, PacketOrder.Direct, cpu)
+        testing::expect(direct.inlined.len() == 3 && direct.fragments.len() > 5)
+        testing::expect((direct.tests.len() == 2) == (form == DevelopmentForm.Test))
+        testing::expect((direct.raw_pointers.len() == 1) == (form == DevelopmentForm.Test))
+        for i in 1..<direct.inlined.len() {
+            testing::expect(direct.inlined[i - 1][0] <= direct.inlined[i][0])
+        }
+        for order in [PacketOrder.Reverse, PacketOrder.Shuffle] {
+            let made: DevelopmentImage = try fixture.developed(form, order, cpu)
+            testing::expect(made.fragments == direct.fragments && made.makers == direct.makers)
+            testing::expect(made.inlined == direct.inlined && made.tests == direct.tests)
+            testing::expect(made.callees == direct.callees)
+            testing::expect(made.raw_pointers == direct.raw_pointers)
         }
     }
 }

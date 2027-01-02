@@ -1326,7 +1326,143 @@ def c_side():
             done.result()
 
 
-parts = {'places': (places, projects, budget), 'edits': (large_file, slice_work, edit_beside_a_command, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (linked_inputs, changed_files), 'program': (changed_program,), 'release': (release_program,),
+TRACED = """import std::ptr
+import big::part0
+
+fn deep(n: u32) u32 {
+    if n == 0 {
+        panic("at the bottom")
+    }
+    return deep(n - 1) + 1
+}
+
+fn at_home(n: u32) bool {
+    var here: u32 = n
+    return ptr::read(ptr::of(mut here)) == n
+}
+
+test "an address" {
+    testing::expect(at_home(3))
+}
+
+test "part 3" {
+    testing::expect(part3::sum() != 0)
+}
+"""
+
+
+FLAGS = '--no-cache', '--internal-checked-heap', '--internal-verify-lowered'  # which keep nothing
+
+
+def one_or_several():
+    """What a command says, makes and keeps is the same whether one thread makes the code or several do in another order;
+    so is what the command after an edit takes from it. The variable forces them, so a busy machine changes nothing."""
+    program, library = package(work / 'workers'), package(work / 'exports')
+    tests = program / 'src/big.test.kova'
+    write(tests, TRACED.replace('import big::part0\n', 'import std::testing\n' + ''.join(f'import big::part{i}\n' for i in range(FILES)))
+          + '\ntest "a sum" {\n    testing::expect(part0::sum() != 0)\n}\n'
+          + '\ntest "all parts" {\n' + ''.join(f'    testing::expect(part{i}::sum() != 0)\n' for i in range(FILES)) + '}\n')
+    source = library / 'src/big.kova'
+    write(source, source.read_text().replace('import std\nimport std::stdout\n', '').replace(
+        'fn main(io: std::Io) !std::IoError {', 'export c fn big_sum() u32 {').replace(
+        '    try stdout::print("${sum}\\n", io)\n', '    return sum\n'))
+    for at in program, library:
+        run(at, 'check', '--no-cache')  # formats what this wrote
+    hashes = work / 'hashes'
+
+    def made(at, command, workers, edits):
+        """Of each command in turn: what it says, how much it links, how many functions `workers` made, its image, what
+        it leaves in the package and what it keeps."""
+        out, before = [], {path: (at / path).read_text() for edit in edits for path in edit}
+        env = ON | {'KOVA_INTERNAL_CODE_WORKERS': str(workers), 'KOVA_INTERNAL_REUSE_REPORT': '1', 'KOVA_INTERNAL_RESULT_HASHES': str(hashes)}
+        hashed = command[-1] in FLAGS
+        if not hashed:  # the kept file has the image; with these lines the tests run again, whatever passed
+            del env['KOVA_INTERNAL_RESULT_HASHES']
+        for edit in ({}, *edits):
+            for path, text in edit.items():
+                write(at / path, text)
+                os.utime(at / path, (1e9, 1e9))
+            hashes.unlink(missing_ok=True)
+            code, said, err = tried(at, *command, env=env)
+            helped = re.findall(r'^code workers: (\d+) made (\d+) functions$', err, re.M)
+            lines = [line for line in err.splitlines() if not line.startswith(('reuse: ', 'code workers: '))]
+            reuse = [line for line in err.splitlines() if line.startswith(('reuse: linked', 'reuse: code'))]
+            files = {path.relative_to(at): path.read_bytes() for path in sorted((at / 'kova-out').rglob('*')) if path.is_file()}
+            whole = {name: (CACHE / 'kova/programs' / name).read_bytes() for name in kept()}
+            # A pass set has a 41-byte envelope and, per pass, a 32-byte key and a timestamp.
+            keys = []
+            if command == ('test',) and at == program and code == 0:
+                size = 41 + 36 * (3 + 2 * len(out))  # two new passes after each change to part 3
+                [data] = [p.read_bytes() for p in (CACHE / 'kova/store-v1').glob('??/*') if not p.name.startswith('.') and p.stat().st_size == size]
+                keys = [data[i:i + 32] for i in range(41, size, 36)]
+            image = hashes.read_text() if hashes.exists() else ''
+            assert not hashed or image.count('\n') > 100, (command, image, err)
+            out.append((helped, dict(exit=code, says=re.sub(r'\d+(\.\d+)? ?m?s\b', 'TIME', said), errors=lines, reuses=reuse, image=image,
+                                     makes=files, keeps=whole, passes=keys)))
+        for path, text in before.items():
+            write(at / path, text)
+        shutil.rmtree(at / 'kova-out', ignore_errors=True)
+        fresh()
+        return out
+
+    def same(at, command, edits=(), code=0, stored=False):
+        one = made(at, command, 1, edits)
+        for width in ((2, 4, 8) if edits else (4,)):
+            several = made(at, command, width, edits)
+            for step, ((none, a), (helped, b)) in enumerate(zip(one, several, strict=True)):
+                for what in a:
+                    assert a[what] == b[what], (at.name, command, width, step, what, a[what] if what not in ('makes', 'keeps') else '')
+                assert none == [] and a['exit'] == code, (command, step, none, a['exit'], a['says'], a['errors'])
+                if step and stored:
+                    assert helped == [] and int(a['reuses'][0].split()[2]) > 0, (command, step, helped, a['reuses'])
+                else:
+                    assert len(helped) == 1 and helped[0][0] == str(width) and int(helped[0][1]) > 8, (command, step, helped)
+        return [step for _, step in one]
+
+    edit = {'src/part3/part3.kova': module(3, 5)}
+    same(program, ('build',), [edit], stored=True)
+    # Moving a body must not leave the old line embedded in a debug message.
+    part = program / 'src/part3/part3.kova'
+    original = part.read_text()
+    printed = original.replace('pub fn sum() u32 {', 'pub fn sum() u32 {\n    debug_print("moved")')
+    write(part, printed)
+    moved = printed.replace('pub fn sum()', '// One line later.\npub fn sum()')
+    for step, source in zip(same(program, ('run',), [{'src/part3/part3.kova': moved}], stored=True), (printed, moved), strict=True):
+        line = source[:source.index('debug_print')].count('\n') + 1
+        assert f'part3.kova:{line}: moved' in '\n'.join(step['errors']), step['errors']
+    write(part, original)
+    said = [step['says'] for step in same(program, ('test',), [edit, {'src/part3/part3.kova': module(3, 6)}], stored=True)]
+    # The edit reaches one test; the pass of the one with an address is never kept.
+    for text in said[1:]:
+        assert 'cached  ' in text, text
+        assert re.search(r'^pass .*"part 3"', text, re.M) and re.search(r'^pass .*"an address"', text, re.M), text
+    same(library, ('build',), [edit])
+    same(library, ('test',), [edit], stored=True)
+    same(program, ('build', '--release'))
+    for flag in FLAGS:
+        for at, command in (program, 'build'), (program, 'run'), (program, 'test'), (library, 'build'):
+            if at != library or flag != '--internal-checked-heap' or sys.platform == 'linux':  # Apple's linker refuses that library
+                same(at, (command, flag))
+
+    def trace(path, text):
+        assert 'at the bottom' in text, text
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if 'panic("at the bottom")' in line or 'return deep(' in line or 'deep(3)' in line:
+                assert f'{path.name}:{number}:' in text, (line, text)
+
+    # The lines of a trace: of a test, and of the program.
+    write(tests, tests.read_text() + '\ntest "deep" {\n    testing::expect(deep(3) == 3)\n}\n')
+    text = same(program, ('test',), code=1)[0]
+    text = text['says'] + '\n'.join(text['errors'])
+    trace(tests, text)
+    main = program / 'src/big.kova'
+    write(main, main.read_text().replace('    try stdout::print', '    sum += deep(3)\n    try stdout::print') + '\n' + TRACED[TRACED.index('fn deep'):TRACED.index('fn at_home')].rstrip() + '\n')
+    write(tests, 'test "none" {}\n')
+    text = '\n'.join(same(program, ('run',), code=134)[0]['errors'])
+    trace(main, text)
+
+
+parts = {'workers': (one_or_several,), 'places': (places, projects, budget), 'edits': (large_file, slice_work, edit_beside_a_command, unlinked_calls, cached_diagnostic, lambda: side_by_side(False), lambda: side_by_side(True)), 'files': (linked_inputs, changed_files), 'program': (changed_program,), 'release': (release_program,),
          'embed': (embeds,), 'linker': (linker, mapped_inputs), 'shared': (shared_checks, record_checks), 'c-side': (edited_side, changed_checks, changed_calls, c_side),
          'targets': (lambda: side_by_side(False, 'browser-wasm'), lambda: side_by_side(cross_c(), FOREIGN))}
 for part in parts[sys.argv[3]]:
