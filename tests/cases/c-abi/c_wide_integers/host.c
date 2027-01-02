@@ -21,7 +21,7 @@ int main(void) {
     assert(sizeof(words) == 32 && offsetof(Amount, number) == 16);
     assert(sizeof(Amount) == 48 && sizeof(Entry) == 80);
     assert(widen_pair(id) == id && widen_pair(5) == 5);
-    assert(widen_spill(1, 2, 3, 4, 5, id, 1.25, 6) == id);
+    assert(widen_spill(1, 2, 3, 4, 5, 6, id, 1.25, 7) == id);
     words x = widen_words(value);
     Token t = {id};
     assert(widen_call_pair(next_pair, id) == id + 1);
@@ -49,7 +49,7 @@ int main(void) {
     assert(!memcmp(&r.amount.number, &value, sizeof value));
     __int128 debt = -((__int128)1 << 100);
     assert(widen_difference(-4) == debt - 6);
-    assert(widen_packed(1, 2, 3, 4, 5, 6, 7, 8, 9, debt, 10, 11, 17) == debt - 17);
+    assert(widen_packed(1, 2, 3, 4, 5, 6, 7, 8, 9, 12, debt, 10, 11, 17) == debt - 17);
     struct kova_i256 neg = {{UINT64_MAX, 2, 3, UINT64_MAX - 8}};
     struct kova_i256 next = widen_increment(neg);
     assert(next.words[0] == 1 && next.words[1] == 3 && next.words[2] == 3 && next.words[3] == UINT64_MAX - 8);

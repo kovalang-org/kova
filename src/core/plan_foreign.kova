@@ -487,6 +487,10 @@ pub enum ForeignProblem implements std::Equality {
     StdBridge,
     Prototype,
     Disputed,
+    Int128 {
+        argument: u32,
+        padded: bool,
+    },
     UnalignedRecord,
     QuadUnion,
     EmptyArray,
@@ -507,6 +511,7 @@ pub fn (problem: ForeignProblem).text() String {
         ForeignProblem.Disputed, ForeignProblem.UnalignedRecord, ForeignProblem.QuadUnion => {
             return "C record its compilers pass differently"
         }
+        ForeignProblem.Int128 => return "128-bit argument C compilers pass differently"
         ForeignProblem.EmptyArray => return "C record holding an array with no items"
         ForeignProblem.Adapter => return "C import adapter"
         ForeignProblem.Callback => return "C callback prototype"
@@ -515,6 +520,41 @@ pub fn (problem: ForeignProblem).text() String {
         ForeignProblem.CallbackSignature => return "C callback signature"
         ForeignProblem.Pointer => return "c_pointer_call"
     }
+}
+
+// record_value checks individual types. A bare 128-bit argument can be disputed only in context.
+fn (p: Plan).signature_gap(id: u32, passed: ?u32) ?GapReason {
+    let shape: Shape = p.shapes.shape(id)
+    let records: ?Run<?abi::Value> = shape.records
+    if p.convention != abi::Convention.Sysv || records == null {
+        return null
+    }
+    for v in p.shapes.records[usize(records.start)..<records.end()] {
+        if v == null || !v.int128 {
+            continue
+        }
+        var plan = abi::Plan.new()
+        let sig: abi::Signature = p.shapes.sysv_signature(shape)
+        let padded: bool
+        match sig.sysv_place(mut plan).error {
+            abi::PlaceError.SplitInt128 => padded = false
+            abi::PlaceError.PaddedInt128 => padded = true
+            null, _ => return null
+        }
+        // Placement stops before adding the disputed argument. Count C parameters, not hidden ones.
+        let problem = ForeignProblem.Int128{ argument: u32(plan.args.len()) + 1, padded: padded }
+        return GapReason.Foreign{ problem: problem, record: null, returned: false, passed: passed }
+    }
+    return null
+}
+
+fn (p: mut Plan)->check_signature(s: Scanned, site: checked::OccId, id: u32, passed: ?u32) bool {
+    let reason: ?GapReason = p.signature_gap(id, passed)
+    if reason == null {
+        return true
+    }
+    p->gap(s, site, reason)
+    return false
 }
 
 fn (p: mut Plan)->foreign_gap(
@@ -639,6 +679,9 @@ fn (p: mut Plan)->imported(
         let answer: cells::Working = cells::Working.begin()
         let shape: ?u32 = try p->prototype(m, proto, typed)
         if shape != null {
+            if !p->check_signature(s, site, shape, null) {
+                return null
+            }
             answer.kept()
             p.foreign.declarations->change(at).shape = shape
             p.foreign.declarations->change(at).ordinal = p.foreign.imports.next()
@@ -731,6 +774,9 @@ fn (p: mut Plan)->import_adapter(
         if shape == null {
             return try p->c_gap(m, s, site, ForeignProblem.Callback, typed)
         }
+        if !p->check_signature(s, site, shape, null) {
+            return
+        }
         let ordinal: u32 = p.foreign.imports.next()
         let index: u32 = p.foreign.declarations.next()
         let name: String
@@ -773,6 +819,8 @@ fn (p: mut Plan)->import_adapter(
     }
     try p->c_entry(
         m,
+        s,
+        site,
         ForeignCallbackPlan{ symbol: symbol, function: 0, forward: target, shape: proto, .. },
     )
 }
@@ -820,9 +868,19 @@ fn (p: mut Plan)->request_callback(m: checked::Module, slot: u32) !PlanFault {
     p->c_discovery("export:${String.over(m.text(name))}")
 }
 
-fn (p: mut Plan)->c_entry(m: checked::Module, row: ForeignCallbackPlan) !PlanFault {
+fn (p: mut Plan)->c_entry(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    row: ForeignCallbackPlan,
+) !PlanFault {
+    var passed: ?u32 = null
     if row.forward == null {
         try p->request_callback(m, row.function)
+        passed = row.function
+    }
+    if !p->check_signature(s, site, row.shape, passed) {
+        return
     }
     p.foreign.addresses->add(
         String.over(m.text(row.symbol)).clone(),
@@ -885,6 +943,8 @@ fn (p: mut Plan)->work_address(
             }
             return try p->c_entry(
                 m,
+                s,
+                site,
                 ForeignCallbackPlan{
                     symbol: row.symbol,
                     function: row.func,
@@ -930,6 +990,8 @@ fn (p: mut Plan)->work_address(
                         }
                         return try p->c_entry(
                             m,
+                            s,
+                            site,
                             ForeignCallbackPlan{
                                 symbol: name,
                                 function: target.func,
@@ -1025,6 +1087,11 @@ fn (p: mut Plan)->check_c_entries(m: checked::Module) !PlanFault {
                     r.operands[0..],
                 )
                 if proto != null {
+                    let gap: ?GapReason = p.signature_gap(proto, null)
+                    if gap != null {
+                        p->gap_entry(slot, gap)
+                        continue
+                    }
                     let recipe: u32 = p.foreign.inbound.next()
                     p.foreign.inbound->add(own r)
                     p.foreign.public_entries->add(
@@ -1926,7 +1993,10 @@ fn (p: mut Plan)->scan_pointer_call(
                     checked::PointerTarget.Side => typed = try call_types(m, s.facts, site, k.args)
                 }
                 try p->c_gap(m, s, site, ForeignProblem.Pointer, typed)
-            } else if try p.c_pointer(m, ty) != PointerHold.Lane {
+            } else if (
+                p->check_signature(s, site, shape, null)
+                && try p.c_pointer(m, ty) != PointerHold.Lane
+            ) {
                 p->foreign_gap(s, site, ForeignProblem.Pointer, null, null)
             }
             p.work->push(

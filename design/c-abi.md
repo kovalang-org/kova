@@ -135,6 +135,8 @@ pub fn (db: mut Db)->count(sql: String) u64!DbError {  // `mut`: sqlite3_exec ta
 
 `u128` and `i128` use `unsigned __int128` and `__int128`. The generated header names them `kova_u128` and `kova_i128`. Where `__SIZEOF_INT128__` isn't 16 or isn't defined, as in MSVC, these names and any struct containing them are incomplete types. You can still include the header, use the rest of the API and pass pointers through, but cannot read these values or pass or return them by value. Use Clang or GCC for those calls. A pair of `uint64_t` fields isn't a substitute: even when a pair uses the same registers, it needn't have the same alignment.
 
+On x86-64 Linux and Android, C compilers disagree on how to pass some `u128` and `i128` arguments. Kova refuses a plain 128-bit integer when only one integer register remains or it needs padding on the stack. If Kova reports `c-by-value`, pass each such argument by address: `mut` in Kova and a pointer in C.
+
 `u256` and `i256` use two distinct C tags, `struct kova_u256` and `struct kova_i256`, so C checks the sign at a call. Both contain just `uint64_t words[4]`, aligned to **16 bytes**. `words[0]` is the least significant word. Signed values use two's complement. The struct is 32 bytes. In C11:
 
 ```c

@@ -82,6 +82,8 @@ test "C sizes and constants" {
 
 Use the generated header for the [128- and 256-bit integers](#calling-c). All four types have 16-byte alignment. Without `__int128` support, C can pass pointers to the 128-bit types but can't read them or pass or return them by value.
 
+On x86-64 Linux and Android, C compilers disagree on how to pass some `u128` and `i128` arguments. One example is a `u128` after five `int` arguments. If Kova reports `c-by-value`, pass each such argument by address: `mut` in Kova and a pointer in C.
+
 The two 256-bit structs each hold `uint64_t words[4]`, least significant word first. The signed type uses two's complement. Don't cast a plain array's address: it may not be aligned.
 - A C struct or union is named by its typedef when it has one (`c::div_t`, `c::z_stream`). A tagged one with no typedef is `c::struct_timespec`, `c::union_sigval`.
 - C structs have no literal (`c-literal`): make one with `c::T.zero()`, then assign fields with `.`. A `char name[N]` field is `[N]u8`. A C struct is plain data, copied by `=`.
