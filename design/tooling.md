@@ -91,6 +91,7 @@ kova version
 ```
 
 - **Nine commands, one job each.** `check`, `test`, `run` and `build` work on a [target](#targets); `init` and `add` write a package's files; `doc` reads documentation; `lsp` serves editors; `version` prints the compiler's version. There is no `fmt`, since `kova check` formats; no `clean`, since outputs sit in one folder and the machine cache keeps its own quota and hashes each dependency it uses; and no `install`, `remove` or watch mode.
+- **A command is one word and never nests; its other modes are flags:** `kova doc --search`, `kova test --list`, never `kova deps add`. One shape to learn and to guess, and a second word is always a path, a name or a dependency, never a command that could collide with one. `kova verify`, which the install script runs to check an install's files, is no part of a writer's work and isn't in the help.
 - **`kova run` runs a program.** Its output and exit status are the program's; Kova's diagnostics go to standard error; the program sees its own name as its first argument, and the caller's working directory as its own. Go has both `go run` and `go build`, and so does Kova ([Run paths](compiler/build.md#run-paths)).
 - **The program's arguments follow `--`, always:** `kova run -- in.txt`, `kova run cmd/migrate -- --dry-run`, `kova run hello.kova -- in.txt`. The separator keeps the compiler's flags and target apart from the program's arguments without looking at which files exist.
 - **`kova build` writes what its target produces** into [`kova-out/`](#build-outputs): the package's program or [C library](c-abi.md#building-and-linking), and each program in its `cmd/`. A Kova library with none of these has nothing to write: `build` checks it, says that a Kova library is used through `[deps]`, and exits 0.
@@ -309,6 +310,7 @@ test "a stale handle panics on write" panics "the handle is stale" {  // passes 
 | A `bin` key, or `_` turned into `-` in a binary's name | A second name for a program, and Rust's split between a crate's name and its package's. |
 | `kova clean` | Nothing to clean: outputs sit in `kova-out/`, and the machine cache keeps its own quota and refetches what fails its hash. |
 | A `kova targets` command, as `zig targets` and `rustc --print target-list` | The targets fit in `kova build --help`, beside what each needs; a command would be one more to learn for a list that short. |
+| Files for other targets added by a command, as `rustup target add`, or fetched at the first `--target` build, as Deno's | One download builds for every target (iOS needs a Mac anyway), offline too, as Zig's and Go's. At v0.4.0 they are 9 of 47 MB; fetching them would add a way for a build to fail and some 36 files to each release. |
 | `GOOS`/`GOARCH`-style environment variables for the target | A setting the command line doesn't show, left in a shell for the next build; every other build choice is a flag. |
 | Target triples, as `aarch64-apple-darwin` | The vendor and C library parts are no choice in Kova: they follow from the OS and architecture. |
 
