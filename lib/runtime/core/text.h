@@ -3,7 +3,7 @@ KOVA_FN bool kova_eq_string(kova_string a, kova_string b) {
     return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
 }
 
-// Bytes in order: the first byte that differs decides, and a prefix comes first.
+// Bytes in order: the first byte that differs decides; a prefix comes first.
 KOVA_FN int kova_cmp_bytes(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
     size_t n = a_len < b_len ? a_len : b_len;
     int d = n == 0 ? 0 : memcmp(a, b, n);
