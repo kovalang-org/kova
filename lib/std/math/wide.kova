@@ -348,13 +348,64 @@ fn wide_remainder256(a: u256, b: u256) u256 {
 // Divide the exact product of `a` and `b` by `d`, rounding toward zero. Panics if `d` is zero or
 // the quotient is outside `T`'s range.
 pub fn mul_div<T: std::Integer>(a: T, b: T, d: T) T {
-    return product_part(a, b, d, false)
+    if d == 0 {
+        panic("division by zero")
+    }
+    let q: ?T = checked_mul_div(a, b, d)
+    if q == null {
+        panic("integer overflow")
+    }
+    return q
+}
+
+// Like `mul_div`, but rounded toward positive infinity. Panics for a zero divisor or if the rounded
+// quotient is outside `T`'s range.
+pub fn mul_div_ceil<T: std::Integer>(a: T, b: T, d: T) T {
+    let q: T = mul_div(a, b, d)
+    // The remainder has magnitude below |d|, so its low word is zero only for exact division.
+    if ((a < 0) != (b < 0)) == (d < 0) && a *% b != q *% d {
+        if q == T.MAX {
+            panic("integer overflow")
+        }
+        return q + 1
+    }
+    return q
+}
+
+// Like `mul_div`, but null for a zero divisor or a quotient outside `T`'s range.
+pub fn checked_mul_div<T: std::Integer>(a: T, b: T, d: T) ?T {
+    if d == 0 {
+        return null
+    }
+    let divisor: u256 = magnitude(d)
+    var extra: u256 = 0
+    let low: u256 = full_product(magnitude(a), magnitude(b), mut extra)
+    // Any high quotient bit beyond the low 256 means overflow.
+    if extra >= divisor {
+        return null
+    }
+    let q: u256 = divide_product(extra, low, divisor, false)
+    return checked_product<T>(q, ((a < 0) != (b < 0)) != (d < 0))
 }
 
 // The remainder of the exact product of `a` and `b` divided by `m`, with the sign of the product.
 // Panics if `m` is zero. The quotient need not fit in `T`.
 pub fn mul_mod<T: std::Integer>(a: T, b: T, m: T) T {
-    return product_part(a, b, m, true)
+    if m == 0 {
+        panic("division by zero")
+    }
+    let divisor: u256 = magnitude(m)
+    var extra: u256 = 0
+    let low: u256 = full_product(magnitude(a), magnitude(b), mut extra)
+    // Reducing the high half discards only quotient bits.
+    if extra >= divisor {
+        extra %= divisor
+    }
+    let r: T = T(divide_product(extra, low, divisor, true))
+    if (a < 0) != (b < 0) {
+        return 0 - r
+    }
+    return r
 }
 
 fn magnitude<T: std::Integer>(x: T) u256 {
@@ -364,32 +415,7 @@ fn magnitude<T: std::Integer>(x: T) u256 {
     return u256.wrap(x)
 }
 
-fn product_part<T: std::Integer>(a: T, b: T, d: T, remainder: bool) T {
-    if d == 0 {
-        panic("division by zero")
-    }
-    let result: u256 = divide_product(magnitude(a), magnitude(b), magnitude(d), remainder)
-    if ((a < 0) != (b < 0)) != (!remainder && d < 0) {
-        let negative: ?i256 = signed256(result, true)
-        if negative == null {
-            panic("integer overflow")
-        }
-        return T(negative)
-    }
-    return T(result)
-}
-
-fn divide_product(a: u256, b: u256, divisor: u256, remainder: bool) u256 {
-    var extra: u256 = 0
-    let low: u256 = full_product(a, b, mut extra)
-    // Each division starts with a partial remainder strictly below the divisor. Reducing the high
-    // half discards only quotient bits, which must be zero when returning a quotient.
-    if extra >= divisor {
-        if !remainder {
-            panic("integer overflow")
-        }
-        extra %= divisor
-    }
+fn divide_product(extra: u256, low: u256, divisor: u256, remainder: bool) u256 {
     if (divisor >> 128) == 0 {
         if (divisor >> 64) == 0 {
             return by_word(u64.wrap(extra), low, u64.wrap(divisor), remainder)
