@@ -56,6 +56,8 @@ pub fn insert_sorted(xs: mut List<u32>, x: u32) {
 }
 ```
 
+For repeated searches, measure with your actual keys: release builds can choose the next bounds without branching, which helps with random keys but can cost time when keys arrive in order or almost always land in the first slot.
+
 ## Filtering
 
 `->keep_where(keep)` keeps the items `keep` passes, in place, in order, on `List`, `Map`, `Set` and `std::HandleMap`; a map's test takes a `std::MapEntry<K, V>`. No `filter` returning a new container: `.clone()` first. "Any item passes" is `xs.index_where(test) != null`.

@@ -30,6 +30,7 @@ enum SelectAction {
     },
     Pair {
         to: BlockId,
+        split: bool,
     },
     Jump {
         to: BlockId,
@@ -196,7 +197,14 @@ pub fn (s: mut Select)->run(
         }
         let join: ?BlockId = yes.to
         let pair: bool = join != null && g.basic(join).params.count == 2
-        if pair && !s.waits->after_loop(g, ix, head) {
+        let split: bool = (
+            pair && g.is_word(yes.lane) && g.is_word(g.lane(pair_values(g, p, yes_edge)[1]))
+        )
+        if split && join != null {
+            if !split_update(g, p, ix, head, join, cond, yes_edge, no_edge) {
+                continue
+            }
+        } else if pair && !s.waits->after_loop(g, ix, head) {
             continue
         }
         let computed: u32 = yes.floats + no.floats
@@ -210,7 +218,7 @@ pub fn (s: mut Select)->run(
         }
         // A pair has its own action: unlike a single choice it cannot become an inner arm.
         if join != null && pair {
-            s.edits[usize(head.index)].action = SelectAction.Pair{ to: join }
+            s.edits[usize(head.index)].action = SelectAction.Pair{ to: join, split: split }
             selects.* += 1
         } else {
             s.edits[usize(head.index)].action = SelectAction.Choice{
@@ -621,6 +629,17 @@ fn leaf_choice(g: Graph, p: Payloads, b: BlockId, floats: bool) ?SelectChoice {
                     return SelectChoice{ to: to, lane: x, cost: 0, .. }
                 }
             }
+            if (
+                args.len() == 2
+                && basic.insts.count <= 2
+                && g.is_word(g.lane(args[0]))
+                && g.is_word(g.lane(args[1]))
+            ) {
+                if !cheap_update(g, basic) {
+                    return null
+                }
+                return SelectChoice{ to: to, lane: g.word(), cost: basic.insts.count, .. }
+            }
             if args.len() != 1 {
                 return null
             }
@@ -1023,10 +1042,19 @@ fn (s: mut Select)->write(g: Graph, p: mut Payloads, ix: Index, inputs: u32, out
         if b != core::ENTRY {
             w.g->begin(w.m.block(b))
         }
-        s.write_insts(g, mut p, mut w, b)
         let action: SelectAction = s.edits[usize(b.index)].action
+        var rows: core::Run<Inst> = g.basic(b).insts
         match action {
-            SelectAction.Pair => write_pair(g, mut p, mut w, b, action.to)
+            SelectAction.Pair => {
+                if action.split {
+                    rows.count -= 1
+                }
+            }
+            _ => {}
+        }
+        s.write_insts(g, mut p, mut w, rows)
+        match action {
+            SelectAction.Pair => s.write_pair(g, mut p, mut w, b, action.to, action.split)
             SelectAction.Keep => w->end(mut p, g.term_at(b), [])
             SelectAction.Choice => {
                 let v: ValueId = s.write_select(g, mut p, ix, mut w, b, action.choice.lane)
@@ -1054,11 +1082,162 @@ fn pair_values(g: Graph, p: Payloads, b: BlockId) [2]ValueId {
     }
 }
 
+fn cheap_update(g: Graph, basic: Basic) bool {
+    // Only cheap word arithmetic. It cannot read the boolean we're moving past it.
+    for i in g.inst_rows()[usize(basic.insts.start)..<basic.insts.end()] {
+        match i.op {
+            Op.Iconst => {}
+            Op.Arithmetic => {
+                if (
+                    !g.is_word(g.lane(i.op.pair[0]))
+                    || i.op.kind != Arithmetic.Add
+                    || i.op.checked_at != null
+                    || i.op.overflow_at != null
+                ) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return true
+}
+
+// A search splits a half-open interval around one probe: keep [lo, mid) or [mid+1, hi). Ordering
+// fresh data can send it either way. Two independent cursors (as in a merge) can instead advance in
+// predictable runs; making both wait for the load stalls the next turn.
+fn split_update(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    head: BlockId,
+    join: BlockId,
+    cond: ValueId,
+    yes: BlockId,
+    no: BlockId,
+) bool {
+    let a: [2]ValueId = pair_values(g, p, yes)
+    let b: [2]ValueId = pair_values(g, p, no)
+    let basic: Basic = g.basic(head)
+    if (
+        basic.insts.count == 0
+        || g.inst_rows()[basic.insts.end() - 1].result != cond
+        || a[0] == b[0]
+        || a[1] == b[1]
+    ) {
+        return false
+    }
+    // Follow a forwarding join to the back edge. Check the actual slots: a scan index assigned to
+    // the position of a new maximum is also a loop parameter, not a kept bound.
+    var header: BlockId = join
+    if !ix.dominates(join, head) {
+        let edge: Term = g.term_at(join)
+        match edge {
+            Term.Jump => {
+                let start: u32 = g.basic(join).params.start
+                let args: []ValueId = p.values(edge.args)
+                if (
+                    args.len() != 2
+                    || args[0].index != start
+                    || args[1].index != start + 1
+                    || !ix.dominates(edge.to, head)
+                ) {
+                    return false
+                }
+                header = edge.to
+            }
+            _ => return false
+        }
+    }
+    let lo: u32 = g.basic(header).params.start
+    let hi: u32 = lo + 1
+    let mid: ValueId
+    let next: ValueId
+    if a[0].index == lo && b[1].index == hi {
+        mid = a[1]
+        next = b[0]
+    } else if b[0].index == lo && a[1].index == hi {
+        mid = b[1]
+        next = a[0]
+    } else {
+        return false
+    }
+    let update: ?Op = ix.op(g, next)
+    match update {
+        Op.Arithmetic => {
+            if (
+                update.kind != Arithmetic.Add
+                || update.pair[0] != mid
+                || ix.constant(g, update.pair[1]) != 1
+            ) {
+                return false
+            }
+        }
+        null, _ => return false
+    }
+    let op: Op = g.inst_rows()[basic.insts.end() - 1].op
+    let pair: [2]ValueId
+    match op {
+        Op.Carry => {
+            if !op.sub || !op.bit || op.input != null {
+                return false
+            }
+            pair = op.pair
+        }
+        Op.Compare => {
+            if op.kind == Comparison.Eq || op.kind == Comparison.Ne {
+                return false
+            }
+            pair = op.pair
+        }
+        _ => return false
+    }
+    for v in pair {
+        let source: ?Op = ix.op(g, v)
+        match source {
+            Op.Load => {
+                let d: ?Def = ix.definition(v)
+                if d != null && d.block == head {
+                    return true
+                }
+            }
+            null, _ => {}
+        }
+    }
+    return false
+}
+
 // Keep one comparison: adjacent selects can both read its flags.
-fn write_pair(g: Graph, p: mut Payloads, w: mut core::Rewriter, b: BlockId, to: BlockId) {
+fn (s: Select).write_pair(
+    g: Graph,
+    p: mut Payloads,
+    w: mut core::Rewriter,
+    b: BlockId,
+    to: BlockId,
+    split: bool,
+) {
     let branch: Term = g.term_at(b)
     match branch {
         Term.Branch => {
+            if split {
+                for arm in [branch.yes, branch.no] {
+                    s.write_insts(g, mut p, mut w, g.basic(arm).insts)
+                }
+                // Borrow without an incoming bit is unsigned less-than. Keep the comparison
+                // adjacent to both choices so the target can share flags.
+                let predicate: Op = g.inst_rows()[g.basic(b).insts.end() - 1].op
+                match predicate {
+                    Op.Carry => {
+                        w->write(
+                            g,
+                            mut p,
+                            branch.cond,
+                            Op.Compare{ kind: Comparison.Lt, pair: predicate.pair },
+                        )
+                    }
+                    _ => w->write(g, mut p, branch.cond, predicate)
+                }
+            }
             let yes: [2]ValueId = pair_values(g, p, branch.yes)
             let no: [2]ValueId = pair_values(g, p, branch.no)
             let cond: ValueId = w.m.value(branch.cond)
@@ -1075,10 +1254,13 @@ fn write_pair(g: Graph, p: mut Payloads, w: mut core::Rewriter, b: BlockId, to: 
     }
 }
 
-fn (s: Select).write_insts(g: Graph, p: mut Payloads, w: mut core::Rewriter, b: BlockId) {
-    let basic: Basic = g.basic(b)
-    for i in usize(basic.insts.start)..<basic.insts.end() {
-        let row: Inst = g.inst_rows()[i]
+fn (s: Select).write_insts(
+    g: Graph,
+    p: mut Payloads,
+    w: mut core::Rewriter,
+    rows: core::Run<Inst>,
+) {
+    for row in g.inst_rows()[usize(rows.start)..<rows.end()] {
         let op: Op = row.op
         match op {
             Op.Arithmetic => {
@@ -1121,7 +1303,7 @@ fn (s: Select).write_arm(
     w: mut core::Rewriter,
     b: BlockId,
 ) ValueId {
-    s.write_insts(g, mut p, mut w, b)
+    s.write_insts(g, mut p, mut w, g.basic(b).insts)
     let action: SelectAction = s.edits[usize(b.index)].action
     match action {
         SelectAction.Choice => return s.write_select(g, mut p, ix, mut w, b, action.choice.lane)

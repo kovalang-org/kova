@@ -903,3 +903,103 @@ test "a reverse counter frees the forward index for a pointer only if all its us
         }
     }
 }
+
+enum SplitCase implements std::Equality {
+    Order,
+    Borrow,
+    IncomingBorrow,
+    Counter,
+    Load,
+    Store,
+    Swap,
+    Alias,
+    Merge,
+}
+
+test "only a search can share the loaded ordering test, without speculating memory accesses" {
+    for variant in [
+        SplitCase.Order,
+        SplitCase.Borrow,
+        SplitCase.IncomingBorrow,
+        SplitCase.Counter,
+        SplitCase.Load,
+        SplitCase.Store,
+        SplitCase.Swap,
+        SplitCase.Alias,
+        SplitCase.Merge,
+    ] {
+        var g = Graph.new(NATIVE)
+        var p = Payloads.new()
+        g->start([Lane.Bool, WORD, Lane.Ptr])
+        let header: BlockId = g->block([WORD, WORD])
+        let body: BlockId = g->block([])
+        let done: BlockId = g->block([])
+        let yes: BlockId = g->block([])
+        let no: BlockId = g->block([])
+        g->end(Term.Jump{ to: header, args: p->add_values([TEST_X, TEST_X]) })
+        g->begin(header)
+        let lo = ValueId{ index: g.basic(header).params.start }
+        let hi = ValueId{ index: lo.index + 1 }
+        g->end(Term.Branch{ cond: TEST_COND, yes: body, no: done })
+        g->begin(body)
+        var value: ValueId = lo
+        if variant != SplitCase.Counter {
+            value = g->emit(WORD, Op.Load{ disp: 0, pointer: TEST_Y })
+        }
+        var op: Op = Op.Compare{ kind: Comparison.Le, pair: [value, TEST_X] }
+        if variant == SplitCase.Borrow {
+            op = Op.Carry{ pair: [value, TEST_X], input: null, sub: true, bit: true }
+        } else if variant == SplitCase.IncomingBorrow {
+            op = Op.Carry{ pair: [value, TEST_X], input: TEST_COND, sub: true, bit: true }
+        }
+        let cond: ValueId = g->emit(Lane.Bool, op)
+        g->end(Term.Branch{ cond: cond, yes: yes, no: no })
+        g->begin(yes)
+        let one: ValueId = g->emit(WORD, Op.Iconst{ bits: 1 })
+        let step: ValueId
+        if variant == SplitCase.Merge {
+            step = lane_binary(mut g, WORD, Arithmetic.Add, lo, one)
+        } else {
+            step = lane_binary(mut g, WORD, Arithmetic.Add, TEST_X, one)
+        }
+        g->end(Term.Jump{ to: header, args: p->add_values([step, hi]) })
+        g->begin(no)
+        var keep: ValueId = lo
+        if variant == SplitCase.Swap {
+            keep = hi
+        }
+        var upper: ValueId = TEST_X
+        if variant == SplitCase.Merge {
+            let by: ValueId = g->emit(WORD, Op.Iconst{ bits: 1 })
+            upper = lane_binary(mut g, WORD, Arithmetic.Add, hi, by)
+        } else if variant == SplitCase.Load {
+            g->emit(WORD, Op.Load{ disp: 8, pointer: TEST_Y })
+        } else if variant == SplitCase.Store {
+            g->effect(Op.Store{ disp: 0, pointer: TEST_Y, value: lo })
+        } else if variant == SplitCase.Alias {
+            upper = lo
+        }
+        g->end(Term.Jump{ to: header, args: p->add_values([keep, upper]) })
+        g->begin(done)
+        g->end(Term.Ret{ value: hi })
+        let sig = core::Signature{ inputs: 3, result: WORD }
+        if variant != SplitCase.Order && variant != SplitCase.Borrow {
+            testing::expect((try test_select(g, mut p, sig, 0)) == null)
+            continue
+        }
+        testing::expect(select_candidate(g, p, false, false))
+        let out: ?Graph = try test_select(g, mut p, sig, 2)
+        if out == null {
+            panic("missing paired loop update")
+        }
+        let rows: []Inst = out.inst_rows()
+        testing::expect(rows.len() == 6)
+        let flag: ValueId = rows[3].result ?? TEST_COND
+        for row in rows[4..] {
+            match row.op {
+                Op.Select => testing::expect(row.op.cond == flag)
+                _ => panic("expected adjacent selects")
+            }
+        }
+    }
+}

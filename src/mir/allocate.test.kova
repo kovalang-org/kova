@@ -1994,3 +1994,45 @@ test "adjacent choices read one float order's flags unless the bool is also need
         }
     }
 }
+
+test "two word choices share one comparison under register pressure" {
+    let inputs: [3]Lane = [Lane.Ptr, WORD, WORD]
+    var g = core::Graph.new(NATIVE)
+    let p = core::Payloads.new()
+    g->start([Lane.Ptr, WORD, WORD, Lane.Ptr])
+    // Keep more loaded words than either target has registers live across both choices.
+    var words = List<ValueId>.new()
+    for i in 0..<32 {
+        words->push(g->emit(WORD, core::Op.Load{ disp: u32(i) * 8, pointer: value_at(0) }))
+    }
+    let cond: ValueId = compared(mut g, core::Comparison.Lt, words[31], value_at(1))
+    let lo: ValueId = g->emit(WORD, core::Op.Select{ cond: cond, yes: words[0], no: value_at(2) })
+    let hi: ValueId = g->emit(WORD, core::Op.Select{ cond: cond, yes: value_at(1), no: words[1] })
+    g->effect(core::Op.Store{ disp: 0, pointer: value_at(0), value: lo })
+    for i, item in words {
+        g->effect(core::Op.Store{ disp: u32(i + 1) * 8, pointer: value_at(0), value: item })
+    }
+    g->end(core::Term.Ret{ value: hi })
+    for isa in TEST_ISAS {
+        let m: Func = select_graph(g, p, inputs, WORD, isa, Options{ matcher: true, .. })
+        var compares: usize = 0
+        var readers: usize = 0
+        for row in m.insts {
+            match row.op {
+                Op.Compare => {
+                    testing::expect(row.op.cmp.choices == 2)
+                    compares += 1
+                }
+                Op.ScalarSelect => {
+                    testing::expect(row.op.select.cond != null)
+                    readers += 1
+                }
+                _ => {}
+            }
+        }
+        testing::expect(compares == 1 && readers == 2)
+        for mode in [Mode.Fast, Mode.Full] {
+            testing::expect(emitted(g, p, m, mode).len() != 0)
+        }
+    }
+}
