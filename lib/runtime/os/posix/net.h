@@ -341,6 +341,10 @@ KOVA_SYS uint8_t kova_real_net_connect(const struct kova_stop *stop, kova_string
     for (const struct addrinfo *a = found; a != NULL; a = a->ai_next) {
         const int fd = kova_net_socket(a->ai_family);
         if (fd < 0) {
+            if (errno == EMFILE || errno == ENFILE) {
+                failed = KOVA_NET_NO_DESCRIPTORS;
+                break;
+            }
             failed = kova_net_failure(errno);
             continue;
         }

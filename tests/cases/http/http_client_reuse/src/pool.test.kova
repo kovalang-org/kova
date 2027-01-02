@@ -1,0 +1,147 @@
+import std
+import std::http
+import std::net
+import std::testing
+import std::time
+
+test "a burst keeps more than two connections and reuses the newest first" (sim: testing::World) {
+    let io: std::Io = sim.io().within(5s)
+    var listener = try net::Listener.open("peer:80", io)
+    let client = http::Client.new(http::ClientConfig.standard())
+    let request = http::ClientRequest.new(http::Method.Get, "http://peer/items")
+    var replies = List<http::ClientResponse>.new()
+    var peers = List<Peer>.new()
+    // Leave the bodies unread so each send needs its own connection.
+    for _ in 0..<3 {
+        let response: http::ClientResponse
+        let accepted: Peer
+        taskgroup (io) {
+            accepted = try spawn answer(mut listener, io)
+            response = try spawn client.send(request, io)
+        }
+        replies->push(own response)
+        peers->push(own accepted)
+    }
+    for let reply = replies->pop_first() {
+        var r: http::ClientResponse = own reply
+        testing::expect(try r.body->read_all(10, io) == "ok")
+    }
+    for let kept = peers->pop() {
+        var p: Peer = own kept
+        try p->reuse(client, io)
+    }
+}
+
+test "one idle budget across hosts and expiry on the next checkout" (sim: testing::World) {
+    let io: std::Io = sim.io().within(60s)
+    let client = http::Client.new(http::ClientConfig.standard())
+    var oldest: Peer = try prime(client, "peer", io)
+    var second: Peer = try prime(client, "second", io)
+    var peers = List<Peer>.new()
+    for i in 0..<62 {
+        let kept: Peer = try prime(client, "peer${i}", io)
+        peers->push(own kept)
+    }
+    // Touch the oldest host. The next return should evict the second, not this one.
+    try oldest->reuse(client, io)
+    var newest: Peer = try prime(client, "new", io)
+    testing::expect(!try read_request(mut second.input, io))
+    try time::sleep(30s, io)
+    // The same host needs a new connection, and unrelated idle connections close too.
+    var fresh: Peer = try prime(client, "peer", io)
+    testing::expect(!try read_request(mut oldest.input, io))
+    testing::expect(!try read_request(mut newest.input, io))
+    try fresh->reuse(client, io)
+}
+
+test "cancellation after the peer reads a reused GET closes the connection" (sim: testing::World) {
+    let io: std::Io = sim.io().within(5s)
+    let client = http::Client.new(http::ClientConfig.standard())
+    var p: Peer = try prime(client, "peer", io)
+    let stop = std::Stop.new()
+    let io_request: std::Io = io.until(stop)
+    let got: String!std::IoError
+    taskgroup (io) {
+        try spawn p->cancel(stop, io)
+        got = spawn once(http::Method.Get, client, io_request)
+    }
+    testing::expect(got.error == std::IoError.Cancelled)
+}
+
+fn (p: mut Peer)->cancel(stop: std::Stop, io: std::Io) !std::IoError {
+    testing::expect(try read_request(mut p.input, io))
+    stop.request()
+    testing::expect(!try read_request(mut p.input, io))
+}
+
+fn prime(client: http::Client, host: String, io: std::Io) Peer!std::IoError {
+    var listener = try net::Listener.open("${host}:80", io)
+    let request = http::ClientRequest.new(http::Method.Get, "http://${host}/items")
+    let accepted: Peer
+    let response: http::ClientResponse
+    taskgroup (io) {
+        accepted = try spawn answer(mut listener, io)
+        response = try spawn client.send(request, io)
+    }
+    var r: http::ClientResponse = own response
+    testing::expect(try r.body->read_all(10, io) == "ok")
+    return accepted
+}
+
+struct Peer {
+    input: std::BufferedReader<net::ReadHalf>,
+    output: net::WriteHalf,
+}
+
+fn answer(listener: mut net::Listener, io: std::Io) Peer!std::IoError {
+    let conn: net::Connection = try listener->accept(io)
+    let halves: net::Halves = (own conn).split()
+    var p = Peer{
+        input: std::BufferedReader<net::ReadHalf>.new(own halves.reader),
+        output: own halves.writer,
+    }
+    try p->reply(io)
+    return p
+}
+
+fn (p: mut Peer)->reply(io: std::Io) !std::IoError {
+    testing::expect(try read_request(mut p.input, io))
+    try p.output->write(ok("ok"), io)
+}
+
+fn (p: mut Peer)->reuse(client: http::Client, io: std::Io) !std::IoError {
+    let got: String
+    taskgroup (io) {
+        try spawn p->reply(io)
+        got = try spawn once(http::Method.Get, client, io)
+    }
+    testing::expect(got == "200 ok")
+}
+
+test "a close option on an interim head survives the final head" (sim: testing::World) {
+    let interim = "HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n"
+    let final: String = ok("one")
+    let plan: [_]String = ["${interim}${final}", ok("two")]
+    let got: String = try Fetch.Twice.with_peer(plan, sim.io())
+    testing::expect(got == "one two; 2 connections")
+}
+
+test "return after a long body read reclaims an expired connection" (sim: testing::World) {
+    let io: std::Io = sim.io().within(60s)
+    let client = http::Client.new(http::ClientConfig.standard())
+    var listener = try net::Listener.open("peer:80", io)
+    let request = http::ClientRequest.new(http::Method.Get, "http://peer/items")
+    let response: http::ClientResponse
+    let accepted: Peer
+    taskgroup (io) {
+        accepted = try spawn answer(mut listener, io)
+        response = try spawn client.send(request, io)
+    }
+    var old: Peer = try prime(client, "old", io)
+    try time::sleep(30s, io)
+    var r: http::ClientResponse = own response
+    testing::expect(try r.body->read_all(10, io) == "ok")
+    testing::expect(!try read_request(mut old.input, io))
+    var p: Peer = own accepted
+    try p->reuse(client, io)
+}

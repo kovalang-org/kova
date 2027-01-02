@@ -57,12 +57,57 @@ struct Idle {
     key: String,
     world: Ptr<u8>,
     wire: Wire,
+    since: u64,
 }
 
-// The most connections a client keeps idle for one scheme, host and port, as Go's
-// `MaxIdleConnsPerHost` (provisional).
-fn idle_per_host() usize {
-    return 2
+// One budget across origins. A burst to one host can use all of it.
+const MAX_IDLE: usize = 64
+
+fn (idle: Idle).expired(now: u64) bool {
+    // Another task may have returned this connection after we read the clock.
+    return now >= idle.since && now - idle.since >= u64(30s / 1ns)
+}
+
+// A simulated socket can only be closed in its own world, on that world's clock.
+fn (pool: Pool).oldest(world: Ptr<u8>) ?usize {
+    for i in 0..<pool.idle.len() {
+        if pool.idle[i].world == world {
+            return i
+        }
+    }
+    return null
+}
+
+// A return displaces the oldest if full or expired. With no descriptor left (null), displace it
+// regardless of age.
+fn (pool: mut Pool)->evict(world: Ptr<u8>, now: ?u64) ?Idle {
+    let first: ?usize = pool.oldest(world)
+    if first == null {
+        return null
+    }
+    if now != null && pool.idle.len() < MAX_IDLE && !pool.idle[first].expired(now) {
+        return null
+    }
+    return pool.idle->remove_at(first)
+}
+
+// Drain expired connections even on a miss. Otherwise take the most recently returned match.
+fn (pool: mut Pool)->checkout(key: String, world: Ptr<u8>, now: u64) ?Idle {
+    let first: ?usize = pool.oldest(world)
+    if first == null {
+        return null
+    }
+    if pool.idle[first].expired(now) {
+        return pool.idle->remove_at(first)
+    }
+    var i: usize = pool.idle.len()
+    for i > first {
+        i -= 1
+        if pool.idle[i].world == world && pool.idle[i].key == key {
+            return pool.idle->remove_at(i)
+        }
+    }
+    return null
 }
 
 // A client of `config`, with no connection yet.
@@ -116,18 +161,13 @@ fn forget(m: own std::Mutex<Pool>) {
 // A connection kept for `key` in `world`, checked for the peer's close as it is taken: one whose
 // peer has closed it, or sent bytes unasked, is closed, and the next tried.
 fn (client: Client).take(key: String, world: Ptr<u8>) ?Wire {
+    // The simulated clock can switch tasks. Read it outside the lock, as in keep.
+    let now: u64 = os::clock(world)
     for {
         let m: std::Mutex<Pool> = client.guarded()
-        var found: ?Idle = null
+        let found: ?Idle
         lock mut m {
-            for i in 0..<m.idle.len() {
-                if m.idle[i].world == world && m.idle[i].key == key {
-                    let last: usize = m.idle.len() - 1
-                    m.idle->swap(i, last)
-                    found = m.idle->pop()
-                    break
-                }
-            }
+            found = m->checkout(key, world, now)
         }
         forget(own m)
         if found == null {
@@ -137,28 +177,28 @@ fn (client: Client).take(key: String, world: Ptr<u8>) ?Wire {
         os::net_http_idle(idle.wire.socket, false)
         // A TLS connection's late record, as a NewSessionTicket, is unread bytes too: it is closed,
         // and the next tried.
-        if !os::net_stale(world, idle.wire.socket) {
+        if !idle.expired(now) && !os::net_stale(world, idle.wire.socket) {
             return idle.wire
         }
     }
 }
 
-// Keeps `wire` for the next request to `key` in `world`, unless as many are kept already.
+// Return at the back. Close a displaced socket only after releasing the lock.
 fn (client: Client).keep(key: String, world: Ptr<u8>, wire: own Wire) {
+    let since: u64 = os::clock(world)
     let m: std::Mutex<Pool> = client.guarded()
+    let evicted: ?Idle
     lock mut m {
-        var same: usize = 0
-        for k in m.idle {
-            if k.world == world && k.key == key {
-                same += 1
-            }
-        }
-        if same < idle_per_host() {
+        evicted = m->evict(world, since)
+        if m.idle.len() < MAX_IDLE {
             os::net_http_idle(wire.socket, true)
-            m.idle->push(Idle{ key: key.clone(), world: world, wire: own wire })
+            m.idle->push(Idle{ key: key.clone(), world: world, wire: own wire, since: since })
         }
     }
     forget(own m)
+    if evicted != null {
+        os::net_http_idle(evicted.wire.socket, false)
+    }
 }
 
 // A request to send: a method, a URL, headers and a body, a plain value `send` borrows, so a retry
@@ -388,7 +428,7 @@ fn (client: Client).connect(
             return kept
         }
     }
-    let conn = try net::Connection.open(target.address, io)
+    let conn: net::Connection = try client.dial(target.address, world, io)
     if !target.secure {
         return wire_of(own conn)
     }
@@ -400,6 +440,38 @@ fn (client: Client).connect(
     }
     let secure = try tls::Connection.client(own conn, target.name, pool.roots, io)
     return Wire.secured(own secure, socket)
+}
+
+// On descriptor exhaustion, close one idle socket before trying to open another. No request has
+// been written. Don't evict on other failures, or chase competing opens with more retries.
+fn (client: Client).dial(
+    address: String,
+    world: Ptr<u8>,
+    io: std::Io,
+) net::Connection!std::IoError {
+    let conn: ?net::Connection = try net::Connection.open_available(address, io)
+    if conn != null {
+        return conn
+    }
+    if !client.release_idle(world) {
+        return std::IoError.Other
+    }
+    return try net::Connection.open(address, io)
+}
+
+// Drop the displaced wire after unlocking and before the next open.
+fn (client: Client).release_idle(world: Ptr<u8>) bool {
+    let m: std::Mutex<Pool> = client.guarded()
+    let evicted: ?Idle
+    lock mut m {
+        evicted = m->evict(world, null)
+    }
+    forget(own m)
+    if evicted == null {
+        return false
+    }
+    os::net_http_idle(evicted.wire.socket, false)
+    return true
 }
 
 // Reads the system's roots into the pool, unless it holds roots already, the config's or read
@@ -1019,7 +1091,10 @@ fn (going: mut Outgoing)->read_answer(wait: bool, io: std::Io) !std::IoError {
                 going.answered = true
                 return
             }
+            // A close option applies to the connection, even on an interim head.
+            let close: bool = going.answer.close
             going.answer = AnswerHead.new()
+            going.answer.close = close
             going.after_location = false
         }
     }
@@ -1042,7 +1117,7 @@ fn (head: mut AnswerHead)->status_line(first: String) !std::IoError {
         return std::IoError.BadResponse
     }
     head.status = u16(code)
-    head.close = first[7] == '0'
+    head.close = head.close || first[7] == '0'
 }
 
 fn (head: mut AnswerHead)->field(

@@ -9,6 +9,8 @@
 #define KOVA_NET_RESET 13
 #define KOVA_NET_IN_USE 14
 #define KOVA_NET_UNKNOWN_HOST 15
+// Only net_connect: let a connection pool free a descriptor before reporting Other.
+#define KOVA_NET_NO_DESCRIPTORS 255
 // What `os::root_store` gives where the system keeps its trusted certificates in files (`std::os`).
 #define KOVA_ROOTS_IN_FILES 255
 

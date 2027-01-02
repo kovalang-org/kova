@@ -315,11 +315,12 @@ test "client reads from a simulated origin" (sim: testing::World) {
 
 ## Client
 
-- Make one `http::Client.new(http::ClientConfig.standard())` and pass it to whatever fetches: it keeps connections for reuse. `client.clone()` shares the same pool.
+- Create one `http::Client.new(http::ClientConfig.standard())` before the loop or worker pool. Share it across requests. `client.clone()` shares the same pool. Read each body to the end to allow reuse.
 - `client.send(request, io)` returns at the response head; then `response.body->read_all(limit, io)` (`TooLarge` past `limit`), `response->read_json<T>(limit, io)`, or `response.body->read(mut buf, io)`.
 - Every client wait needs a time limit in its `io` chain: put one `io.within(d)` over the send and the body read. Where the compiler sees none (`main`'s `io`, `sim.io()`, a test's `io`), that is `no-time-limit`; otherwise it panics at run time.
 - `response.body->read_up_to(n, io)` returns up to `n` bytes, leaving the rest for another read. Unlike `read_all`, reaching `n` does not fail with `TooLarge`.
-- If a reused connection fails before any response bytes arrive, `client.send` may resend the request once on a fresh connection. It retries only idempotent methods (all supported methods except `POST` and `PATCH`), and only if the `io` hasn't stopped. For at most one wire request per attempt, use a fresh client each time instead of sharing the pool.
+- If a reused connection fails before the first response byte, `send` may resend once on a fresh connection under the same deadline. It never resends `POST` or `PATCH`, retries a status or body error, or retries after `io` stops.
+- The server may have received the first request. If even a second GET would be costly, use a fresh client for that `send`. A failure still doesn't tell you whether it arrived.
 - The interim `1xx` heads and the final response head share a 64 KiB budget. Exceeding it gives `TooLarge`. Each request gets a fresh budget, even on a reused connection.
 - A 404 or 500 is a response, not an error: check `response.status`.
 - Use `http::Url.parse(text)` to validate an absolute HTTP or HTTPS URL and inspect its parts without making a request. It does no DNS lookup or percent decoding. See `kova doc http::Url.parse` for what it rejects.

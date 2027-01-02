@@ -357,6 +357,10 @@ KOVA_SYS uint8_t kova_real_net_connect(const struct kova_stop *stop, kova_string
         for (const ADDRINFOEXW *a = found; a != NULL && fd < 0; a = a->ai_next) {
             if ((a->ai_family == AF_INET6 && kova_net_loopback(a->ai_addr)) != last) continue;
             fd = kova_net_socket(a, port);
+            if (fd < 0 && WSAGetLastError() == WSAEMFILE) {
+                failure = KOVA_NET_NO_DESCRIPTORS;
+                goto done;
+            }
             failure = fd < 0 ? kova_net_failure(WSAGetLastError()) : kova_net_to(fd, a, stop, at);
             if (fd < 0 || failure == 0) continue;
             kova_net_close(fd);
