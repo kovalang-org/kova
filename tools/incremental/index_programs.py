@@ -189,6 +189,8 @@ def sets():
         yield trap(f'passed {what}', 'import app::low\n\nfn (p: Panel).go() String {\n' + body + '}\n', chain,
                    ('an interface two away extends another no more', [('pub interface Middle extends Named', 'pub interface Middle')],
                     'type-mismatch' if 'interface' in what else 'unmet-constraint'),
+                   ('the intermediate interface is renamed', [('interface Middle', 'interface Other')],
+                    ('unknown-interface', 'type-mismatch' if 'interface' in what else 'unmet-constraint')),
                    low=True, more={'src/button.kova': button})
     yield trap('passed on', 'import app::low\n\nfn go(w: low::Widget) String {\n    return low::title(w)\n}\n', chain,
                ('an interface two away extends another no more', [('pub interface Middle extends Named', 'pub interface Middle')], 'type-mismatch'),
@@ -630,6 +632,7 @@ def asked():
     # A type that writes its own text hides a mutex in it, and an interpolation doesn't say `format`.
     yield trap('own text', 'fn (p: Holder).go() String {\n    return "${p.item}"\n}\n',
                'import std\n\nstruct Item implements std::Format {\n    n: u32,\n    f: ?std::Mutex<u32> = null,\n}\n\nfn (i: Item).format(out: mut String) {\n    out->append("${i.n}")\n}\n\n' + HOLDER,
+               ('only the method is renamed', [('.format(', '.other(')], ('missing-function', 'format-mutex')),
                ('the function that writes it goes', [(' implements std::Format', ''), ('pub fn (i: Item).format(out: mut String) {\n    out->append("${i.n}")\n}\n\n', '')], 'format-mutex'))
     yield trap('held kind', 'import app::low\n\nfn work() {}\n\nfn go() {\n    hold low::make() {\n        work()\n    }\n}\n', GUARD,
                ('the type becomes an enum', [('pub struct Guard implements std::Cleanup {\n    n: u32,\n}', 'pub enum Guard implements std::Cleanup {\n    On,\n    Off,\n}'),
@@ -1015,7 +1018,8 @@ def constraints():
     sized = {'src/crate.kova': 'struct Crate<T: Ranked> {\n    inner: List<T>,\n}\n'}
     signed = ('what it asks for gives something else', [('.rank() u32', '.rank() i32')], 'type-mismatch', 'same places')
     yield trap('a constraint of its type, of a known size', 'fn (b: Crate<T>).go() u32 {\n    return b.inner[0].rank()\n}\n', ranked, signed, more=sized)
-    yield trap('a constraint of its type, without a value of it', 'fn Crate<T>.go(x: T, y: T) u32 {\n    return x.rank() + y.rank()\n}\n', ranked, signed, more=crate)
+    yield trap('a constraint of its type, without a value of it', 'fn Crate<T>.go(x: T, y: T) u32 {\n    return x.rank() + y.rank()\n}\n', ranked, signed,
+               ('the inherited constraint disappears', [('interface Ranked', 'interface Other')], ('unknown-interface', 'type-parameter')), more=crate)
     threads = ('import std\n\nfn (b: Crate<T>).go(io: std::Io) u32 {\n    let n: u32\n    taskgroup (io) {\n        n = spawn read(b.inner)\n    }\n    return n\n}\n\n'
                'fn read(x: Ranked) u32 {\n    return x.rank()\n}\n')
     yield trap('a constraint of its type, across tasks', threads, 'import std\n\n' + ranked.replace(' {', ' extends std::AnyThread {', 1),
@@ -1045,6 +1049,14 @@ def constraints():
         yield trap(f'a constraint, in the head of {what}', use, extends, lost, more=outer)
     alias = {'src/crate.kova': 'type Rank = Ranked\n\nstruct Crate<T: Rank> {\n    inner: T,\n}\n'}
     yield trap('a constraint, by an alias', ranks, ranked, signed, more=alias)
+    # Neither the static method nor its caller writes the constraint. The caller doesn't even name Crate.
+    bound = trap('an inherited constraint changes through an alias', ranks, 'type Rank = Ranked\n',
+                 ('it grants a different method', [('Rank = Ranked', 'Rank = Named')], 'unknown-function'),
+                 more={'src/crate.kova': 'struct Crate<T: Rank> {\n    inner: T,\n}\n',
+                       'src/item.kova': ranked + '\n' + named + '\nstruct Item implements Ranked, Named {\n    n: u32,\n}\n\n'
+                       'fn (i: Item).rank() u32 {\n    return i.n\n}\n\nfn (i: Item).name() String {\n    return "${i.n}"\n}\n'})
+    bound.files['src/main.kova'] = 'type Box = Crate<Item>\n\nfn main() {\n    let x = Item{ n: 1 }\n    if Box.go(x, x) != 2 {\n        panic("rank")\n    }\n}\n'
+    yield bound
     yield trap('a constraint of an iterator', 'iterator (b: Crate<T>).go() u32 {\n    for x in b.inner {\n        yield x.rank()\n    }\n}\n', ranked, ('what it asks for gives something else', signed[1], 'type-mismatch', 'same places'), more=sized)
     yield trap('a constraint of an operator', 'fn (a: Crate<T>) == (b: Crate<T>) bool {\n    let n: u32 = a.inner[0].rank()\n    return n == b.inner[0].rank()\n}\n', ranked, signed,
                more={'src/crate.kova': 'import std\n\nstruct Crate<T: Ranked> implements std::Equality {\n    inner: List<T>,\n}\n'})

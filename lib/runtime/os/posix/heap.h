@@ -4,6 +4,7 @@
 #define KOVA_POSIX_HEAP_H
 
 #include <dirent.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,7 @@ void *kova__mi_realloc(void *p, size_t n);
 void kova__mi_free(void *p);
 int kova__mi_posix_memalign(void **p, size_t alignment, size_t n);
 size_t kova__mi_usable_size(const void *p);
+bool kova__mi_fresh_zero(void *p);
 
 #define KOVA_SYS_OWN_HEAP 1
 #define malloc(n) kova__mi_malloc(n)

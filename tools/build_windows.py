@@ -71,7 +71,7 @@ CHECK_IMPORTS = {
     'ucrtbase.dll': '_crt_atexit wcscmp',
     'kernel32.dll': '''
         CreateProcessW GetExitCodeProcess GetModuleFileNameW GetModuleHandleW
-        RtlCaptureStackBackTrace''',
+        K32GetProcessMemoryInfo RtlCaptureStackBackTrace''',
 }
 # Another's to define: the linker's, for lld-link `windows_tls.c`'s; the object writer's, the bounds of Kova's table of
 # calls; and the program's.

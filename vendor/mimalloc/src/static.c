@@ -39,3 +39,16 @@ terms of the MIT license. A copy of the license can be found in the file
 #if MI_OSX_ZONE
 #include "prim/osx/alloc-override-zone.c"
 #endif
+
+// Kova: only immediately after ordinary malloc on this thread, before any use.
+// Like _mi_page_malloc_zero, but leave a dirty block alone, including its slack.
+bool kova__mi_fresh_zero(void* p) {
+#if MI_DEBUG || MI_GUARDED || MI_PADDING || MI_TRACK_ENABLED || MI_TSAN
+  (void)p;
+  return false;
+#else
+  if (!_mi_ptr_page(p)->free_is_zero) return false;
+  ((mi_block_t*)p)->next = 0;
+  return true;
+#endif
+}

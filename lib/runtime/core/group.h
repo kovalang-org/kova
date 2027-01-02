@@ -567,8 +567,7 @@ static bool kova_thread_idle(struct kova_thread *t, bool reclaim) {
     return idle;
 }
 
-static void *kova_thread_main(void *thread) {
-    struct kova_thread *me = thread;
+static void kova_thread_loop(struct kova_thread *me) {
     for (;;) {
         me->run(me->job);
         // The next job finds the thread as a new one: each job puts back what it changes
@@ -580,7 +579,11 @@ static void *kova_thread_main(void *thread) {
         if (!kova_thread_idle(me, false)) break;
         kova_baton_take_kept(&me->wake);
     }
-    free(me);
+}
+
+static void *kova_thread_main(void *thread) {
+    kova_thread_loop(thread);
+    free(thread);
     return NULL;
 }
 

@@ -31,21 +31,27 @@ def descriptors(proc):
     return result
 
 
-def parked(proc, listener, count):
-    """Require listener interest and exactly count registrations including eventfd."""
+def parked(proc, listener, count, *, accepting=True):
+    """One epoll, exactly count registrations including the worker's eventfd."""
     fds = descriptors(proc)
-    for fd, target in fds.items():
-        if target != "anon_inode:[eventpoll]":
-            continue
-        try:
-            info = (proc / "fdinfo" / str(fd)).read_text().splitlines()
-        except FileNotFoundError:
-            continue
-        registered = {int(line.split()[1]) for line in info if line.startswith("tfd:")}
-        wakes = {n for n in registered if fds.get(n) == "anon_inode:[eventfd]"}
-        if len(registered) == count and listener in registered and len(wakes) == 1:
-            return {fd, *wakes}
-    return None
+    epolls = [n for n, target in fds.items() if target == "anon_inode:[eventpoll]"]
+    if len(epolls) != 1:
+        return None
+    fd, = epolls
+    try:
+        info = (proc / "fdinfo" / str(fd)).read_text().splitlines()
+    except FileNotFoundError:
+        return None
+    entries = [line.split() for line in info if line.startswith("tfd:")]
+    registered = {int(w[1]): int(w[3], 16) for w in entries}
+    wakes = {n for n in registered if fds.get(n) == "anon_inode:[eventfd]"}
+    if len(entries) != count or len(registered) != count or len(wakes) != 1:
+        return None
+    if listener is not None:
+        # A consumed one-shot can still be listed until close. Wait for rearm.
+        if listener not in registered or (accepting and not registered[listener] & select.POLLIN):
+            return None
+    return {fd, *wakes}
 
 
 def drive(mode, server, log, stack):
@@ -92,15 +98,42 @@ def drive(mode, server, log, stack):
     assert line() == "rejoined"
     after = descriptors(proc)
     assert {n: name for n, name in after.items() if name.startswith("socket:")} == {listener: initial[listener]}
-    if mode != "threaded":
+    # Only the no-C x86-64 release uses one scheduler across task groups.
+    shared = mode != "threaded" and os.uname().machine == "x86_64"
+    if shared:
+        assert parked(proc, listener, 2, accepting=False) == worker_fds, after
+    elif mode != "threaded":
         assert not worker_fds.intersection(after), "epoll worker leaked fds"
     go()
+    for _ in range(32):
+        if mode != "threaded":
+            # Before the first spawn in a fresh narrowed real-I/O group.
+            fresh = until(lambda: parked(proc, listener, 2))
+            if shared:
+                assert fresh == worker_fds
+        with connect() as d:
+            d.sendall(b"D")
+            assert d.recv(1) == b"D" and d.recv(1) == b""
+    assert line() == "closed"
+    final = descriptors(proc)
+    assert not any(name.startswith("socket:") for name in final.values()), final
+    if shared:
+        assert parked(proc, None, 1) == worker_fds, final
+    elif mode != "threaded":
+        assert not fresh.intersection(final), final
     if mode != "threaded":
-        # Before the first spawn in a fresh narrowed real-I/O group.
-        until(lambda: parked(proc, listener, 2))
-    d = connect()
-    d.sendall(b"D")
-    assert d.recv(1) == b"D" and d.recv(1) == b""
+        # Outside the group the timed stdin read has its own wake fd.
+        # Nothing else may survive besides stdio and the shared poller.
+        expected = {0, 1, 2}
+        if shared:
+            expected.update(worker_fds)
+
+        def drained():
+            fds = descriptors(proc)
+            return [name for n, name in fds.items() if n not in expected] == ["anon_inode:[eventfd]"]
+
+        until(drained)
+    go()
     return 0
 
 

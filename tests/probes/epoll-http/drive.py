@@ -116,6 +116,14 @@ def drive(server, log, upstream, stack, mode, workers):
                 combined[fd] = combined.get(fd, 0) | mask
         return {fd: mask for fd, mask in combined.items() if fd not in wakes}
 
+    def simultaneous():
+        watches = registrations(proc, watcher)
+        if len(watches) != 1:
+            return False
+        fd, mask = next(iter(watches.items()))
+        return (fd != listener and fd not in wakes and mask & RDHUP and not mask & POLLIN
+                and any(registrations(proc, epoll).get(fd, 0) & POLLIN for epoll in epolls))
+
     keep, wire = connect()
     for _ in range(32):
         keep.sendall(b"GET /ping HTTP/1.1\r\nHost: test\r\n\r\n" * 2)
@@ -128,7 +136,9 @@ def drive(server, log, upstream, stack, mode, workers):
     assert flags & os.O_CLOEXEC
     threads = until(lambda: current if len(current := tids()) == workers + aux_threads + 1
                     and threads < current else None)
-    assert not registrations(proc, watcher)
+    # A reused connection keeps its disconnect watch between handlers.
+    # It must be the very socket parked for the next request, not the listener.
+    until(simultaneous)
     request(keep, b"/timer")
     response(wire, b"202 Accepted", b"timer\n")
 
@@ -153,11 +163,6 @@ def drive(server, log, upstream, stack, mode, workers):
                  b"Content-Length: 5\r\n\r\n")
     assert wire.read(len(b"HTTP/1.1 100 Continue\r\n\r\n")) == b"HTTP/1.1 100 Continue\r\n\r\n"
     # Real ordinary body-read and non-reading watcher interests on the same fd.
-    def simultaneous():
-        watches = registrations(proc, watcher)
-        return any(fd not in wakes and mask & POLLIN and watches.get(fd, 0) & RDHUP
-                   for epoll in epolls for fd, mask in registrations(proc, epoll).items())
-
     until(simultaneous)
     body.sendall(b"abcde")
     response(wire, b"201 Created", b"abcde")

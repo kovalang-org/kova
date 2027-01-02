@@ -62,7 +62,7 @@ if grep -q '^RssAnon:' /proc/self/status; then
     "$scratch/shipped" purge
     "$scratch/debug" purge small
 fi
-for mode in churn remote exit trees; do
+for mode in fresh churn remote exit trees; do
     "$scratch/shipped" "$mode"
     "$scratch/debug" "$mode" small
 done

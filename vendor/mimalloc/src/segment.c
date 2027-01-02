@@ -490,8 +490,17 @@ static void mi_segment_commit_mask(mi_segment_t* segment, bool conservative, uin
   }
   else {
     // commit liberal
+    #if defined(_WIN32)
+    // Kova: grow ahead only on the first fill. The info slices are already committed;
+    // rounding them up could fail after registration. On reuse, leave neighbours alone:
+    // they may have been purged or still be scheduled for purge.
+    const bool grow = (pstart >= segstart && segment->free_is_zero && mi_commit_mask_is_empty(&segment->purge_mask));
+    start = _mi_align_down(pstart, MI_COMMIT_SIZE);
+    end   = _mi_align_up(pstart + size, grow ? MI_MINIMAL_COMMIT_SIZE : MI_COMMIT_SIZE);
+    #else
     start = _mi_align_down(pstart, MI_MINIMAL_COMMIT_SIZE);
     end   = _mi_align_up(pstart + size, MI_MINIMAL_COMMIT_SIZE);
+    #endif
   }
   if (pstart >= segstart && start < segstart) {  // note: the mask is also calculated for an initial commit of the info area
     start = segstart;
@@ -532,8 +541,14 @@ static bool mi_segment_commit(mi_segment_t* segment, uint8_t* p, size_t size) {
     bool is_zero = false;
     mi_commit_mask_t cmask;
     mi_commit_mask_create_intersect(&segment->commit_mask, &mask, &cmask);
+    #if defined(_WIN32)
+    // Kova: count only new bytes, and only if the commit succeeds.
+    const size_t overlap = _mi_commit_mask_committed_size(&cmask, MI_SEGMENT_SIZE);
+    if (!_mi_os_commit_ex(start, full_size, &is_zero, full_size - overlap)) return false;
+    #else
     _mi_stat_decrease(&_mi_stats_main.committed, _mi_commit_mask_committed_size(&cmask, MI_SEGMENT_SIZE)); // adjust for overlap
     if (!_mi_os_commit(start, full_size, &is_zero)) return false;
+    #endif
     mi_commit_mask_set(&segment->commit_mask, &mask);
   }
 
@@ -880,7 +895,11 @@ static mi_page_t* mi_segments_page_find_and_allocate(size_t slice_count, mi_aren
     }
   }
   // could not find a page..
+  #if defined(_WIN32)
+  return (mi_page_t*)&_mi_page_empty;  // Kova: NULL means a span was found but its commit failed
+  #else
   return NULL;
+  #endif
 }
 
 
@@ -923,6 +942,13 @@ static mi_segment_t* mi_segment_os_alloc( size_t required, size_t page_alignment
     mi_commit_mask_create_full(&commit_mask);
   }
   else {
+    #if defined(_WIN32)
+    // Kova: huge segments have no partial commit mask. An arena's eager commit failed.
+    if (required > 0) {
+      _mi_arena_free(segment,segment_size,0,memid);
+      return NULL;
+    }
+    #endif
     // at least commit the info slices
     const size_t commit_needed = _mi_divide_up((*pinfo_slices)*MI_SEGMENT_SLICE_SIZE, MI_COMMIT_SIZE);
     mi_assert_internal(commit_needed>0);
@@ -963,7 +989,9 @@ static mi_segment_t* mi_segment_alloc(size_t required, size_t page_alignment, mi
 
   // Commit eagerly only if not the first N lazy segments (to reduce impact of many threads that allocate just a little)
   const bool eager_delay = (// !_mi_os_has_overcommit() &&             // never delay on overcommit systems
+                            #if !defined(_WIN32)   // Kova: Windows counts a committed segment as used in full, so there the main thread's first waits too
                             _mi_current_thread_count() > 1 &&       // do not delay for the first N threads
+                            #endif
                             tld->peak_count < (size_t)mi_option_get(mi_option_eager_commit_delay));
   const bool eager = !eager_delay && mi_option_is_enabled(mi_option_eager_commit);
   bool commit = eager || (required > 0);
@@ -1670,7 +1698,12 @@ static mi_page_t* mi_segments_page_alloc(mi_heap_t* heap, mi_page_kind_t page_ki
   size_t slices_needed = page_size / MI_SEGMENT_SLICE_SIZE;
   mi_assert_internal(slices_needed * MI_SEGMENT_SLICE_SIZE == page_size);
   mi_page_t* page = mi_segments_page_find_and_allocate(slices_needed, heap->arena_id, tld); //(required <= MI_SMALL_SIZE_MAX ? 0 : slices_needed), tld);
+  #if defined(_WIN32)
+  if (page == NULL) return NULL;  // Kova: do not keep acquiring segments and retrying the same failed span
+  if (page == &_mi_page_empty) {
+  #else
   if (page==NULL) {
+  #endif
     // no free page, allocate a new segment and try again
     if (mi_segment_reclaim_or_alloc(heap, slices_needed, block_size, tld) == NULL) {
       // OOM or reclaimed a good page in the heap

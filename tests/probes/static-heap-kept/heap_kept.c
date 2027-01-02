@@ -26,6 +26,70 @@ static void expect(int ok, const char *what) {
     }
 }
 
+// A true answer must cover the link word too. Check before writing anything,
+// then dirty the entire run, not just the words the free lists overwrite.
+extern _Bool kova__mi_fresh_zero(void *);
+extern void mi_collect(_Bool);
+
+static void *release_batch(void *data) {
+    void **blocks = data;
+    for (unsigned i = 0; i < 16; i++) free(blocks[(i * 5) % 16]);
+    return NULL;
+}
+
+// A new block, zeroed if the heap doesn't say it is, checked and left dirty. Counts the answer.
+static unsigned char *zeroed(size_t n, unsigned *yes, unsigned *no) {
+    unsigned char *p = alloc(n);
+    if (kova__mi_fresh_zero(p)) ++*yes;
+    else {
+        ++*no;
+        memset(p, 0, n);
+    }
+    for (size_t j = 0; j < n; j++) expect(!p[j], "dirty byte after zero fill");
+    memset(p, 0xa5, n);
+    return p;
+}
+
+// Each freed block's page keeps a live one, so the page isn't initialized again: only collecting
+// its freed blocks can take back its answer. 64 KiB, as a larger block has a page to itself. On a
+// thread of its own, whose segment is new.
+static void *held_pages(void *arg) {
+    void *blocks[16];
+    unsigned yes = 0, no = 0;
+    for (unsigned round = 0; round < 4; round++) {
+        for (unsigned i = 0; i < 16; i++)
+            if (!round || i % 4) blocks[i] = zeroed(65536, &yes, &no);
+        for (unsigned i = 0; i < 16; i++)
+            if (i % 4) free(blocks[i]);
+    }
+    for (unsigned i = 0; i < 16; i += 4) free(blocks[i]);
+    expect(scale == 1 ? yes && no : !yes, "unexpected heap zero answers in held pages");
+    return arg;
+}
+
+static void fresh(void) {
+    static const size_t sizes[] = {
+        65536, 65537, 70000, 81920, 98303, 131071, 131072, 131073,
+        196608, 262144, 300000, 524289, 1048576, 2097153, 8388609, 33554433,
+    };
+    void *blocks[16];
+    unsigned yes = 0, no = 0;
+    pthread_t t;
+    expect(!pthread_create(&t, NULL, held_pages, NULL), "spawn");
+    expect(!pthread_join(t, NULL), "join");
+    for (unsigned round = 0; round < 8; round++) {
+        for (unsigned i = 0; i < 16; i++) blocks[i] = zeroed(sizes[(i + round) % 16], &yes, &no);
+        if (round % 2) {
+            expect(!pthread_create(&t, NULL, release_batch, blocks), "spawn");
+            expect(!pthread_join(t, NULL), "join");
+        } else {
+            for (unsigned i = 16; i; i--) free(blocks[i - 1]);
+        }
+        if (round % 3 == 2) mi_collect(1);
+    }
+    expect(scale == 1 ? yes && no : !yes, "unexpected heap zero answers");
+}
+
 static long status_kib(const char *key) {
     FILE *f = fopen("/proc/self/status", "r");
     expect(f != NULL, "open /proc/self/status");
@@ -261,6 +325,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[2], "small")) scale = 8;
     const char *m = mode = argc > 1 ? argv[1] : "";
     if (!strcmp(m, "churn")) churn();
+    else if (!strcmp(m, "fresh")) fresh();
     else if (!strcmp(m, "purge")) purge();
     else if (!strcmp(m, "remote")) remote();
     else if (!strcmp(m, "exit")) thread_exit();

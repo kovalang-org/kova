@@ -176,9 +176,9 @@ static void kova_cpu_stack_free(struct kova_cpu_stack *f) {
 
 static void kova_cpu_main_rest(void *job);
 __attribute__((noreturn)) static void kova_cpu_main_thread(void) {
-    struct kova_thread *me = kova_alloc(sizeof *me, "a cpu task");
-    *me = (struct kova_thread){.run = kova_cpu_main_rest};
-    kova_thread_main(me);
+    // Already on the dispatcher stack: no record to pass to a new thread.
+    struct kova_thread me = {.run = kova_cpu_main_rest};
+    kova_thread_loop(&me);
     for (;;) pause();
 }
 
@@ -495,6 +495,25 @@ static struct kova_io_worker *kova_poll_begin(const char *at) {
     }
     return w;
 }
+
+#ifdef KOVA_CHECKED_HEAP
+// The shared poller outlives every group. Before checking for leaks,
+// release only its empty indexes, never a socket record or a live wait.
+static void kova_poll_release_idle(void) {
+    struct kova_io_worker *w = &kova_poller;
+    kova_word_lock_take(&kova_cpu_current()->lock);
+    if (w->fd_count == 0) {
+        free(w->fds);
+        w->fds = NULL;
+        w->fd_cap = 0;
+    }
+    if (w->timers.len == 0) {
+        free(w->timers.items);
+        w->timers = (struct kova_io_heap){0};
+    }
+    kova_word_lock_drop(&kova_cpu_current()->lock);
+}
+#endif
 
 static void kova_poll_arm(struct kova_io_worker *w, struct kova_io_wait *wait, uint64_t until) {
     if (until != UINT64_MAX) kova_io_heap_add(&w->timers, wait, until);

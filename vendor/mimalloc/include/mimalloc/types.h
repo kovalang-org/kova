@@ -387,7 +387,11 @@ typedef enum mi_segment_kind_e {
 // is still tracked in fine-grained MI_COMMIT_SIZE chunks)
 // ------------------------------------------------------
 
+#if defined(_WIN32)   // Kova: each commit is a system call, and a first segment grows by them
+#define MI_MINIMAL_COMMIT_SIZE      (4*MI_SEGMENT_SLICE_SIZE)              // 256KiB
+#else
 #define MI_MINIMAL_COMMIT_SIZE      (1*MI_SEGMENT_SLICE_SIZE)
+#endif
 #define MI_COMMIT_SIZE              (MI_SEGMENT_SLICE_SIZE)              // 64KiB
 #define MI_COMMIT_MASK_BITS         (MI_SEGMENT_SIZE / MI_COMMIT_SIZE)
 #define MI_COMMIT_MASK_FIELD_BITS    MI_SIZE_BITS

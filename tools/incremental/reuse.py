@@ -1634,6 +1634,9 @@ def callback():
              'src/main.kova': 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${result()}\\n", io)\n}\n'}
     yield Program('callback', files, [Edit('keep the call', replaced(files, ('src/result.kova', '+ 1', '+ 2')), sliced=True, looks=1),
                                       Edit('make the call', replaced(files, (call, 'read, count)', 'read, count) + 1')))], must_build=True)
+    # Even without tests, a callback roots a test image. Don't add a test beside it.
+    empty = {path: text for path, text in files.items() if path not in ('src/main.kova', 'src/result.test.kova')}
+    yield Program('callback without tests', empty, [Edit('unchanged callback', empty)], targets={'test': '.'})
     # A helper in a test file, not just the test itself, cannot supply the ordinary program's callback.
     helper = 'src/pass.test.kova'
     both = files | {helper: files[call].replace('fn call()', 'fn for_test()') + '\ntest "visit" {\n    debug_print(for_test())\n}\n'}

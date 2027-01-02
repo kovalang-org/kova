@@ -46,6 +46,21 @@ __attribute__((weak)) KOVA_FILL_FN void *memset(void *to, int byte, size_t n) {
 }
 #endif
 
+// The static checking link uses this same runtime object without the heap archive.
+#ifdef KOVA_BUNDLED_HEAP
+extern bool kova__mi_fresh_zero(void *) __attribute__((weak));
+#define kova_heap_fresh_zero(p) (kova__mi_fresh_zero && kova__mi_fresh_zero(p))
+#endif
+
+// Only for a new, large ordinary allocation on this thread. Ask before the first write:
+// a reused block needs just n bytes filled, never the rest of its size class.
+KOVA_RT void kova_fill_fresh(void *p, int32_t byte, size_t n) {
+#ifdef kova_heap_fresh_zero
+    if (byte == 0 && !kova_heap_on && kova_heap_fresh_zero(p)) return;
+#endif
+    memset(p, byte, n);
+}
+
 #if defined(KOVA_SYS_STACK_SECTION) || defined(KOVA_SYS_STACK_LABEL) // Where the compiler itself runs.
 // Private to the system-linked compiler, including its C library. Libraries
 // run on pthreads, but still need the sanitizer depth check and worker setup.

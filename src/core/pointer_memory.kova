@@ -14,6 +14,7 @@ enum PointerMemoryKind {
     },
     Fill {
         seed: checked::ExprId,
+        fresh: bool,
         loc: checked::Loc,
     },
     Write {
@@ -233,6 +234,7 @@ fn (w: mut BodyLowering)->pointer_memory_next(
                 first,
                 count,
                 value,
+                kind.fresh,
                 kind.loc,
             )
             return try w->finish_expression(
@@ -335,11 +337,18 @@ fn (w: mut BodyLowering)->try_fill_bytes(
     to: ValueId,
     count: ValueId,
     seed: Repr,
+    fresh: bool,
     at: checked::Loc,
 ) ValueId!LowerFault {
     let lane: ?Lane = scalar_lane(item, w.graph.width)
     if lane == null {
         return w.graph->constant(Lane.Bool, 0)
+    }
+    // Only these scalars use ordinary heap alignment. Existing storage, including a resized run,
+    // must be written even if its page still has pristine free blocks.
+    var fill: u32 = RUNTIME_MEMSET
+    if fresh && w.graph.word_bytes() == 8 && w.graph.sanitizer == Sanitizer.None {
+        fill = RUNTIME_FILL_FRESH
     }
     let raw: ValueId = try w->lane_of(lane, seed)
     let bits: ValueId
@@ -355,7 +364,7 @@ fn (w: mut BodyLowering)->try_fill_bytes(
     )
     let width: u32 = lane.bytes(w.graph.width)
     if width == 1 {
-        w->bulk_bytes(RUNTIME_MEMSET, to, fill_arg, count)
+        w->bulk_bytes(fill, to, fill_arg, count)
         return w.graph->constant(Lane.Bool, 1)
     }
     let bit_lane: Lane = w.graph.lane(bits)
@@ -368,7 +377,7 @@ fn (w: mut BodyLowering)->try_fill_bytes(
     let done: BlockId = w.graph->when(uniform)
     let stride: ValueId = w.graph->integer(u64(width))
     let bytes: ValueId = try w->binary_lanes(b, ast::BinOp.Mul, [count, stride], at)
-    w->bulk_bytes(RUNTIME_MEMSET, to, fill_arg, bytes)
+    w->bulk_bytes(fill, to, fill_arg, bytes)
     w.graph->close(done)
     return uniform
 }
@@ -403,6 +412,15 @@ fn (w: mut BodyLowering)->bulk_bytes(op: u32, to: ValueId, from: ValueId, bytes:
     let done: BlockId = w.graph->block([])
     w.graph->end(Term.Branch{ cond: empty, yes: done, no: work })
     w.graph->begin(work)
+    // Keep the direct memset for small fills. Only the large path needs the heap.
+    if op == RUNTIME_FILL_FRESH {
+        let limit: ValueId = w.graph->integer(65536)
+        let small: ValueId = w.graph->compare(Comparison.Lt, bytes, limit)
+        let large: BlockId = w.graph->when(small)
+        w->runtime_value(null, RUNTIME_MEMSET, [to, from, bytes])
+        w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+        w.graph->begin(large)
+    }
     w->runtime_value(null, op, [to, from, bytes])
     w.graph->close(done)
 }
