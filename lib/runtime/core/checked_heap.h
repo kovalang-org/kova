@@ -523,12 +523,18 @@ static void kova_heap_report_leak(struct kova_diag *d, size_t blocks, size_t byt
 
 // Frees what the table of `fs::Lock`s keeps only for reuse (`core/locks.h`).
 KOVA_SYS void kova_fslocks_release_idle(void);
+#ifdef KOVA_CPU_FIBERS
+static void kova_poll_release_idle(void);
+#endif
 
 // After the test or `main` returns: true when no block is held and nothing wrote to freed
 // memory; else the report is on standard error, a line per site.
 KOVA_RT bool kova_heap_check_end(void) {
     if (!kova_heap_on) return true;
     kova_fslocks_release_idle();
+#ifdef KOVA_CPU_FIBERS
+    kova_poll_release_idle();
+#endif
     kova_heap_lock_take();
     kova_heap_finish_wait();
     bool clean = true;

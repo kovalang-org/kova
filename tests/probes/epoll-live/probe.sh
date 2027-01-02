@@ -7,7 +7,7 @@ set -euo pipefail
 here=$(dirname "$(realpath "$0")")
 mkdir pkg
 cp "$here/main.kova" pkg/epoll_live.kova
-flags=(--release)
+flags=(--release --internal-checked-heap)
 kova=$1
 case $4 in
     threaded) kova=${kova%/*}/kova-threads ;;
