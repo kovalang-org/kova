@@ -10,6 +10,14 @@ struct WideFacts {
     // Exact shift counts and single-bit values let (1 << k) - 1 retain its width.
     small: ?u32 = null,
     power: bool = false,
+    factors: ?Factors = null,
+}
+
+// The two already evaluated words of a product, narrower first.
+struct Factors {
+    small: ValueId,
+    large: ValueId,
+    width: u32,
 }
 
 fn unsigned_facts(n: u32, bits: u32) WideFacts {
@@ -100,4 +108,53 @@ fn (x: WideFacts).binary_facts(op: ast::BinOp, y: WideFacts, bits: u32, signed: 
         _ => {}
     }
     return unsigned_facts(bits, bits)
+}
+
+// A product that spilled into a second word can absorb a further factor into its narrower operand.
+// Only reassociate if the new intermediate fits one word and the final product fits the source
+// type. No operand or check moves; dead code removes the original multiply.
+fn (w: mut BodyLowering)->group_product(
+    words: mut [4][2]ValueId,
+    a: WideFacts,
+    b: WideFacts,
+    home: ValueId,
+    facts: WideFacts,
+) {
+    let x: u32 = a.unsigned_bits
+    let y: u32 = b.unsigned_bits
+    if x + y <= 64 {
+        return
+    }
+    var pair: ?Factors = a.factors
+    var width: u32 = y
+    var other: ValueId = words[0][1]
+    var first: ValueId = words[0][0]
+    if x < y {
+        pair = b.factors
+        width = x
+        first = words[0][1]
+        other = words[0][0]
+    }
+    if width > 64 {
+        return
+    }
+    if math::max(x, y) > 64 {
+        if pair == null || pair.width + width > 64 {
+            return
+        }
+        other = w->arithmetic(WIDE, Arithmetic.Mul, [pair.small, other])
+        width += pair.width
+        first = pair.large
+        let zero: ValueId = w.graph->constant(WIDE, 0)
+        words.* = [4][2]ValueId.filled([zero, zero])
+        words[0] = [first, other]
+    }
+    var result: WideFacts = facts
+    let remaining: u32 = x + y - width
+    if remaining < width {
+        result.factors = Factors{ small: first, large: other, width: remaining }
+    } else {
+        result.factors = Factors{ small: other, large: first, width: width }
+    }
+    w.wide->put(u64(home.index), result)
 }
