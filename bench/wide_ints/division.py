@@ -142,6 +142,13 @@ def faults(kova, work, bits):
         ('a << b', top, bits, 'shift amount'),
         ('a >> b', top, bits - 1, 1),
     ]
+    # Literal divisors: shifts, both reciprocal roundings (including MAX+1),
+    # a bounded product, and the first divisors too large for a word.
+    for d in (1, 7, 10, 31, 2**63, 10**18, BASE - 1, BASE, BASE + 1, top):
+        cases.append((f'a / {d}', top, 0, top // d))
+        cases.append((f'a % {d}', top, 0, top % d))
+    for c in (1, 123, BASE // 10000, BASE // 10000 + 1):
+        cases.append((f'(u{bits}(u64.wrap(a)) * {c}) / 10000', top, 0, (BASE - 1) * c // 10000))
     for high in range(64, bits, 64):
         for op in ('<<', '>>'):
             cases.append((f'a {op} b', top, (1 << high) + 2, 'shift amount'))
@@ -186,6 +193,10 @@ def signed_faults(kova, work, bits):
     cases = [
         ('a / b', low, -1, overflow),
         ('a % b', low, -1, 0),
+        ('a / (-1)', low, 0, overflow),
+        ('a % (-1)', low, 0, 0),
+        ('a / (-7)', low, 0, -low // 7),
+        ('a % 7', low, 0, -(-low % 7)),
         ('-a', low, 0, overflow),
         ('math::abs(a)', low, 0, overflow),
         ('a * b', low, -1, overflow),

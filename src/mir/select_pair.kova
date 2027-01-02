@@ -1,0 +1,165 @@
+//! Division by a word constant after inlining and transporting wide numbers in registers.
+import kova_compiler::core
+
+fn (s: Selector).second_lane(first: ValueId) ?ValueId {
+    if usize(first.index) >= s.lanes_of.len() {
+        return null
+    }
+    let row: u32 = s.lanes_of[usize(first.index)]
+    if row == NO_DEF {
+        return null
+    }
+    return s.later_lanes[usize(row)][1]
+}
+
+fn (s: Selector).word_product(m: mut Func, x: Operand, y: Operand) [2]Operand {
+    let hi: Operand = Selector.word(mut m)
+    let lo: Operand = Selector.word(mut m)
+    s.mul_high(mut m, x.value, y.value, hi.value, false)
+    s.add2(mut m, Op.Mul, x, y, lo, 0)
+    return [lo, hi]
+}
+
+fn (s: Selector).plus_word(m: mut Func, p: [2]Operand, x: Operand, zero: Operand) [2]Operand {
+    let lo: Operand = Selector.word(mut m)
+    let hi: Operand = Selector.word(mut m)
+    let out = Op.Carry{ mem: null, input: NONE, output: lo.value.index, sub: false }
+    let into = Op.Carry{ mem: null, input: lo.value.index, output: NONE, sub: false }
+    s.add2(mut m, out, p[0], x, lo, 0)
+    s.add2(mut m, into, p[1], zero, hi, 0)
+    return [lo, hi]
+}
+
+// The high half of a product with a word constant c is below c (for c > 0). When c*d fits a word
+// the whole dividend is below 2^128/d: even the unshifted reciprocal rounded up has less than 1/d
+// error.
+fn (s: Selector).bounded_product(g: core::Graph, high: ValueId, d: u64) bool {
+    let op: ?core::Op = s.def(g, high)
+    match op {
+        core::Op.Arithmetic => {
+            if op.kind == core::Arithmetic.MulHigh {
+                for arg in op.pair {
+                    let c: ?u64 = s.iconst(g, arg)
+                    if c != null && c <= u64.MAX / d {
+                        return true
+                    }
+                }
+            }
+        }
+        null, _ => {}
+    }
+    return false
+}
+
+// For S = 2^(128+k), round S/d up if the excess e <= 2^k: e*x < S, so the error is less than 1/d.
+// Otherwise round down and multiply x+1: the deficit r = d-e < 2^k, so 0 < S-r*(x+1) < S.
+// Distribute the increment into the two low products to keep even MAX+1 representable.
+fn (s: Selector).scaled_quotient(
+    m: mut Func,
+    g: core::Graph,
+    lo: Operand,
+    hi: Operand,
+    d: u64,
+) [2]Operand {
+    var k: u8 = floor_log2(d)
+    if s.bounded_product(g, hi.value, d) {
+        k = 0
+    }
+    let scale: u64 = 1 << u64(k)
+    let top: Divided = divide_wide(scale, d)
+    let bottom: Divided = divide_wide(top.rest, d)
+    let up: bool = k == 0 || d - bottom.rest <= scale
+    let low: u64 = bottom.quotient +% u64(up)
+    let a: Operand = s.word_imm(mut m, low)
+    let b: Operand = s.word_imm(mut m, top.quotient + u64(low < bottom.quotient))
+    let zero: Operand = s.word_imm(mut m, 0)
+    // Schoolbook in base B = 2^64. Add each cross product separately; (B-1)^2 plus at most two
+    // words fits two words. Keep only the high half of x * (b:a).
+    let carry: Operand
+    var left: [2]Operand = s.word_product(mut m, lo, b)
+    if up {
+        carry = Selector.word(mut m)
+        s.mul_high(mut m, lo.value, a.value, carry.value, false)
+    } else {
+        let first: [2]Operand = s.word_product(mut m, lo, a)
+        carry = s.plus_word(mut m, first, a, zero)[1]
+        left = s.plus_word(mut m, left, b, zero)
+    }
+    left = s.plus_word(mut m, left, carry, zero)
+    let cross: [2]Operand = s.word_product(mut m, hi, a)
+    let right: [2]Operand = s.plus_word(mut m, cross, left[0], zero)
+    let high: [2]Operand = s.word_product(mut m, hi, b)
+    let sum: [2]Operand = s.plus_word(mut m, high, left[1], zero)
+    let upper: [2]Operand = s.plus_word(mut m, sum, right[1], zero)
+    if k == 0 {
+        return upper
+    }
+    let q: [_]Operand = [Selector.word(mut m), Selector.word(mut m)]
+    s.constant_funnel(mut m, upper[0], upper[1], k, Shift.Right, q[0])
+    s.shift_right(mut m, upper[1], k, q[1])
+    return q
+}
+
+fn (s: mut Selector)->constant_pair(
+    m: mut Func,
+    g: core::Graph,
+    ix: core::Index,
+    args: []ValueId,
+    d: u64,
+    result: ValueId,
+    remainder: bool,
+) {
+    let lo: Operand = in_reg(args[0])
+    let hi: Operand = in_reg(args[1])
+    let second: ?ValueId = s.second_lane(result)
+    let dst: Operand = in_reg(result)
+    let narrow: bool = s.is_zero(g, args[1])
+    if (remainder || narrow) && second != null {
+        s.add0(mut m, Op.Imm{ bits: 0 }, in_reg(second))
+    }
+    if is_pow2(d) {
+        let shift: u8 = ctz64(d)
+        if remainder {
+            s.divide_mask(mut m, lo, i64(d - 1), dst)
+        } else {
+            s.constant_funnel(mut m, lo, hi, shift, Shift.Right, dst)
+            if !narrow && second != null {
+                s.shift_right(mut m, hi, shift, in_reg(second))
+            }
+        }
+        return
+    }
+    let word = IntLane{ bits: 64, signed: false }
+    if narrow {
+        s->constant_divide(mut m, g, ix, word, [args[0], args[2]], d, dst, remainder, null)
+        return
+    }
+    if s.rules.isa == Isa.X8664 {
+        // The high quotient gives a remainder below d, so the low digit fits DIV.
+        let q: Operand = Selector.word(mut m)
+        let r: Reciprocal = Reciprocal.of(d, word)
+        s.reciprocal_quotient(mut m, hi, r, false, false, q)
+        if !remainder && second != null {
+            s.add1(mut m, Op.Canonical{ lane: core::WIDE }, q, in_reg(second), 0)
+        }
+        let rest: Operand = Selector.word(mut m)
+        s.remainder_of(mut m, [args[1], args[2]], d, q, rest)
+        var quotient: ValueId = result
+        var rem: ?ValueId = null
+        if remainder {
+            quotient = Selector.temp(mut m, core::WIDE)
+            rem = result
+        }
+        s.select_divide_pair(mut m, [rest.value, args[0], args[2]], quotient, rem)
+        return
+    }
+    let pair: [2]Operand = s.scaled_quotient(mut m, g, lo, hi, d)
+    if remainder {
+        s.remainder_of(mut m, [args[0], args[2]], d, pair[0], dst)
+    } else {
+        s.add1(mut m, Op.Canonical{ lane: core::WIDE }, pair[0], dst, 0)
+        if second != null {
+            s.add1(mut m, Op.Canonical{ lane: core::WIDE }, pair[1], in_reg(second), 0)
+        }
+    }
+}

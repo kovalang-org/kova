@@ -1110,10 +1110,25 @@ fn (s: mut Selector)->select_inst(
             }
             match s.rules.intrinsic(inputs, call.callee) {
                 Intrinsic.DividePair => {
-                    s.select_divide_pair(mut m, p.values(call.args), result)
+                    s.select_divide_pair(mut m, p.values(call.args), result, s.second_lane(result))
                     return
                 }
                 null => {}
+            }
+            if s.o.by_constant && result != NO_RESULT {
+                let d: ?u64 = inputs.word_divisor(g, p, ix, call)
+                if d != null {
+                    s->constant_pair(
+                        mut m,
+                        g,
+                        ix,
+                        p.values(call.args),
+                        d,
+                        result,
+                        call.callee == inputs.remainder128,
+                    )
+                    return
+                }
             }
             let op = Op.Call{ code: Code.Entry{ ordinal: call.callee } }
             var shape: ?core::Shape = null
@@ -2024,10 +2039,8 @@ fn (s: Selector).select_funnel(
     let other: Operand = in_reg(pair[1])
     let k: ?u64 = s.integer_literal(g, amount)
     var kind = Shift.Left
-    var back = Shift.Right
     if right {
         kind = Shift.Right
-        back = Shift.Left
     }
     var plain: bool = s.is_zero(g, pair[1])
     if right && !plain && s.padding_source(g, pair[1]) == pair[0] {
@@ -2045,35 +2058,52 @@ fn (s: Selector).select_funnel(
         return
     }
     let count = u8(k & 63)
-    let main = Op.ShiftImm{ kind: kind, count: count }
-    if plain || count == 0 {
-        s.add1(mut m, main, a, dst, 0)
+    if plain {
+        s.add1(mut m, Op.ShiftImm{ kind: kind, count: count }, a, dst, 0)
+        return
+    }
+    s.constant_funnel(mut m, a, other, count, kind, dst)
+}
+
+fn (s: Selector).constant_funnel(
+    m: mut Func,
+    a: Operand,
+    other: Operand,
+    count: u8,
+    kind: Shift,
+    dst: ?Operand,
+) {
+    let right: bool = kind == Shift.Right
+    if count == 0 {
+        s.add1(mut m, Op.ShiftImm{ kind: kind, count: 0 }, a, dst, 0)
     } else if s.rules.isa == Isa.Arm64 {
         let op = Op.Funnel{ right: right, count: count }
         s.add2(mut m, op, a, other, dst, 0)
     } else {
         // On x86 the two immediate shifts can run in parallel. SHLD imm puts a longer dependency on
         // each word in a chain of shifts.
+        var back = Shift.Right
+        if right {
+            back = Shift.Left
+        }
+        let main = Op.ShiftImm{ kind: kind, count: count }
         let cross = Op.ShiftImm{ kind: back, count: 64 - count }
-        let part: Operand = in_reg(Selector.temp(mut m, core::WIDE))
-        let extra: Operand = in_reg(Selector.temp(mut m, core::WIDE))
+        let part: Operand = Selector.word(mut m)
+        let extra: Operand = Selector.word(mut m)
         s.add1(mut m, cross, other, extra, 0)
         s.add1(mut m, main, a, part, 0)
         s.add2(mut m, Op.Alu{ kind: Alu.BitOr }, extra, part, dst, 0)
     }
 }
 
-fn (s: Selector).select_divide_pair(m: mut Func, args: []ValueId, result: ValueId) {
+fn (s: Selector).select_divide_pair(m: mut Func, args: []ValueId, result: ValueId, rest: ?ValueId) {
     let src: [3]Operand = [
         pinned(x86(X86_RDX), args[0]),
         pinned(x86(X86_RAX), args[1]),
         pinned(x86(X86_RCX), args[2]),
     ]
     s.add(mut m, Op.DividePair, src, pinned(x86(X86_RAX), result), x86(X86_RDX).bit())
-    if usize(result.index) < s.lanes_of.len() && s.lanes_of[usize(result.index)] != NO_DEF {
-        let rest: ?ValueId = s.later_lanes[usize(s.lanes_of[usize(result.index)])][1]
-        if rest != null {
-            s.add0(mut m, Op.CallPart, pinned(x86(X86_RDX), rest))
-        }
+    if rest != null {
+        s.add0(mut m, Op.CallPart, pinned(x86(X86_RDX), rest))
     }
 }
