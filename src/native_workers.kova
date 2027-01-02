@@ -191,7 +191,7 @@ fn (q: mut BodyQueue)->take(order: BodyOrder, links: ReleaseLinks) ?QueuedBody {
 struct Turn {
     body: ?QueuedBody = null,
     over: bool = false,
-    // No other thread builds or will.
+    // Only the caller can build until the next group starts.
     alone: bool = false,
     // A thread to wake.
     wake: ?usize = null,
@@ -232,8 +232,7 @@ struct BodyWork {
     wakes: List<std::Sender<bool>>,
 }
 
-// The demand and store of another thread: the same facts, nothing built. The store holds the first
-// tests of cut bodies.
+// Give a helper the same inputs as the caller, but not its finished jobs.
 fn (d: ReleaseDemand).helper() ReleaseDemand {
     var h = ReleaseDemand.new()
     h.config = d.config
@@ -242,6 +241,10 @@ fn (d: ReleaseDemand).helper() ReleaseDemand {
     h.row_bases = d.row_bases
     h.base = d.base
     h.links = d.links.clone()
+    // The caller may already have taken variants off the shelves while working alone. A new helper
+    // gets their handles along with its copy of the store.
+    h.variants = d.variants.clone()
+    h.guards = d.guards.clone()
     h.cut_guards = d.cut_guards.clone()
     h.accesses.rows = d.accesses.rows.clone()
     h.homes = d.homes.clone()
@@ -262,16 +265,15 @@ fn (d: mut ReleaseDemand)->build_all(
 ) !NativeFault {
     var order: BodyOrder = try d->plan_bodies(plan, mut store)
     let count: usize = order.rows.len()
-    let workers: usize = budget.workers
     var queue = BodyQueue{
-        workers: workers,
+        workers: budget.workers,
         ready: std::MinHeap<u64>.new(),
         keys: keys,
         waits: List<u32>.new(),
         pending: mem::replace(mut d.pending, Map<opt::Code, QueuedBody>.new()),
         built: List<?QueuedBody>.new(),
         end: count,
-        asleep: List<bool>.filled(workers, false),
+        asleep: List<bool>.new(),
         ..
     }
     for row in order.rows {
@@ -285,31 +287,42 @@ fn (d: mut ReleaseDemand)->build_all(
     for _ in 0..<SHELVES {
         shelves->push(std::Mutex<Map<u32, FinishedBody>>.new(Map<u32, FinishedBody>.new()))
     }
-    var wakes = List<std::Sender<bool>>.new()
-    var waiting = List<std::Receiver<bool>>.new()
-    var helpers = List<ReleaseDemand>.new()
-    if workers > 1 {
-        for rank in 0..<workers {
-            let ch = std::Channel<bool>.new(1)
-            wakes->push(own ch.sender)
-            waiting->push(own ch.receiver)
-            if rank != 0 {
-                helpers->push(d.helper())
-            }
-        }
-    }
-    let work = BodyWork{
+    var work = BodyWork{
         order: own order,
         queue: std::Mutex<BodyQueue>.new(own queue),
         shelves: own shelves,
-        wakes: own wakes,
+        wakes: List<std::Sender<bool>>.new(),
     }
-    taskgroup (cpu) {
-        for let other = helpers->pop() {
-            let rank: usize = helpers.len() + 1
-            spawn (own other).help_build(store.clone(), rank, work, waiting[rank], cpu)
+    var waiting = List<std::Receiver<bool>>.new()
+    for {
+        let workers: usize = budget.workers
+        if workers > 1 {
+            for waiting.len() < workers {
+                let ch = std::Channel<bool>.new(1)
+                work.wakes->push(own ch.sender)
+                waiting->push(own ch.receiver)
+            }
         }
-        d->build_ready(mut store, 0, work, waiting.get(0), mut budget, cpu)
+        lock mut work.queue {
+            work.queue.workers = workers
+            work.queue.asleep = List<bool>.filled(workers, false)
+        }
+        taskgroup (cpu) {
+            for rank in 1..<workers {
+                let other: ReleaseDemand = d.helper()
+                spawn (own other).help_build(store.clone(), rank, work, waiting[rank], cpu)
+            }
+            d->build_ready(mut store, 0, work, waiting.get(0), mut budget, cpu)
+        }
+        if !budget->resume() || cpu.cancelled() || cpu.timed_out() {
+            break
+        }
+        // With no jobs in flight, only a ready body can unblock another.
+        lock work.queue {
+            if work.queue.ready.len() == 0 {
+                break
+            }
+        }
     }
     if cpu.cancelled() || cpu.timed_out() {
         return NativeFault.Refused{ row: STARTUP, reason: "release optimisation stopped" }
@@ -357,16 +370,13 @@ fn (d: mut ReleaseDemand)->build_ready(
         var next = Turn{ .. }
         let body: ?BuiltBody = mem::replace(mut done, null)
         // Only the caller samples load. Never hold up the queue reading /proc.
-        if rank == 0 {
-            if budget.workers == 1 {
-                budget->refresh()
-            } else {
-                budget->lower()
-            }
-        }
+        let drain: bool = rank == 0 && !budget->admits(0)
         lock mut work.queue {
             if rank == 0 {
                 work.queue.workers = budget.workers
+                if drain {
+                    work.queue.workers = 0
+                }
             }
             if body != null {
                 work.queue->publish(work.order, own body)
