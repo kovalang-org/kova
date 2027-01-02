@@ -81,6 +81,10 @@ def frozen_inputs(root, inputs, candidate):
     for name in ('os/os.kova', 'testing/testing.kova'):
         source = std / name
         source.write_bytes(source.read_bytes().replace(b'export fn', b'c      fn'))
+    # Every built-in type needs a line in std. Those added to the language since come last, after every span.
+    with (std / 'builtin.kova').open('a') as lines:
+        for name in ('u128', 'i128', 'u256', 'i256'):
+            lines.write(f'\npub builtin {name} implements std::Equality, std::Order, std::Hash\n')
     image = std_image(candidate, std, root / 'std-image', inputs[runner.BOOTSTRAP_ID])
     return inputs | {'KOVA_SELFHOST_STD_SOURCE': str(std), 'KOVA_SELFHOST_STD_PREFIX': str(image)}
 
