@@ -566,12 +566,6 @@ fn (s: mut Selector)->select_int_compare(
     dst: ?Operand,
 ) {
     let sel: Selected = s->int_compare(mut m, g, ty, written)
-    let bit: ?u8 = sel.op.set_bit()
-    if s.fields && dst != null && bit != null {
-        let op = Op.Field{ low: bit, width: 1, up: 0, signed: false }
-        s.add1(mut m, op, sel.uses[0], dst, 0)
-        return
-    }
     s.add(mut m, Op.Compare{ cmp: sel.op }, sel.uses[0..<sel.n], dst, 0)
 }
 
@@ -602,23 +596,23 @@ fn (s: Selector).comparison_of(g: core::Graph, c: IntComparison) IntComparison {
     return IntComparison{ op: negated(inner.op), pair: inner.pair }
 }
 
-// Whether the preceding compare survives allocation and its flags answer `sel` too.
-fn (s: Selector).same_flags(m: Func, sel: Selected, arms: [2]ValueId, ordered: bool) bool {
+// The preceding comparison if it survives allocation and its flags answer `sel` too.
+fn (s: Selector).same_flags(m: Func, sel: Selected, arms: [2]ValueId, ordered: bool) ?Compare {
     if m.insts.len() == 0 {
-        return false
+        return null
     }
     let last: Inst = m.insts[m.insts.len() - 1]
     if last.block != s.block {
-        return false
+        return null
     }
     let c: Compare
     match last.op {
         Op.Compare => c = last.op.cmp
-        _ => return false
+        _ => return null
     }
     let d: ?Operand = last.dst
     if d != null && d.value != arms[0] && d.value != arms[1] {
-        return false
+        return null
     }
     if (
         c.mem != null
@@ -627,29 +621,103 @@ fn (s: Selector).same_flags(m: Func, sel: Selected, arms: [2]ValueId, ordered: b
         || c.bits != sel.op.bits
         || c.bytes != sel.op.bytes
     ) {
-        return false
+        return null
     }
     let uses: []Operand = m.uses(last)
     if uses.len() != sel.n {
-        return false
+        return null
     }
-    if sel.n == 1 {
-        return uses[0].value == sel.uses[0].value
-    }
-    if uses[0].value == sel.uses[0].value && uses[1].value == sel.uses[1].value {
-        return true
+    if uses[0].value == sel.uses[0].value && (sel.n == 1 || uses[1].value == sel.uses[1].value) {
+        return c
     }
     let equality: bool = sel.op.cond == Cond.Equal || sel.op.cond == Cond.NotEqual
-    return (
-        !ordered
+    if (
+        sel.n == 2
+        && !ordered
         && equality
         && uses[0].value == sel.uses[1].value
         && uses[1].value == sel.uses[0].value
-    )
+    ) {
+        return c
+    }
+    return null
 }
 
-// The flags a reader of `cond` tests: those of its sunk compare, written just before itself; null
-// where `cond` is a bool in a register.
+// Selection and the allocation checker must agree on what can stand between flag readers.
+fn (op: Op).preserves_flags(arm: bool) bool {
+    match op {
+        Op.Imm,
+        Op.FloatConst,
+        Op.Address,
+        Op.Lea,
+        Op.LeaDisp,
+        Op.Field,
+        Op.Load,
+        Op.Store,
+        Op.Copy,
+        Op.Canonical => return true
+        Op.Alu, Op.AluImm, Op.AluShifted, Op.Shift, Op.ShiftImm, Op.Mul, Op.MulHigh => return arm
+        _ => return false
+    }
+}
+
+// Walk back through already selected instructions, not Core: even a select can introduce a test.
+// Keep the bool too unless every use reads the flags. A saturated count cannot prove that.
+fn (s: Selector).live_flags(m: mut Func, cond: ValueId) ?Cond {
+    var k: usize = m.insts.len()
+    var count: u8 = 1
+    for k != 0 {
+        k -= 1
+        let i: Inst = m.insts[k]
+        if i.block != s.block {
+            return null
+        }
+        let d: ?Operand = i.dst
+        let on: Cond
+        match i.op {
+            Op.ScalarSelect => {
+                if i.op.select.cond == null || count == u8.MAX {
+                    return null
+                }
+                count += 1
+                continue
+            }
+            Op.Compare => {
+                if d == null || d.value != cond || i.op.cmp.again || i.op.cmp.choices != count - 1 {
+                    return null
+                }
+                var cmp: Compare = i.op.cmp
+                cmp.choices = count
+                m.insts[k].op = Op.Compare{ cmp: cmp }
+                on = cmp.cond
+            }
+            Op.ReadCarry => {
+                if d == null || d.value != cond || m.types[usize(cond.index)] != Lane.Bool {
+                    return null
+                }
+                m.insts[k].op = Op.ReadCarry{ choices: count, input: i.op.input, sub: i.op.sub }
+                if s.rules.isa == Isa.Arm64 && !i.op.sub {
+                    on = Cond.AboveEqual
+                } else {
+                    on = Cond.Below
+                }
+            }
+            _ => {
+                if !i.op.preserves_flags(s.env.deferred_alu_preserves_flags) {
+                    return null
+                }
+                continue
+            }
+        }
+        if count != u8.MAX && count == s.uses[usize(cond.index)] {
+            m.insts[k].dst = null
+        }
+        return on
+    }
+    return null
+}
+
+// Use a live condition or sink its single-use comparison here.
 fn (s: mut Selector)->flags_for(
     m: mut Func,
     g: core::Graph,
@@ -659,13 +727,20 @@ fn (s: mut Selector)->flags_for(
 ) ?Cond {
     let cmp: ?IntComparison = s.sunk_comparison(g, cond)
     if cmp == null {
+        if s.o.matcher {
+            return s.live_flags(mut m, cond)
+        }
         return null
     }
-    let sel: Selected = s->int_compare(mut m, g, g.lane(cmp.pair[0]), cmp)
-    if s.same_flags(m, sel, arms, ordered) {
-        return sel.op.cond
+    var sel: Selected = s->int_compare(mut m, g, g.lane(cmp.pair[0]), cmp)
+    var prior: ?Compare = s.same_flags(m, sel, arms, ordered)
+    if prior != null {
+        prior.choices = 1
+        m.insts[m.insts.len() - 1].op = Op.Compare{ cmp: prior }
+    } else {
+        sel.op.choices = 1
+        s.add(mut m, Op.Compare{ cmp: sel.op }, sel.uses[0..<sel.n], null, 0)
     }
-    s.add(mut m, Op.Compare{ cmp: sel.op }, sel.uses[0..<sel.n], null, 0)
     return sel.op.cond
 }
 
@@ -1576,13 +1651,12 @@ fn (s: mut Selector)->select_arithmetic(
     }
 }
 
-// Adjacent choices share flags only if they consume every use of the comparison. A saturated count
-// cannot establish that, nor can we sink a flag-setting instruction between the readers.
+// Two adjacent choices can also share a floating-point order, including a min or max.
 fn (s: mut Selector)->select_choices(m: mut Func, g: core::Graph, k: usize, end: usize) usize {
     let cond: ValueId = g.inst_rows()[k].result ?? NO_RESULT
     let count: u8 = s.uses[usize(cond.index)]
     let stop: usize = k + 1 + usize(count)
-    if count == u8.MAX || stop > end {
+    if !s.o.scalar_float || count != 2 || stop > end {
         return k
     }
     let rows: []core::Inst = g.inst_rows()[(k + 1)..<stop]
@@ -1604,23 +1678,7 @@ fn (s: mut Selector)->select_choices(m: mut Func, g: core::Graph, k: usize, end:
     if cmp == null {
         return k
     }
-    let ty: Lane = g.lane(cmp.pair[0])
-    if !lane_float(ty) {
-        for i in rows {
-            match g.lane(i.result ?? NO_RESULT) {
-                Lane.Int => {}
-                _ => return k
-            }
-        }
-        var sel: Selected = s->int_compare(mut m, g, ty, cmp)
-        sel.op.choices = count
-        s.add(mut m, Op.Compare{ cmp: sel.op }, sel.uses[0..<sel.n], null, 0)
-        for i in rows {
-            s->select_select(mut m, g, i, in_reg(i.result ?? NO_RESULT), sel.op.cond)
-        }
-        return stop
-    }
-    if !s.o.scalar_float || count != 2 {
+    if !lane_float(g.lane(cmp.pair[0])) {
         return k
     }
     // Arm sets C on unordered, so LO and LS exclude it; signed GT and GE do too. x86 reverses < and
@@ -1716,10 +1774,14 @@ fn (s: mut Selector)->select_select(
     var yes: ValueId = vyes
     var out: Operand = dst ?? in_reg(result)
     if lane_float(ty) && s.rules.isa == Isa.Arm64 && s.o.scalar_float {
-        if paired != null {
+        var on: ?Cond = paired
+        if on == null && s.o.matcher {
+            on = s.live_flags(mut m, cond)
+        }
+        if on != null {
             s.add2(
                 mut m,
-                Op.ScalarSelect{ select: Select{ cond: paired, .. } },
+                Op.ScalarSelect{ select: Select{ cond: on, .. } },
                 in_reg(no),
                 in_reg(yes),
                 out,

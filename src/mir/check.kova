@@ -193,13 +193,10 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
     let env: abi::RegEnv = m.env()
     var flags_block: u32 = NONE
     var choices: u8 = 0
-    var float_choices: u8 = 0
+    var floating = false
     for at in 0..<m.insts.len() {
         let i: Inst = m.insts[at]
         let q: Point = s.points[at]
-        // The compare, arm and select chain allows materializations. Its producer is emitted in
-        // this block; only deferred materializations and allocation edits, both preserving flags,
-        // come between it and the readers.
         let emitted: bool = i.dst == null || q.def != NO_PREG
         if (
             (at == 0 || m.insts[at - 1].block != i.block)
@@ -208,93 +205,88 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
             return AllocationFault.BlockLaidTwice
         }
         let op: Op = i.op
-        match op {
-            Op.Branch => {
-                flags_block = NONE
-                let cmp: ?BranchCompare = op.cmp
-                match cmp {
-                    BranchCompare.Carry => {
-                        if !m.carry_before(x, at, cmp.input, cmp.sub) {
-                            return AllocationFault.MissingCompareFlags
-                        }
+        // A new comparison cannot stand in for the one whose readers are still pending.
+        if choices != 0 && flags_block != i.block.index {
+            return AllocationFault.MissingCompareFlags
+        }
+        if choices != 0 {
+            match op {
+                Op.Compare => {
+                    if !op.cmp.again || floating {
+                        return AllocationFault.MissingCompareFlags
                     }
-                    null, _ => {}
                 }
-            }
-            Op.Carry => {
-                flags_block = NONE
-                if (
-                    !emitted
-                    || !m.carry_after(at, op.output, op.sub)
-                    || (op.input != NONE && !m.carry_before(x, at, op.input, op.sub))
-                ) {
-                    return AllocationFault.MissingCompareFlags
-                }
-            }
-            Op.ReadCarry => {
-                flags_block = NONE
-                if !m.carry_before(x, at, op.input, op.sub) {
-                    return AllocationFault.MissingCompareFlags
-                }
-            }
-            Op.Compare => {
-                if !op.cmp.again {
-                    choices = op.cmp.choices
-                    float_choices = 0
-                    flags_block = NONE
-                    if emitted {
-                        flags_block = i.block.index
+                Op.ScalarSelect => {
+                    if op.select.cond == null {
+                        return AllocationFault.MissingCompareFlags
                     }
-                } else if emitted && (flags_block != i.block.index || float_choices != 0) {
-                    return AllocationFault.MissingCompareFlags
-                }
-            }
-            // A float order without a bool result feeds two adjacent choices. On x86 either choice
-            // may instead be a min or max, or move its arms between register banks.
-            Op.FloatCompare => {
-                flags_block = NONE
-                if i.dst == null {
-                    flags_block = i.block.index
-                    choices = 0
-                    float_choices = 2
-                }
-            }
-            Op.ScalarSelect => {
-                if emitted && op.select.cond != null && flags_block != i.block.index {
-                    return AllocationFault.MissingCompareFlags
-                }
-                if op.select.cond != null && choices > 1 {
                     choices -= 1
-                } else if op.select.cond != null && float_choices == 2 {
-                    float_choices = 1
-                } else {
-                    flags_block = NONE
+                }
+                // Either floating-point choice can be a minimum or maximum on x86.
+                Op.FloatAlu => {
+                    if !floating || (op.kind != FloatOp.Min && op.kind != FloatOp.Max) {
+                        return AllocationFault.MissingCompareFlags
+                    }
+                    choices -= 1
+                }
+                _ => {
+                    if !op.preserves_flags(env.deferred_alu_preserves_flags) {
+                        return AllocationFault.MissingCompareFlags
+                    }
                 }
             }
-            Op.FloatAlu => {
-                if float_choices == 2 && (op.kind == FloatOp.Min || op.kind == FloatOp.Max) {
-                    float_choices = 1
-                } else {
-                    flags_block = NONE
+        } else {
+            flags_block = i.block.index
+            floating = false
+            match op {
+                Op.Branch => {
+                    let cmp: ?BranchCompare = op.cmp
+                    match cmp {
+                        BranchCompare.Carry => {
+                            if !m.carry_before(x, at, cmp.input, cmp.sub) {
+                                return AllocationFault.MissingCompareFlags
+                            }
+                        }
+                        null, _ => {}
+                    }
                 }
-            }
-            Op.Canonical => {
-                if float_choices == 0 {
-                    flags_block = NONE
+                Op.Carry => {
+                    if (
+                        !emitted
+                        || !m.carry_after(at, op.output, op.sub)
+                        || (op.input != NONE && !m.carry_before(x, at, op.input, op.sub))
+                    ) {
+                        return AllocationFault.MissingCompareFlags
+                    }
                 }
-            }
-            Op.Imm, Op.FloatConst, Op.Address, Op.Lea, Op.LeaDisp, Op.Field => {}
-            Op.ShiftImm => {
-                if !env.deferred_alu_preserves_flags {
-                    flags_block = NONE
+                Op.ReadCarry => {
+                    if !m.carry_before(x, at, op.input, op.sub) {
+                        return AllocationFault.MissingCompareFlags
+                    }
+                    choices = op.choices
                 }
-            }
-            Op.AluImm => {
-                if op.kind != Alu.BitXor || !env.deferred_alu_preserves_flags {
-                    flags_block = NONE
+                Op.Compare => {
+                    if op.cmp.again && emitted {
+                        return AllocationFault.MissingCompareFlags
+                    }
+                    choices = op.cmp.choices
                 }
+                Op.FloatCompare => {
+                    if i.dst == null {
+                        floating = true
+                        choices = 2
+                    }
+                }
+                Op.ScalarSelect => {
+                    if emitted && op.select.cond != null {
+                        return AllocationFault.MissingCompareFlags
+                    }
+                }
+                _ => {}
             }
-            _ => flags_block = NONE
+            if choices != 0 && !emitted {
+                return AllocationFault.MissingCompareFlags
+            }
         }
         for j in usize(q.after.start)..<usize(q.after.end()) {
             let e: Edit = s.edits[j]
@@ -317,6 +309,9 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
             }
             written[slot] = SpillWrite{ inst: u32(at), edit: u32(j), entry: false }
         }
+    }
+    if choices != 0 {
+        return AllocationFault.MissingCompareFlags
     }
     var c = Cfg.new()
     c->build(x.input, x.body)

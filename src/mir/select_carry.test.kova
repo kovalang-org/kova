@@ -162,3 +162,71 @@ test "only the same complete difference supplies the order" {
         }
     }
 }
+
+test "choices share a carry across a load but not across a new comparison" {
+    for sub in [false, true] {
+        for clobber in [false, true] {
+            var g = core::Graph.new(NATIVE)
+            g->start([WORD, WORD, Lane.Ptr, Lane.Ptr])
+            let pair: [2]ValueId = [value_at(0), value_at(1)]
+            let bit: ValueId = g->emit(
+                Lane.Bool,
+                core::Op.Carry{ pair: pair, input: null, sub: sub, bit: true },
+            )
+            let first: ValueId = g->emit(
+                WORD,
+                core::Op.Select{ cond: bit, yes: pair[0], no: pair[1] },
+            )
+            let loaded: ValueId = g->emit(WORD, core::Op.Load{ disp: 0, pointer: value_at(2) })
+            if clobber {
+                let other: ValueId = compared(mut g, core::Comparison.Lt, first, loaded)
+                g->effect(core::Op.Store{ disp: 8, pointer: value_at(2), value: other })
+            }
+            let second: ValueId = g->emit(
+                WORD,
+                core::Op.Select{ cond: bit, yes: first, no: loaded },
+            )
+            g->end(core::Term.Ret{ value: second })
+            for isa in TEST_ISAS {
+                let p = core::Payloads.new()
+                var m: Func = select_graph(
+                    g,
+                    p,
+                    [WORD, WORD, Lane.Ptr],
+                    WORD,
+                    isa,
+                    Options{ matcher: true, .. },
+                )
+                var readers: u8 = 0
+                var load: usize = 0
+                for k, row in m.insts {
+                    match row.op {
+                        Op.Load => load = k
+                        Op.ReadCarry => testing::expect((row.dst != null) == clobber)
+                        Op.ScalarSelect => {
+                            if row.op.select.cond != null {
+                                testing::expect(
+                                    (row.op.select.cond == Cond.AboveEqual)
+                                    == (isa == Isa.Arm64 && !sub),
+                                )
+                                readers += 1
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                testing::expect(readers == 2 - u8(clobber))
+                testing::expect(emitted(g, p, m, Mode.Full).len() != 0)
+                m.expect_allocates()
+                if !clobber {
+                    var x = Allocator.new()
+                    x->allocate(m, 0, Mode.Full)
+                    // An unrelated comparison overwrites the carry before its last use.
+                    let cmp = Compare{ cond: Cond.Equal, imm: 0, .. }
+                    m.insts[load].op = Op.Compare{ cmp: cmp }
+                    testing::expect(x.check(m).error == AllocationFault.MissingCompareFlags)
+                }
+            }
+        }
+    }
+}
