@@ -499,7 +499,6 @@ enum LowerFrame {
         left: ?ValueId,
     },
     VectorBinary {
-        lhs: checked::ExprId,
         occurrence: checked::OccId,
         op: ast::BinOp,
         right: checked::ExprId,
@@ -705,6 +704,9 @@ pub struct BodyLowering {
     payloads: Payloads,
     index: Index,
     prototypes: Prototypes = Prototypes{ .. },
+    // Sparse: only wide expression results and immutable bindings carry bounds.
+    wide: Map<u64, WideFacts> = Map<u64, WideFacts>.new(),
+    locals: checked::Run<checked::Local> = checked::Run<checked::Local>{ .. },
     // One home per binding, indexed by binding.
     cells: List<Cell> = List<Cell>.new(),
     frames: work::Work<LowerFrame>,
@@ -931,6 +933,7 @@ fn (w: mut BodyLowering)->lower_prepared(
         // The caller passes the result's home first.
         return Form.ResultHome.unsupported()
     }
+    w.locals = row.locals
     let body = Lowered{
         stmts: row.stmts,
         bindings: template.binding_count,
@@ -1009,6 +1012,8 @@ fn (w: mut BodyLowering)->clear_job() {
 fn (w: mut BodyLowering)->drop_graph() {
     w.verified = null
     w.clears = FlagClears{ .. }
+    w.wide->clear()
+    w.locals = checked::Run<checked::Local>{ .. }
     w.graph->reset()
     w.payloads->reset()
     w.index->reset()
@@ -1518,7 +1523,6 @@ fn (w: mut BodyLowering)->resume(
                 let saved: Id<ValueKey> = try w->vector_operand(m, plan, input.source, v)
                 w.frames->push(
                     LowerFrame.VectorBinary{
-                        lhs: frame.lhs,
                         occurrence: site,
                         op: frame.op,
                         right: frame.right,
@@ -1531,25 +1535,6 @@ fn (w: mut BodyLowering)->resume(
             }
             let result: checked::ValueRow = try value_of(b, body, site)
             let ty = checked::ValueType{ source: result.source, mode: result.mode }
-            if (
-                frame.op == ast::BinOp.Mul
-                && input.source.is_wide_int()
-                && input.source.is_signed_number()
-            ) {
-                let right = checked::OccId{ index: try end_of(b, body, left) }
-                let n: u32 = input.source.wide_words() / 2
-                if (
-                    try w.half_signed(b, body, frame.lhs, left, n)
-                    && try w.half_signed(b, body, frame.right, right, n)
-                ) {
-                    let y: ?ValueId = v.address()
-                    if y == null {
-                        return LowerFault.BadFacts
-                    }
-                    let out: Repr = w->widening_product(input.source, frame.left, y)
-                    return try w->finish_expression(m, body, mut cursor, site, plan, out)
-                }
-            }
             let out: Repr = try w->vector_binary(
                 m,
                 ty,
@@ -2936,14 +2921,7 @@ fn (w: mut BodyLowering)->split_binary(
     loc: checked::Loc,
 ) {
     w.frames->push(
-        LowerFrame.VectorBinary{
-            lhs: lhs,
-            occurrence: at,
-            op: op,
-            right: rhs,
-            loc: loc,
-            left: null,
-        },
+        LowerFrame.VectorBinary{ occurrence: at, op: op, right: rhs, loc: loc, left: null },
     )
     w->evaluate(lhs, false)
 }

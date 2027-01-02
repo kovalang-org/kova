@@ -1,0 +1,103 @@
+//! Significant bits of a whole value before expanding arithmetic into word operations.
+import std::math
+import kova_compiler::ast
+
+// The same bit string has two bounds. A wrapped difference may have no unsigned bound and still be
+// the sign extension of one word. Signed width includes the sign bit.
+struct WideFacts {
+    unsigned_bits: u32,
+    signed_bits: u32,
+    // Exact shift counts and single-bit values let (1 << k) - 1 retain its width.
+    small: ?u32 = null,
+    power: bool = false,
+}
+
+fn unsigned_facts(n: u32, bits: u32) WideFacts {
+    return WideFacts{ unsigned_bits: math::min(n, bits), signed_bits: math::min(n + 1, bits), .. }
+}
+
+fn literal_facts(words: [4]u64, n: u32) WideFacts {
+    let fill: u64 = 0 -% (words[usize(n - 1)] >> 63)
+    var facts = WideFacts{ unsigned_bits: 0, signed_bits: 1, .. }
+    for i in 0..<n {
+        let v: u64 = words[usize(i)]
+        if v != 0 {
+            facts.unsigned_bits = (i + 1) * 64 - u32(math::leading_zeros(v))
+        }
+        if v != fill {
+            facts.signed_bits = (i + 1) * 64 + 1 - u32(math::leading_zeros(v ^ fill))
+        }
+    }
+    if facts.unsigned_bits <= 8 {
+        facts.small = u32(words[0])
+        facts.power = words[0] == 1
+    }
+    return facts
+}
+
+fn (w: BodyLowering).wide_facts(v: ValueId, bits: u32) WideFacts {
+    return w.wide.get(u64(v.index)) ?? unsigned_facts(bits, bits)
+}
+
+// A snapshot may become storage for a mutable local. Keep binding facts separate from facts about
+// the initial expression, even when both use the same address.
+fn binding_key(i: u32) u64 {
+    return (1 << 32) + u64(i)
+}
+
+// Widening a signed value preserves its signed bound; unsigned widening preserves its unsigned
+// bound. In particular, zero extension can destroy a signed bound of a wrapped result.
+fn (x: WideFacts).extended(width: u32, bits: u32, signed: bool) WideFacts {
+    if signed && x.unsigned_bits == width {
+        return WideFacts{ unsigned_bits: bits, signed_bits: x.signed_bits, .. }
+    }
+    return unsigned_facts(x.unsigned_bits, bits)
+}
+
+fn (x: WideFacts).binary_facts(op: ast::BinOp, y: WideFacts, bits: u32, signed: bool) WideFacts {
+    let a: u32 = x.unsigned_bits
+    let b: u32 = y.unsigned_bits
+    let larger: u32 = math::max(a, b)
+    let signed_sum: u32 = math::min(bits, math::max(x.signed_bits, y.signed_bits) + 1)
+    match op {
+        ast::BinOp.BitAnd => return unsigned_facts(math::min(a, b), bits)
+        ast::BinOp.BitOr, ast::BinOp.BitXor => return unsigned_facts(larger, bits)
+        ast::BinOp.Add, ast::BinOp.AddWrap => {
+            var sum: WideFacts = unsigned_facts(larger + 1, bits)
+            sum.signed_bits = signed_sum
+            return sum
+        }
+        ast::BinOp.Sub, ast::BinOp.SubWrap => {
+            if x.power && y.small == 1 {
+                return unsigned_facts(a - 1, bits)
+            }
+            return WideFacts{
+                unsigned_bits: bits,
+                signed_bits: math::min(signed_sum, larger + 1),
+                ..
+            }
+        }
+        ast::BinOp.Mul, ast::BinOp.MulWrap => {
+            var product: WideFacts = unsigned_facts(a + b, bits)
+            product.signed_bits = math::min(product.signed_bits, x.signed_bits + y.signed_bits)
+            return product
+        }
+        ast::BinOp.Shl, ast::BinOp.Shr => {
+            let k: ?u32 = y.small
+            if k != null && k < bits {
+                if op == ast::BinOp.Shl {
+                    var shifted: WideFacts = unsigned_facts(a + k, bits)
+                    shifted.power = x.power && a + k <= bits
+                    return shifted
+                }
+                if !signed || a < bits {
+                    return unsigned_facts(a - math::min(a, k), bits)
+                }
+                let width: u32 = x.signed_bits - math::min(x.signed_bits - 1, k)
+                return WideFacts{ unsigned_bits: bits, signed_bits: width, .. }
+            }
+        }
+        _ => {}
+    }
+    return unsigned_facts(bits, bits)
+}

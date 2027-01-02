@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack
 from pathlib import Path
+import operator
 import random
 import subprocess as sp
 import tempfile
@@ -11,7 +12,37 @@ WORD = 2**64 - 1
 EDGE = (0, 1, 2**63, WORD)
 
 
-def source(bits, signed=False):
+def expression(rng, bits, signed, depth=3):
+    """A Kova expression and its Python evaluator. Reduce at each node, before any right shift."""
+    t = f'{"i" if signed else "u"}{bits}'
+
+    def wrap(x, width=bits, negative=signed):
+        top = (1 << (width - 1)) if negative else 0
+        return (x + top) % (1 << width) - top
+
+    if not depth:
+        i = rng.randrange(3)
+        return ('a', 'b', 'denom')[i], lambda args: wrap(args[i])
+    x, left = expression(rng, bits, signed, depth - 1)
+    op = rng.choice(('extend', 'mask', '<<', '>>', '+%', '-%', '*%', '|', '^'))
+    if op == 'extend':
+        n = rng.choice((32, 64, bits // 2))
+        neg = rng.choice((True, False))
+        small = f'{"i" if neg else "u"}{n}'
+        return f'{t}.wrap({small}.wrap({x}))', lambda args: wrap(wrap(left(args), n, neg))
+    if op in ('mask', '<<', '>>'):
+        n = rng.choice([k for k in (0, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255) if k < bits])
+        if op == 'mask':
+            return f'({x} & (({t}(1) << {n}) -% 1))', lambda args: left(args) & ((1 << n) - 1)
+        y, right = (str(n), lambda args: n) if rng.randrange(3) else ('k', lambda args: args[1] % bits)
+    else:
+        y, right = expression(rng, bits, signed, depth - 1)
+    apply = {'<<': operator.lshift, '>>': operator.rshift, '+%': operator.add, '-%': operator.sub,
+             '*%': operator.mul, '|': operator.or_, '^': operator.xor}[op]
+    return f'({x} {op} {y})', lambda args: wrap(apply(left(args), right(args)))
+
+
+def source(bits, signed=False, extra=()):
     t = f'{"i" if signed else "u"}{bits}'
     n = bits // 8
     load = ' | '.join(f'({t}(u64.from_little_endian(raw[i + {j}..<i + {j+8}])) << {8*j})'
@@ -45,6 +76,7 @@ fn remainder<T: std::Integer>(x: T, y: T) T {{var z: T = x; z %= y; return z}}''
                         f'{t}.wrap(u{bits}.checked(a) ?? 77)', 'a % (d | 1)', 'denom',
                         f'{t}({half}.wrap(a)) * {t}({half}.wrap(b))',
                         f'73 * {t}({half}.wrap(b))', 'a * (b & 1)', 'a * 1'])
+    results.extend(extra)
     size = len(results) * n + 80
     writes = '\n'.join(f'put(mut out[0..], i * {size} + {j*n}, {op})' for j, op in enumerate(results))
     return results, f'''import std
@@ -135,9 +167,12 @@ def signed_stream(bits, a, b, denom):
     return (*common, x*y, 73*y, a*(b & 1), a)
 
 
-def check(kova, bits, count, work, signed=False):
+def check(kova, bits, count, work, signed=False, trees=0):
     rng = random.Random(964)
-    ops, code = source(bits, signed)
+    shape = random.Random(965)
+    # A final product makes an incorrect half-width bound observable even on a wrapping tree.
+    probes = [expression(shape, bits, signed) for _ in range(trees)]
+    ops, code = source(bits, signed, (f'{expr} *% 73' for expr, _ in probes))
     oracle = signed_stream if signed else answers
     path = work / f'wide{bits}.kova'
     path.write_text(code)
@@ -160,6 +195,8 @@ def check(kova, bits, count, work, signed=False):
                     raw += x.to_bytes(n, 'little')
                 for x in oracle(bits, *triple):
                     want += (x & mask).to_bytes(n, 'little')
+                for _, evaluate in probes:
+                    want += (evaluate(triple) * 73 & mask).to_bytes(n, 'little')
                 text = b'' if signed else str(triple[0]).encode()
                 want += bytes([len(text)]) + text + bytes(79 - len(text))
             for child in children:
@@ -192,10 +229,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kova')
     parser.add_argument('--pairs', type=int, default=10_000_000)
+    parser.add_argument('--trees', type=int, default=0, help='extra random expression trees per type')
     args = parser.parse_args()
     if args.pairs <= 0 or args.pairs % BATCH:
         parser.error(f"--pairs must be a positive multiple of {BATCH}")
     with tempfile.TemporaryDirectory() as directory:
         for width in (128, 256):
             for signed in (True, False):
-                check(args.kova, width, args.pairs, Path(directory), signed)
+                check(args.kova, width, args.pairs, Path(directory), signed, args.trees)

@@ -5,6 +5,7 @@ import kova_compiler::checked
 
 fn (w: mut BodyLowering)->wide_literal(t: checked::Type, words: [4]u64) Repr {
     let home: ValueId = w.graph->cell(t.wide_words() * 8, 16, t, mode_index(checked::Mode.Value))
+    w.wide->put(u64(home.index), literal_facts(words, t.wide_words()))
     let low: ValueId = w.graph->constant(WIDE, words[0])
     let high: ValueId = w.graph->constant(WIDE, words[1])
     w.graph->write_at(home, 0, low)
@@ -65,7 +66,13 @@ fn (w: mut BodyLowering)->wide_binary(
         }
         return Repr.Lane{ value: borrow }
     }
+    let bits: u32 = n * 64
+    let a_facts: WideFacts = w.wide_facts(x, bits)
+    let b_facts: WideFacts = w.wide_facts(y, bits)
+    let signed: bool = input.is_signed_number()
+    let facts: WideFacts = a_facts.binary_facts(op, b_facts, bits, signed)
     let home: ValueId = w.graph->cell(n * 8, 16, input, mode_index(checked::Mode.Value))
+    w.wide->put(u64(home.index), facts)
     let kind: ?Arithmetic = arithmetic(op)
     if op == ast::BinOp.Shl || op == ast::BinOp.Shr {
         try w->wide_shift(b, op, input, home, x, y, loc)
@@ -84,10 +91,27 @@ fn (w: mut BodyLowering)->wide_binary(
         return held_object(home, checked::Mode.Value)
     }
     if kind == Arithmetic.Mul {
-        let full: bool = w.graph.checked && op == ast::BinOp.Mul
-        let words: [4][2]ValueId = w->word_pairs(n, x, y, false)
-        let product: [9]ValueId = w->wide_product(n, words, full, full && input.is_signed_number())
-        if full {
+        let wrapping: bool = !w.graph.checked || op == ast::BinOp.MulWrap
+        // An unsigned wrapping product also permits treating both inputs as signed: their bit
+        // strings change by multiples of 2^bits. Checked unsigned overflow is different.
+        let half: bool = (
+            (signed || wrapping)
+            && a_facts.signed_bits <= bits / 2
+            && b_facts.signed_bits <= bits / 2
+            && (a_facts.unsigned_bits == bits || b_facts.unsigned_bits == bits)
+        )
+        let fits: bool = (
+            a_facts.unsigned_bits + b_facts.unsigned_bits <= bits - u32(signed)
+            || (signed && a_facts.signed_bits + b_facts.signed_bits <= bits)
+        )
+        let guard: bool = !wrapping && !fits
+        var count: u32 = n
+        if half {
+            count = n / 2
+        }
+        let words: [4][2]ValueId = w->word_pairs(count, x, y, false)
+        let product: [9]ValueId = w->wide_product(count, words, guard, half || (guard && signed))
+        if guard {
             w->require_zero(b, product[8], loc, "integer overflow")
         }
         for i in 0..<n {
@@ -100,7 +124,13 @@ fn (w: mut BodyLowering)->wide_binary(
     }
     let words: [4][2]ValueId = w->word_pairs(n, x, y, false)
     let sub: bool = kind == Arithmetic.Sub
-    let checked_op: bool = w.graph.checked && (op == ast::BinOp.Add || op == ast::BinOp.Sub)
+    let fits: bool = (
+        (signed && a_facts.signed_bits < bits && b_facts.signed_bits < bits)
+        || (!signed && !sub && a_facts.unsigned_bits < bits && b_facts.unsigned_bits < bits)
+    )
+    let checked_op: bool = (
+        !fits && w.graph.checked && (op == ast::BinOp.Add || op == ast::BinOp.Sub)
+    )
     var carry: ?ValueId = null
     var result = [4]ValueId.filled(x)
     for i in 0..<usize(n) {
@@ -313,6 +343,16 @@ fn (w: mut BodyLowering)->wide_convert(
             }
         }
     }
+    if op != null && to.is_wide_int() && from.is_integer() {
+        let width: u32 = from.integer_bits(w.graph.width)
+        if width < n * 64 {
+            var before: WideFacts = unsigned_facts(width, width)
+            if addr != null {
+                before = w.wide_facts(addr, width)
+            }
+            w.wide->put(u64(home.index), before.extended(width, n * 64, from.is_signed_number()))
+        }
+    }
     var bytes: u32 = n * 8
     if to.is_wide_int() {
         for i in 0..<n {
@@ -474,53 +514,6 @@ fn (w: mut BodyLowering)->fail_if(
     w.graph->begin(success)
 }
 
-// A product of two signed half-width values always fits, even MIN * MIN.
-fn (w: BodyLowering).half_signed(
-    b: checked::Bodies,
-    body: Lowered,
-    expr: checked::ExprId,
-    at: checked::OccId,
-    n: u32,
-) bool!LowerFault {
-    let node: checked::Expr = b.expr(expr)
-    match node.kind {
-        checked::ExprKind.WideInt => {
-            let parts: [4]u64 = b.integer_words(node.kind.words)
-            let fill: u64 = 0 -% (parts[usize(n - 1)] >> 63)
-            for i in n..<(2 * n) {
-                if parts[usize(i)] != fill {
-                    return false
-                }
-            }
-            return true
-        }
-        checked::ExprKind.Convert, checked::ExprKind.WrapConvert => {
-            let src: checked::ValueRow = try value_of(
-                b,
-                body,
-                checked::OccId{ index: at.index + 1 },
-            )
-            let t: checked::Type = src.source
-            return (
-                t.is_integer()
-                && t.integer_bits(w.graph.width) + u32(!t.is_signed_number()) <= n * 64
-            )
-        }
-        _ => return false
-    }
-}
-
-fn (w: mut BodyLowering)->widening_product(t: checked::Type, x: ValueId, y: ValueId) Repr {
-    let n: u32 = t.wide_words()
-    let words: [4][2]ValueId = w->word_pairs(n / 2, x, y, false)
-    let product: [9]ValueId = w->wide_product(n / 2, words, false, true)
-    let home: ValueId = w.graph->cell(n * 8, 16, t, mode_index(checked::Mode.Value))
-    for i in 0..<n {
-        w.graph->write_at(home, i * 8, product[usize(i)])
-    }
-    return held_object(home, checked::Mode.Value)
-}
-
 // Words 0..<(2*n) hold an exact signed product; slot 8 flags checked overflow. An unsigned product
 // needs just the low n columns and, if checked, one overflow word per row. Any omitted product
 // overflows by itself if both factors are nonzero. A checked signed product needs all columns: its
@@ -546,7 +539,11 @@ fn (w: mut BodyLowering)->wide_product(
         for j in 0..<width {
             let pair: [2]ValueId = [words[i][0], words[j][1]]
             if j + 1 < count {
-                high[j + 1] = w->arithmetic(WIDE, Arithmetic.MulHigh, pair)
+                var kind = Arithmetic.MulHigh
+                if signed && i + 1 == width && j + 1 == width {
+                    kind = Arithmetic.MulHighSigned
+                }
+                high[j + 1] = w->arithmetic(WIDE, kind, pair)
             }
             low[j] = w->arithmetic(WIDE, Arithmetic.Mul, pair)
         }
@@ -586,14 +583,15 @@ fn (w: mut BodyLowering)->wide_product(
             }
         }
     }
-    if signed {
+    // A single word per input only occurs for an exact widening: no overflow test there.
+    if signed && n > 1 {
         // With R = 2^(64n), (x - sx*R)(y - sy*R) differs from xy in the upper half by -sx*y - sy*x
-        // modulo R. The exact product fits in two halves.
+        // modulo R. The signed high product already accounts for both top-word corrections.
         let start = usize(n)
         for j in 0..<2 {
             let mask: ValueId = w->sign_fill(words[start - 1][j], 1 << 63)
             var correction = [4]ValueId.filled(zero)
-            for i in 0..<start {
+            for i in 0..<(start - 1) {
                 correction[i] = w->arithmetic(WIDE, Arithmetic.BitAnd, [words[i][1 - j], mask])
             }
             var borrow: ?ValueId = null
