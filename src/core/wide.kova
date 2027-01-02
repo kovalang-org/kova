@@ -85,36 +85,10 @@ fn (w: mut BodyLowering)->wide_binary(
     }
     if kind == Arithmetic.Mul {
         let full: bool = w.graph.checked && op == ast::BinOp.Mul
-        var words: [4][2]ValueId = w->word_pairs(n, x, y, false)
-        var sign: ?ValueId = null
-        if full && input.is_signed_number() {
-            let a: ValueId = w->magnitude(mut words, usize(n), 0)
-            let z: ValueId = w->magnitude(mut words, usize(n), 1)
-            sign = w->arithmetic(WIDE, Arithmetic.BitXor, [a, z])
-        }
-        var product: [5]ValueId = w->wide_product(n, words, full)
-        if sign != null {
-            // For a negative result the magnitude may reach the sign bit, but no further.
-            let last = usize(n - 1)
-            let top: ValueId = w.graph->constant(WIDE, 1 << 63)
-            let at_limit: ValueId = w.graph->compare(Comparison.Ge, product[last], top)
-            let above: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [product[last], top])
-            let ones: ValueId = w.graph->constant(WIDE, u64.MAX)
-            let positive: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [sign, ones])
-            var extra: ValueId = w->arithmetic(WIDE, Arithmetic.BitOr, [above, positive])
-            for j in 0..<last {
-                extra = w->arithmetic(WIDE, Arithmetic.BitOr, [extra, product[j]])
-            }
-            let zero: ValueId = w.graph->constant(WIDE, 0)
-            let excess: ValueId = w.graph->emit(
-                WIDE,
-                Op.Select{ cond: at_limit, yes: extra, no: zero },
-            )
-            product[usize(n)] = w->arithmetic(WIDE, Arithmetic.BitOr, [product[usize(n)], excess])
-            w->apply_sign(mut product, usize(n), sign)
-        }
+        let words: [4][2]ValueId = w->word_pairs(n, x, y, false)
+        let product: [9]ValueId = w->wide_product(n, words, full, full && input.is_signed_number())
         if full {
-            w->require_zero(b, product[usize(n)], loc, "integer overflow")
+            w->require_zero(b, product[8], loc, "integer overflow")
         }
         for i in 0..<n {
             w.graph->write_at(home, i * 8, product[usize(i)])
@@ -179,6 +153,11 @@ fn (w: mut BodyLowering)->carry(pair: [2]ValueId, input: ?ValueId, sub: bool, bi
 }
 
 fn (w: mut BodyLowering)->sign_fill(word: ValueId, bit: u64) ValueId {
+    if bit == (1 << 63) {
+        let high: ValueId = w->word_shift(word, 63, true)
+        let clear: ValueId = w.graph->constant(WIDE, 0)
+        return w->arithmetic(WIDE, Arithmetic.Sub, [clear, high])
+    }
     let mask: ValueId = w.graph->constant(WIDE, bit)
     let part: ValueId = w->arithmetic(WIDE, Arithmetic.BitAnd, [word, mask])
     let zero: ValueId = w.graph->constant(WIDE, 0)
@@ -189,9 +168,12 @@ fn (w: mut BodyLowering)->sign_fill(word: ValueId, bit: u64) ValueId {
 
 // Conditional two's complement: (x XOR mask) - mask, with mask all zeroes or all ones.
 fn (w: mut BodyLowering)->apply_sign(words: mut [5]ValueId, n: usize, mask: ValueId) {
+    for i in 0..<n {
+        words[i] = w->arithmetic(WIDE, Arithmetic.BitXor, [words[i], mask])
+    }
     var borrow: ?ValueId = null
     for i in 0..<n {
-        let flipped: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [words[i], mask])
+        let flipped: ValueId = words[i]
         words[i] = w->carry([flipped, mask], borrow, true, false)
         if i + 1 < n {
             borrow = w->carry([flipped, mask], borrow, true, true)
@@ -492,16 +474,73 @@ fn (w: mut BodyLowering)->fail_if(
     w.graph->begin(success)
 }
 
-// Only the low n columns contribute to the result. A checked product also keeps one overflow word
-// per row. Any omitted product overflows by itself if both factors are nonzero.
-fn (w: mut BodyLowering)->wide_product(n: u32, words: [4][2]ValueId, full: bool) [5]ValueId {
+// A product of two signed half-width values always fits, even MIN * MIN.
+fn (w: BodyLowering).half_signed(
+    b: checked::Bodies,
+    body: Lowered,
+    expr: checked::ExprId,
+    at: checked::OccId,
+    n: u32,
+) bool!LowerFault {
+    let node: checked::Expr = b.expr(expr)
+    match node.kind {
+        checked::ExprKind.WideInt => {
+            let parts: [4]u64 = b.integer_words(node.kind.words)
+            let fill: u64 = 0 -% (parts[usize(n - 1)] >> 63)
+            for i in n..<(2 * n) {
+                if parts[usize(i)] != fill {
+                    return false
+                }
+            }
+            return true
+        }
+        checked::ExprKind.Convert, checked::ExprKind.WrapConvert => {
+            let src: checked::ValueRow = try value_of(
+                b,
+                body,
+                checked::OccId{ index: at.index + 1 },
+            )
+            let t: checked::Type = src.source
+            return (
+                t.is_integer()
+                && t.integer_bits(w.graph.width) + u32(!t.is_signed_number()) <= n * 64
+            )
+        }
+        _ => return false
+    }
+}
+
+fn (w: mut BodyLowering)->widening_product(t: checked::Type, x: ValueId, y: ValueId) Repr {
+    let n: u32 = t.wide_words()
+    let words: [4][2]ValueId = w->word_pairs(n / 2, x, y, false)
+    let product: [9]ValueId = w->wide_product(n / 2, words, false, true)
+    let home: ValueId = w.graph->cell(n * 8, 16, t, mode_index(checked::Mode.Value))
+    for i in 0..<n {
+        w.graph->write_at(home, i * 8, product[usize(i)])
+    }
+    return held_object(home, checked::Mode.Value)
+}
+
+// Words 0..<(2*n) hold an exact signed product; slot 8 flags checked overflow. An unsigned product
+// needs just the low n columns and, if checked, one overflow word per row. Any omitted product
+// overflows by itself if both factors are nonzero. A checked signed product needs all columns: its
+// sign corrections can cancel high words.
+fn (w: mut BodyLowering)->wide_product(
+    n: u32,
+    words: [4][2]ValueId,
+    check_overflow: bool,
+    signed: bool,
+) [9]ValueId {
     let zero: ValueId = w.graph->constant(WIDE, 0)
-    var out = [5]ValueId.filled(zero)
+    var out = [9]ValueId.filled(zero)
     var overflow: ValueId = zero
     var omitted: ValueId = zero
     for i in 0..<usize(n) {
-        let width: usize = usize(n) - i
-        let count: usize = width + usize(full)
+        var width: usize = usize(n)
+        if !signed {
+            width -= i
+        }
+        let count: usize = width + usize(check_overflow || signed)
         var low = [5]ValueId.filled(zero)
         var high = [5]ValueId.filled(zero)
         for j in 0..<width {
@@ -533,7 +572,7 @@ fn (w: mut BodyLowering)->wide_product(n: u32, words: [4][2]ValueId, full: bool)
                 carry = w->carry(pair, carry, false, true)
             }
         }
-        if full {
+        if check_overflow && !signed {
             overflow = w->arithmetic(WIDE, Arithmetic.BitOr, [overflow, out[usize(n)]])
             out[usize(n)] = zero
             if i != 0 {
@@ -547,7 +586,35 @@ fn (w: mut BodyLowering)->wide_product(n: u32, words: [4][2]ValueId, full: bool)
             }
         }
     }
-    out[usize(n)] = overflow
+    if signed {
+        // With R = 2^(64n), (x - sx*R)(y - sy*R) differs from xy in the upper half by -sx*y - sy*x
+        // modulo R. The exact product fits in two halves.
+        let start = usize(n)
+        for j in 0..<2 {
+            let mask: ValueId = w->sign_fill(words[start - 1][j], 1 << 63)
+            var correction = [4]ValueId.filled(zero)
+            for i in 0..<start {
+                correction[i] = w->arithmetic(WIDE, Arithmetic.BitAnd, [words[i][1 - j], mask])
+            }
+            var borrow: ?ValueId = null
+            for i in 0..<start {
+                let pair: [2]ValueId = [out[start + i], correction[i]]
+                out[start + i] = w->carry(pair, borrow, true, false)
+                if i + 1 < start {
+                    borrow = w->carry(pair, borrow, true, true)
+                }
+            }
+        }
+        if !check_overflow {
+            return out
+        }
+        let fill: ValueId = w->sign_fill(out[start - 1], 1 << 63)
+        for i in start..<(2 * start) {
+            let diff: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [out[i], fill])
+            overflow = w->arithmetic(WIDE, Arithmetic.BitOr, [overflow, diff])
+        }
+    }
+    out[8] = overflow
     return out
 }
 

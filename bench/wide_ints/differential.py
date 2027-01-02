@@ -40,8 +40,11 @@ fn remainder<T: std::Integer>(x: T, y: T) T {{var z: T = x; z %= y; return z}}''
             let text = ""'''
         results[11] = '(a >> 1) - (b >> 1)'
         results[20:22] = ['quotient(a, d)', 'remainder(a, d)']
+        half = f'i{bits // 2}'
         results.extend(['-(a >> 1)', f'{t}.wrap(u{bits}.wrap(a))',
-                        f'{t}.wrap(u{bits}.checked(a) ?? 77)', 'a % (d | 1)', 'denom'])
+                        f'{t}.wrap(u{bits}.checked(a) ?? 77)', 'a % (d | 1)', 'denom',
+                        f'{t}({half}.wrap(a)) * {t}({half}.wrap(b))',
+                        f'73 * {t}({half}.wrap(b))', 'a * (b & 1)', 'a * 1'])
     size = len(results) * n + 80
     writes = '\n'.join(f'put(mut out[0..], i * {size} + {j*n}, {op})' for j, op in enumerate(results))
     return results, f'''import std
@@ -124,10 +127,18 @@ def signed_answers(bits, a, b, denom):
             -(a >> 1), a, a if a >= 0 else 77, r, denom)
 
 
+def signed_stream(bits, a, b, denom):
+    # The portable fixtures hash only the common operations.
+    common = signed_answers(bits, a, b, denom)
+    top = 1 << (bits // 2 - 1)
+    x, y = ((v + top) % (2 * top) - top for v in (a, b))
+    return (*common, x*y, 73*y, a*(b & 1), a)
+
+
 def check(kova, bits, count, work, signed=False):
     rng = random.Random(964)
     ops, code = source(bits, signed)
-    oracle = signed_answers if signed else answers
+    oracle = signed_stream if signed else answers
     path = work / f'wide{bits}.kova'
     path.write_text(code)
     n = bits // 8
