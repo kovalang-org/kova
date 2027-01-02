@@ -32,7 +32,7 @@ for tier in dev release; do
     # The allocator's own TLS access in a library is dynamic, so its .so needs no static TLS
     # space: x86-64's traditional call (c-library-linkers checks every linker takes it),
     # arm64's descriptor.
-    readelf -Wr "$runtime/kova-runtime-$tier-threads-library.o" > runtime.relocs
+    readelf -Wr "$runtime/kova-heap.o" > runtime.relocs
     awk '/^Relocation section/ { heap = /[.]text[.]kova__mi_malloc[^_[:alnum:]]/ }
          heap && /R_X86_64_TLS(LD|GD)|R_AARCH64_TLSDESC_CALL/ { found = 1 }
          END { exit !found }' runtime.relocs
