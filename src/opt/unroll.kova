@@ -320,6 +320,7 @@ struct UnrollLoop {
     pack: ?PackedLoop = null,
     float_map: ?usize = null,
     blocks_head: BlockId = core::ENTRY,
+    rows: core::Run<RowAddress> = core::Run<RowAddress>{ .. },
     // Output IDs.
     main: BlockId = core::ENTRY,
     rest: BlockId = core::ENTRY,
@@ -524,7 +525,9 @@ fn unguarded(op: Op, blocks: []BlockId, ahead: ?Ahead) Op {
 pub struct Unroll {
     pub only_packed: bool = false,
     pub wide_order: bool = false,
+    pub row_bases: bool = false,
     stride: ?Stride = null,
+    rows: List<RowAddress> = List<RowAddress>.new(),
     maps: List<FloatMap> = List<FloatMap>.new(),
     loops: List<UnrollLoop> = List<UnrollLoop>.new(),
     loop_blocks: List<BlockId> = List<BlockId>.new(),
@@ -562,6 +565,7 @@ pub fn (u: mut Unroll)->run(
     out: mut core::Graph,
     unrolled: mut u32,
 ) bool {
+    u.rows->clear()
     u.stride = null
     ix->analyse(g, p)
     u.maps->clear()
@@ -694,6 +698,23 @@ pub fn (u: mut Unroll)->run(
             }
             if l.factor != 1 {
                 bound = unroll_limit(mut w.g, bound, lane, UNROLL_FACTOR)
+            }
+            for k in usize(l.rows.start)..<l.rows.end() {
+                let a: RowAddress = u.rows[k]
+                if a.source == k {
+                    let scale: ValueId = w.g->emit(g.word(), Op.Iconst{ bits: a.width })
+                    u.rows[k].start = u.reach.row_start(
+                        g,
+                        ix,
+                        mut w,
+                        l.reach,
+                        a.base,
+                        a.step,
+                        scale,
+                    )
+                } else {
+                    u.rows[k].start = u.rows[a.source].start
+                }
             }
             u.loops[pre].limit = bound
         }
@@ -1175,15 +1196,69 @@ fn (u: mut Unroll)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, latc
         u->refuse(first)
         return
     }
+    var rows: bool = (
+        u.row_bases
+        && plan.float_map == null
+        && plan.pack == null
+        && plan.reach.steps.count > 1
+        && g.is_word(g.lane(counter))
+    )
     // A receipt is copied with its check and address, so both are inside or neither is.
     for item in g.item_rows() {
+        let guard_here: bool = u.loop_has(l, item.guard)
         let at: ?Def = ix.definition(item.pointer)
-        if at == null || u.loop_has(l, item.guard) != u.loop_has(l, at.block) {
+        if at == null || guard_here != u.loop_has(l, at.block) {
             u->refuse(first)
             return
         }
+        // Leave addresses named by surviving receipts alone.
+        if (
+            rows
+            && guard_here
+            && plan.reach.fixed.count == 0
+            && !proved_guard(plan.proved, u.members[0..], item.guard)
+        ) {
+            rows = false
+        }
+    }
+    if rows {
+        plan.rows = u->find_rows(g, ix, plan)
     }
     u.loops->push(plan)
+}
+
+// Each distinct start stays live alongside the values needed by the tail. Leave the loop alone
+// rather than add a third pointer, which can displace the loop limit.
+fn (u: mut Unroll)->find_rows(g: Graph, ix: Index, l: UnrollLoop) core::Run<RowAddress> {
+    let first: usize = u.rows.len()
+    var starts: u32 = 0
+    for b in u.members {
+        let run: core::Run<Inst> = g.basic(b).insts
+        for row in g.inst_rows()[usize(run.start)..<run.end()] {
+            let address: ?RowAddress = u.reach.row_address(g, ix, l, row)
+            if address == null {
+                continue
+            }
+            var a: RowAddress = address
+            a.source = u.rows.len()
+            for j in first..<u.rows.len() {
+                let prev: RowAddress = u.rows[j]
+                if prev.base == a.base && prev.step == a.step && prev.width == a.width {
+                    a.source = j
+                    break
+                }
+            }
+            if a.source == u.rows.len() {
+                starts += 1
+                if starts > 2 {
+                    u.rows->keep_first(first)
+                    return core::Run<RowAddress>{ .. }
+                }
+            }
+            u.rows->push(a)
+        }
+    }
+    return core::Run<RowAddress>{ start: u32(first), count: u32(u.rows.len() - first) }
 }
 
 // Only group iterations carrying a float when the row plan can also simplify their addresses.
@@ -1274,7 +1349,12 @@ fn (u: mut Unroll)->share_indices(g: Graph, ix: Index, l: UnrollLoop, counter: V
             let op: Op = row.op
             match op {
                 Op.Arithmetic => {
-                    if sum == null || op.kind != Arithmetic.Add || op.overflow_at != null {
+                    if (
+                        sum == null
+                        || u.copies[0].holds(sum)
+                        || op.kind != Arithmetic.Add
+                        || op.overflow_at != null
+                    ) {
                         continue
                     }
                     let guard: ?BlockId = op.checked_at
@@ -1347,12 +1427,22 @@ fn (u: mut Unroll)->write_unrolled(
     // everything else it reads dominates it.
     for k in 0..<usize(l.factor) {
         u.copies[k]->start(g, ix, w)
-        u.reach.bind(l.reach, mut u.copies[k])
+        u.reach.bind(l, mut u.copies[k])
     }
     let head: core::Run<ValueId> = g.basic(l.header).params
     w.g->begin(l.main)
     let main_params: u32 = w.g.basic(l.main).params.start
     let counter = ValueId{ index: main_params + l.counter }
+    for k in 0..<usize(l.factor) {
+        for a in u.rows[usize(l.rows.start)..<l.rows.end()] {
+            let v = usize(a.pointer.index)
+            u.copies[k].held[v] = true
+            u.copies[k].values[v] = a.at(mut w.g, counter, u64(k))
+        }
+    }
+    if l.rows.count != 0 {
+        u->omit_indices(g, p, l)
+    }
     // On this edge i + k < n for k = 0..3, and i + 4 <= n fits the counter's unsigned type. A
     // copied use of the trip test reads that edge's truth.
     let truth_bits: u64
@@ -1467,4 +1557,61 @@ fn short_counter(g: Graph, p: Payloads, ix: Index, header: BlockId, latch: Block
         }
     }
     return false
+}
+
+// The last pass has no simplification after it. Discard word arithmetic used only by the addresses
+// we replaced and the checks we removed. Edge arguments keep their original uses.
+fn (u: mut Unroll)->omit_indices(g: Graph, p: Payloads, l: UnrollLoop) {
+    var read = List<bool>.filled(g.lane_rows().len(), false)
+    var operands = List<ValueId>.new()
+    let blocks: []BlockId = u.loop_blocks[usize(l.blocks.start)..<l.blocks.end()]
+    var pos: usize = blocks.len()
+    for pos != 0 {
+        pos -= 1
+        let b: BlockId = blocks[pos]
+        if !proved_check(l.proved, pos) {
+            operands->clear()
+            p.term_uses(g.term_at(b), mut operands)
+            for v in operands {
+                read[usize(v.index)] = true
+            }
+        }
+        let insts: core::Run<Inst> = g.basic(b).insts
+        var i: usize = insts.end()
+        for i > usize(insts.start) {
+            i -= 1
+            let row: Inst = g.inst_rows()[i]
+            let v: ?ValueId = row.result
+            if v != null && u.copies[0].holds(v) {
+                continue
+            }
+            let op: Op = row.op
+            match op {
+                Op.Arithmetic => {
+                    if (
+                        v != null
+                        && !read[usize(v.index)]
+                        && g.is_word(g.lane(v))
+                        && op.overflow_at == null
+                        && (
+                            op.kind == Arithmetic.Add
+                            || op.kind == Arithmetic.Sub
+                            || op.kind == Arithmetic.Mul
+                        )
+                    ) {
+                        for k in 0..<usize(l.factor) {
+                            u.copies[k].held[usize(v.index)] = true
+                        }
+                        continue
+                    }
+                }
+                _ => {}
+            }
+            operands->clear()
+            p.op_uses(op, mut operands)
+            for arg in operands {
+                read[usize(arg.index)] = true
+            }
+        }
+    }
 }

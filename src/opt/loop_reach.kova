@@ -845,9 +845,10 @@ fn more_or_top(g: mut Graph, lane: Lane, a: ValueId, by: ValueId) ValueId {
 }
 
 // Bind what was written before the loop in a copy of it.
-fn (r: Reach).bind(l: LoopReach, c: mut UnrollCopy) {
+fn (r: Reach).bind(loop: UnrollLoop, c: mut UnrollCopy) {
+    let l: LoopReach = loop.reach
     c.held->clear()
-    if l.fixed.count == 0 {
+    if l.fixed.count == 0 && loop.rows.count == 0 {
         return
     }
     c.held = List<bool>.filled(c.values.len(), false)
@@ -858,4 +859,111 @@ fn (r: Reach).bind(l: LoopReach, c: mut UnrollCopy) {
             c.held[v] = true
         }
     }
+}
+
+// A row's address at counter zero, in wrapping word arithmetic. It need not itself be
+// dereferenceable. The same byte offset is added to every row on every trip.
+fn (r: Reach).row_start(
+    g: Graph,
+    ix: Index,
+    w: mut core::Rewriter,
+    l: LoopReach,
+    pointer: ValueId,
+    at: u32,
+    width: ValueId,
+) ValueId {
+    let base: ValueId = r.before(g, ix, mut w, l, pointer)
+    if at == l.steps.start {
+        return base
+    }
+    let step: ReachStep = r.steps[usize(at)]
+    let index: ValueId
+    if step.add && step.from == l.steps.start {
+        index = r.before(g, ix, mut w, l, step.by)
+    } else {
+        let zero: ValueId = w.g->emit(g.word(), Op.Iconst{ bits: 0 })
+        index = r.first_value(g, ix, mut w, l, at, zero)
+    }
+    let bytes: ValueId = lane_binary(mut w.g, g.word(), Arithmetic.Mul, index, width)
+    return w.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, bytes] })
+}
+
+struct RowAddress {
+    pointer: ValueId,
+    base: ValueId,
+    step: u32,
+    width: u64,
+    offset: u64,
+    source: usize = 0,
+    start: ValueId = ValueId{ index: UNROLL_UNSET },
+}
+
+fn (r: Reach).row_address(g: Graph, ix: Index, l: UnrollLoop, row: Inst) ?RowAddress {
+    let op: Op = row.op
+    let pointer: ?ValueId = row.result
+    if pointer == null {
+        return null
+    }
+    let pair: [2]ValueId
+    match op {
+        Op.PtrAdd => pair = op.pair
+        _ => return null
+    }
+    let base: ValueId = pair[0]
+    if !available_before(ix, base, l.pre) && r.held(base) == null {
+        return null
+    }
+    let first: u32 = l.reach.steps.start
+    for k in (usize(first) + 1)..<l.reach.steps.end() {
+        let v: ?ValueId = r.steps[k].value
+        if v == null {
+            continue
+        }
+        var width: u64 = 1
+        if pair[1] != v {
+            let scale: ?u64 = stride_product(g, ix, pair[1], v)
+            if scale == null {
+                continue
+            }
+            width = scale
+        }
+        var step = u32(k)
+        var offset: u64 = 0
+        for step != first {
+            let s: ReachStep = r.steps[usize(step)]
+            let by: ?u64 = ix.constant(g, s.by)
+            if by == null {
+                return RowAddress{
+                    pointer: pointer,
+                    base: base,
+                    step: step,
+                    width: width,
+                    offset: offset,
+                    ..
+                }
+            }
+            if s.add {
+                offset +%= by
+            } else {
+                offset -%= by
+            }
+            step = s.from
+        }
+    }
+    return null
+}
+
+fn (a: RowAddress).at(g: mut Graph, counter: ValueId, copy: u64) ValueId {
+    let word: Lane = g.word()
+    var index: ValueId = counter
+    let delta: u64 = (a.offset +% copy) & word.mask()
+    if delta != 0 {
+        let by: ValueId = g->emit(word, Op.Iconst{ bits: delta })
+        index = plain_arithmetic(mut g, word, Arithmetic.Add, [counter, by])
+    }
+    if a.width != 1 {
+        let scale: ValueId = g->emit(word, Op.Iconst{ bits: a.width })
+        index = plain_arithmetic(mut g, word, Arithmetic.Mul, [index, scale])
+    }
+    return g->emit(Lane.Ptr, Op.PtrAdd{ pair: [a.start, index] })
 }

@@ -325,32 +325,6 @@ fn (a: FloatMap).covered(r: mut Reach, bound: ValueId) bool {
     return a.destination == null || r->cover_row(a.destination, bound)
 }
 
-// A row's address at counter zero, in wrapping word arithmetic. It need not itself be
-// dereferenceable. The same byte offset is added to every row on every trip.
-fn (r: Reach).row_start(
-    g: Graph,
-    ix: Index,
-    w: mut core::Rewriter,
-    l: LoopReach,
-    address: MapAddress,
-    width: ValueId,
-) ValueId {
-    let base: ValueId = r.before(g, ix, mut w, l, address.base)
-    if address.step == l.steps.start {
-        return base
-    }
-    let step: ReachStep = r.steps[usize(address.step)]
-    let index: ValueId
-    if step.add && step.from == l.steps.start {
-        index = r.before(g, ix, mut w, l, step.by)
-    } else {
-        let zero: ValueId = w.g->emit(g.word(), Op.Iconst{ bits: 0 })
-        index = r.first_value(g, ix, mut w, l, address.step, zero)
-    }
-    let bytes: ValueId = lane_binary(mut w.g, g.word(), Arithmetic.Mul, index, width)
-    return w.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, bytes] })
-}
-
 fn (a: FloatMap).write(
     g: Graph,
     ix: Index,
@@ -385,22 +359,23 @@ fn (a: FloatMap).write(
     let dest: ?MapAddress = a.destination
     var dst: ValueId = first
     if dest != null {
-        dst = r.row_start(g, ix, mut w, l.reach, dest, width)
+        dst = r.row_start(g, ix, mut w, l.reach, dest.base, dest.step, width)
     }
     var values = List<ValueId>.filled(a.nodes.len(), first)
     for k, node in a.nodes {
         let op: MapInput = node.input
         match op {
             MapInput.Read => {
-                if dest == null {
-                    values[k] = r.row_start(g, ix, mut w, l.reach, op.address, width)
-                    continue
-                }
-                if op.address.base == dest.base && op.address.step == dest.step {
+                let row: MapAddress = op.address
+                if dest != null && row.base == dest.base && row.step == dest.step {
                     values[k] = dst
                     continue
                 }
-                let src: ValueId = r.row_start(g, ix, mut w, l.reach, op.address, width)
+                let src: ValueId = r.row_start(g, ix, mut w, l.reach, row.base, row.step, width)
+                if dest == null {
+                    values[k] = src
+                    continue
+                }
                 // Only a write ahead of a read by less than a block can feed a later lane. Zero
                 // distance is an in-place update. Subtract one so it passes too.
                 let d: ValueId = lane_to_bits(mut w.g, dst, Lane.Ptr)
