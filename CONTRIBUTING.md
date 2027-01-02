@@ -1,6 +1,6 @@
 # Contributing
 
-Kova currently only takes issues, not pull requests.
+Issues and pull requests are welcome. For anything big, such as a change to the language or a new std API, open an issue first.
 
 ## A good report
 
