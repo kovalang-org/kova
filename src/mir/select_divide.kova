@@ -250,8 +250,10 @@ fn (s: Selector).signed_power(
     }
 }
 
-fn (s: Selector).constant_divide(
+fn (s: mut Selector)->constant_divide(
     m: mut Func,
+    g: core::Graph,
+    ix: core::Index,
     int: IntLane,
     pair: [2]ValueId,
     d: u64,
@@ -269,6 +271,9 @@ fn (s: Selector).constant_divide(
         s.signed_power(mut m, x, magnitude, negative, dst, remainder)
         return
     }
+    if remainder && s.o.matcher && s->reuse_remainder(mut m, g, ix, pair, d, dst) {
+        return
+    }
     let r: Reciprocal
     if limit != null {
         let narrow: ?Reciprocal = narrow_reciprocal(magnitude, limit | 1)
@@ -284,6 +289,17 @@ fn (s: Selector).constant_divide(
     if !remainder {
         return
     }
+    s.remainder_of(mut m, pair, d, quotient, dst)
+}
+
+fn (s: Selector).remainder_of(
+    m: mut Func,
+    pair: [2]ValueId,
+    d: u64,
+    quotient: Operand,
+    dst: Operand,
+) {
+    let x: Operand = in_reg(pair[0])
     let back: Operand = Selector.word(mut m)
     let imm: ?i32 = s.rules.mul.immediate(i32.checked(i64.wrap(d)))
     if imm != null {
@@ -292,6 +308,58 @@ fn (s: Selector).constant_divide(
         s.add2(mut m, Op.Mul, quotient, in_reg(pair[1]), back, 0)
     }
     s.add2(mut m, Op.Alu{ kind: Alu.Sub }, x, back, dst, 0)
+}
+
+// The dividend fixes the lane. Look back in the graph, not in layout order: cold paths can be
+// selected before the division that dominates them. Leave all checks in place.
+fn (s: mut Selector)->reuse_remainder(
+    m: mut Func,
+    g: core::Graph,
+    ix: core::Index,
+    pair: [2]ValueId,
+    d: u64,
+    dst: Operand,
+) bool {
+    let def: ?core::Def = ix.definition(dst.value)
+    if def == null || !ix.reachable(def.block) {
+        return false
+    }
+    var b: BlockId = def.block
+    var end = usize(s.def_index(dst.value))
+    for _ in 0..<WINDOW {
+        if end == usize(g.basic(b).insts.start) {
+            if b.index == 0 {
+                break
+            }
+            b = ix.parent(b)
+            end = g.basic(b).insts.end()
+            continue
+        }
+        end -= 1
+        let row: core::Inst = g.inst_rows()[end]
+        let op: core::Op = row.op
+        match op {
+            core::Op.Call, core::Op.CallIndirect => break
+            core::Op.Arithmetic => {
+                let v: ?ValueId = row.result
+                if (
+                    v != null
+                    && op.pair[0] == pair[0]
+                    && (op.kind == core::Arithmetic.Div || op.kind == core::Arithmetic.Rem)
+                    && s.canonical_value(g, op.pair[1], g.lane(v)) == i64.wrap(d)
+                ) {
+                    if op.kind == core::Arithmetic.Rem {
+                        s->record_copy(dst.value, v)
+                    } else {
+                        s.remainder_of(mut m, pair, d, in_reg(v), dst)
+                    }
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
 }
 
 // A normal power of two whose reciprocal is also normal. Negate the unbiased exponent, retaining
