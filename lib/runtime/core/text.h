@@ -274,6 +274,24 @@ static KOVA_ABI __attribute__((noinline)) size_t kova_utf8_first_invalid_long(
 }
 #endif
 
+// Whether the `n` bytes at `p`, fewer than 16, are all ASCII. From 4 bytes, two words that may overlap
+// cover them; below, the first, middle and last byte do.
+static inline __attribute__((always_inline)) int kova_ascii_short(const uint8_t *p, size_t n) {
+    if (n >= 8) {
+        uint64_t a, b;
+        memcpy(&a, p, 8);
+        memcpy(&b, p + n - 8, 8);
+        return ((a | b) & 0x8080808080808080u) == 0;
+    }
+    if (n >= 4) {
+        uint32_t a, b;
+        memcpy(&a, p, 4);
+        memcpy(&b, p + n - 4, 4);
+        return ((a | b) & 0x80808080u) == 0;
+    }
+    return n == 0 || (p[0] | p[n / 2] | p[n - 1]) < 0x80;
+}
+
 KOVA_RT size_t kova_os_utf8_first_invalid(const uint8_t *p, size_t n, const char *at) {
     (void)at;
 #ifdef KOVA_UTF8_MUSTTAIL
@@ -281,6 +299,7 @@ KOVA_RT size_t kova_os_utf8_first_invalid(const uint8_t *p, size_t n, const char
     if (__builtin_expect(n >= 16, 0))
         __attribute__((musttail)) return kova_utf8_first_invalid_long(p, n, at);
 #endif
+    if (n < 16 && kova_ascii_short(p, n)) return n;
     return kova_utf8_scalar(p, n);
 }
 
