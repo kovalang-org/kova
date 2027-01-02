@@ -38,6 +38,7 @@ PROGRAMS = {
     'kjq': ('kjq/group', 'kjq/select', 'kjq/regex'),
     'sort': ('sort-main',), 'raytrace': ('raytrace-main',),
     'shortest_paths': tuple(inputs.STANDALONE_PACKAGES['shortest_paths']),
+    'alignment': tuple(inputs.STANDALONE_PACKAGES['alignment']),
     'index_loops': ('index_loops/bfs', 'index_loops/edit'), 'compression': ('compression/dickens',),
 }
 APPS = {  # v0.2.0

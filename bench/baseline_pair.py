@@ -52,6 +52,7 @@ NEEDS = {
     'byte_hash': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`!E` returns and branch-initialized `let`'),
     'num_text': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`String.append`'),
     'shortest_paths': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`std::MinHeap` and wrapping conversions'),
+    'alignment': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`!E` returns and wrapping conversions'),
     'string_keys': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', 'growable `String` and `sort_by`'),
     'output_volume': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', '`BufferedWriter` and formatting options'),
     'ownership_churn': ('f1f1e9f739564a78c92a8fa8ad0eb93b80d244a8', 'growable `String`'),

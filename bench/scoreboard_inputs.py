@@ -81,6 +81,9 @@ STANDALONE_OUTPUTS = {
     **{f'shortest_paths/{mode}': dict(argv=[mode], expected='16582095645835774060 1048288\n', work=1_048_288,
                                      excluded=excluded)
        for mode, excluded in [('hand', {}), ('std', {'c-handwritten': 'C has no standard priority queue'})]},
+    # Global alignment: work counts interior cells, not the initial row and column.
+    'alignment/trace': dict(argv=['trace'], expected='17163275108887095419 159996000\n', work=159_996_000),
+    'alignment/score': dict(argv=['score'], expected='22187 288847000\n', work=288_847_000),
     # The input and result digests precede the kernel time. Work is tokens counted or distinct entries sorted.
     'string_keys/count': dict(kind='timed-checksum', argv=['count'], work=20_000_000,
                               checksum='9719311799121192162 17089258235630426689'),
@@ -159,6 +162,7 @@ HANDWRITTEN = {
     'int_loops': '56b3364f8d3d3bbdda9f9984c9a237cefdeb01195702d3ed6d1d1f335b3c9e83',
     'index_loops': 'b29c54164c052079b665bf5a28b6038490d295da2c37fe30eb0a9946ea4549be',
     'shortest_paths': '16b2077efe57162c08bb6603dd72d94f38f5e768db92a9e77b82f3c3a38b97ea',
+    'alignment': '6ef49aff2c3eeed99f70f7dd6d21474d9fb17ea0f049392a89c214678fe164c3',
     'string_keys': '55cce710ac033f55822289bdadd543f8e29a1a75db2597ae45fcc1bdb57424c5',
     'output_volume': '3614583c88b47be14e1db4d3bf5f33054903eaa5172fd1a474488b06d4eecdc8',
     'ownership_churn': '38ea2e4c85e49ab6fd746ee16ae3667dc5c109a0b3f2083b3ba55db070da9558',
@@ -243,6 +247,7 @@ mark('index_loops/bfs', CGR, 'same', 'u32 adjacency arrays and FIFO')
 mark('shortest_paths/hand', CGR, 'same', 'Dijkstra with a one-based binary heap of u64 keys')
 mark('shortest_paths/std', 'go rust', 'same', 'Dijkstra with a library priority queue of u64 keys')
 mark('shortest_paths/std', 'c-handwritten', 'excluded', 'C has no standard priority queue')
+mark('alignment/trace alignment/score', CGR, 'same', 'global alignment over a flat i32 table or two rows')
 mark('ownership_churn/nested', CGR, 'same', 'copy key and four strings per entry')
 mark('ownership_churn/records', CGR, 'same', 'five layers returning records by value')
 mark('math_fns/blackscholes math_fns/softmax math_fns/trig', CGR, 'same', 'matching f64 formulas and math calls')

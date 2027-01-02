@@ -170,11 +170,11 @@ class ScoreboardTest(unittest.TestCase):
                 self.assertEqual(board.kova_commit(kova), want)
 
     def test_inventory(self):
-        self.assertEqual(len({name for _, name, _ in inputs.packages()}), 30)
+        self.assertEqual(len({name for _, name, _ in inputs.packages()}), 31)
         rows = inputs.select(None, True)
-        self.assertEqual(len(rows), 77)
+        self.assertEqual(len(rows), 79)
         quick = inputs.select(None, False)
-        self.assertEqual(len(quick), 63)
+        self.assertEqual(len(quick), 65)
         self.assertIn('frontend', quick)
         self.assertIn('frontend', core_llvm.ROWS)
         standalone = {'raytrace-main', 'nbody-main', 'spectralnorm-main', 'mandelbrot-main', 'regex_logs-main',
@@ -182,6 +182,7 @@ class ScoreboardTest(unittest.TestCase):
                       *(f'int_loops/{k}' for k in ('sum', 'dot', 'histogram', 'prefix', 'adler')),
                       *(f'index_loops/{k}' for k in ('edit', 'life', 'bfs')),
                       'shortest_paths/hand', 'shortest_paths/std',
+                      'alignment/trace', 'alignment/score',
                       'string_keys/count', 'string_keys/sort',
                       'output_volume/lines', 'output_volume/fasta', 'output_volume/print',
                       'ownership_churn/nested', 'ownership_churn/records',
@@ -521,6 +522,20 @@ class ScoreboardTest(unittest.TestCase):
             inputs.oracle(action, 'native', checked)
         with self.assertRaisesRegex(ValueError, 'phases exceed'):
             inputs.oracle(action, 'native', checked + b'wall_ns lex=1 parse=2 format=3 whole=5\n')
+
+    def test_alignment_checks_score_or_path_and_cells(self):
+        self.assertEqual(inputs.select(['alignment'], False), ['alignment/trace', 'alignment/score'])
+        for mode, checksum, cells in [('trace', 17163275108887095419, 159_996_000), ('score', 22187, 288_847_000)]:
+            key = f'alignment/{mode}'
+            action = inputs.action(None, None, key)
+            self.assertEqual(action['argv'], [mode])
+            self.assertNotIn(key, inputs.KERNELS)
+            output = f'{checksum} {cells}\n'.encode()
+            for lane in ('native', 'c-handwritten', 'go', 'rust'):
+                self.assertEqual(inputs.oracle(action, lane, output), cells)
+            for bad in (f'0 {cells}\n', f'{checksum} 0\n'):
+                with self.assertRaises(ValueError):
+                    inputs.oracle(action, 'native', bad.encode())
 
     def test_shortest_paths_share_an_oracle_and_only_hand_has_c(self):
         keys = ['shortest_paths/hand', 'shortest_paths/std']

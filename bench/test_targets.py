@@ -52,6 +52,8 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual(targets.BUILDS.count('byte_hash'), 1)
         self.assertTrue({'shortest_paths/hand', 'shortest_paths/std'} <= set(targets.ROWS))
         self.assertEqual(targets.BUILDS.count('shortest_paths'), 1)
+        self.assertTrue({'alignment/trace', 'alignment/score'} <= set(targets.ROWS))
+        self.assertEqual(targets.BUILDS.count('alignment'), 1)
         self.assertEqual(set(targets.row_action('shortest_paths/std', None)['excluded']), {'c'})
         self.assertIn('frontend', targets.ROWS)
         self.assertEqual(targets.BUILDS.count('frontend'), 1)
@@ -67,7 +69,7 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual(targets.BUILDS.count('math_fns'), 1)
         self.assertTrue({'startup/hello', 'startup/cli'} <= set(targets.ROWS))
         self.assertTrue({'startup_hello', 'startup_cli'} <= set(targets.BUILDS))
-        self.assertEqual(len(targets.FULL_ROWS), 73)
+        self.assertEqual(len(targets.FULL_ROWS), 75)
 
     def test_row_warms_each_lane_then_rotates_and_repeats_over_spread(self):
         calls, cpu = [], iter([100, 100, 100, 100, 110, 100, 100, 100, 100, 100, 100, 100])
