@@ -2,6 +2,7 @@
 
 import kova_compiler::checked
 import kova_compiler::package
+import kova_compiler::tables
 import kova_compiler::target
 
 // The public header names both products and gives the host its link instructions.
@@ -74,6 +75,7 @@ pub fn library_header(
         out->append("#define ${String.over(m.text(k.name))} ${int_macro(k)}\n")
     }
     var types = HeaderTypes{
+        width: machine.width(),
         seen: List<bool>.filled(usize(info.prefix_types) + m.type_rows().len(), false),
         ..
     }
@@ -84,6 +86,13 @@ pub fn library_header(
         }
     }
     types->function_types(mut out, m, false)
+    // Clang warns about C linkage for any incomplete return type in C++.
+    let fallback = "#if defined(__clang__) && defined(__cplusplus) && (!defined(__SIZEOF_INT128__) || __SIZEOF_INT128__ != 16)"
+    if types.int128 {
+        out->append(
+            "\n${fallback}\n#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Wreturn-type-c-linkage\"\n#endif\n",
+        )
+    }
     for f in m.function_rows() {
         let x: ?checked::Export = f.exported
         if x == null || !x.header {
@@ -92,6 +101,9 @@ pub fn library_header(
         out->append("\n")
         doc_lines(mut out, m, x.doc)
         prototype(mut out, m, f, x)
+    }
+    if types.int128 {
+        out->append("\n${fallback}\n#pragma clang diagnostic pop\n#endif\n")
     }
     out->append("\n#ifdef __cplusplus\n}\n#endif\n\n#endif\n")
     return out
@@ -147,23 +159,28 @@ fn int_macro(k: checked::ExportConst) String {
     return "(-${macro}(${magnitude}))"
 }
 
+// By name: a type's ordinal moves when a built-in type is added.
 fn primitive_c_type(t: checked::Type) String {
-    match t.word() {
-        0 => return "uint8_t"
-        1 => return "uint16_t"
-        2 => return "uint32_t"
-        3 => return "uint64_t"
-        4 => return "size_t"
-        5 => return "int8_t"
-        6 => return "int16_t"
-        7 => return "int32_t"
-        8 => return "int64_t"
-        9 => return "ptrdiff_t"
-        10 => return "float"
-        11 => return "double"
-        12 => return "bool"
-        13 => return "kova_string"
-        42 => return "void"
+    match checked::BUILTIN_NAMES[usize(t.word())] {
+        "u8" => return "uint8_t"
+        "u16" => return "uint16_t"
+        "u32" => return "uint32_t"
+        "u64" => return "uint64_t"
+        "u128" => return "kova_u128"
+        "i128" => return "kova_i128"
+        "u256" => return tables::C_U256
+        "i256" => return tables::C_I256
+        "usize" => return "size_t"
+        "i8" => return "int8_t"
+        "i16" => return "int16_t"
+        "i32" => return "int32_t"
+        "i64" => return "int64_t"
+        "isize" => return "ptrdiff_t"
+        "f32" => return "float"
+        "f64" => return "double"
+        "bool" => return "bool"
+        "string" => return "kova_string"
+        "void" => return "void"
         _ => panic("not a primitive type in a C declaration")
     }
 }
@@ -343,11 +360,88 @@ struct TypeUse {
     kind: checked::ExportKind,
 }
 
+struct HeaderLayout {
+    layout: checked::Layout,
+    needs_pair: bool,
+}
+
 struct HeaderTypes {
+    width: target::Width,
+    layouts: Map<u32, HeaderLayout> = Map<u32, HeaderLayout>.new(),
     seen: List<bool>,
     has_opaque: bool = false,
+    int128: bool = false,
+    int256: bool = false,
     structs: List<StructFrame> = List<StructFrame>.new(),
     uses: List<TypeUse> = List<TypeUse>.new(),
+}
+
+// An array parameter decays to a pointer and an array cannot be returned. Align the member, not
+// just the tag, so nested fields have the same layout as Kova storage.
+fn (h: mut HeaderTypes)->wide_type(out: mut String, t: checked::Type) {
+    if !t.is_wide_int() {
+        return
+    }
+    if t.wide_words() == 2 {
+        if !h.int128 {
+            out->append(r"""
+
+                #ifndef KOVA_INT128_DEFINED
+                #define KOVA_INT128_DEFINED
+                #if defined(__SIZEOF_INT128__) && __SIZEOF_INT128__ == 16
+                typedef unsigned __int128 kova_u128;
+                typedef __int128 kova_i128;
+
+                """)
+            assert_layout(mut out, "__int128", checked::Layout{ size: 16, align: 16 }, "")
+            out->append(r"""
+                #else
+                // Passing these by value requires a C compiler with __int128 support.
+                typedef struct kova_requires___int128 kova_u128;
+                typedef struct kova_requires___int128 kova_i128;
+                #endif
+                #endif
+
+                """)
+            h.int128 = true
+        }
+    } else if !h.int256 {
+        out->append(r"""
+
+            #ifndef KOVA_INT256_DEFINED
+            #define KOVA_INT256_DEFINED
+            // words[0] is the least significant word. kova_i256 uses two's complement.
+            #if defined(__cplusplus)
+            #define KOVA_ALIGN16 alignas(16)
+            #elif defined(_MSC_VER)
+            #define KOVA_ALIGN16 __declspec(align(16))
+            #else
+            #define KOVA_ALIGN16 _Alignas(16)
+            #endif
+            struct kova_u256 { KOVA_ALIGN16 uint64_t words[4]; };
+            struct kova_i256 { KOVA_ALIGN16 uint64_t words[4]; };
+            #undef KOVA_ALIGN16
+            #endif
+
+            """)
+        for name in [tables::C_U256, tables::C_I256] {
+            assert_layout(
+                mut out,
+                name,
+                checked::Layout{ size: 32, align: 16 },
+                " && offsetof(${name}, words) == 0",
+            )
+        }
+        h.int256 = true
+    }
+}
+
+fn assert_layout(out: mut String, name: String, layout: checked::Layout, offsets: String) {
+    let check = "(${name}) == ${layout.align} && sizeof(${name}) == ${layout.size}${offsets}"
+    let message = "\"wrong layout for ${name}\""
+    out->append(
+        "#if defined(__cplusplus)\nstatic_assert(alignof${check}, ${message});\n#else\n_Static_assert(_Alignof${check}, ${message});\n#endif\n",
+    )
 }
 
 // Opaque names first, then definitions, each in signature order. A callback's signature takes the
@@ -360,6 +454,7 @@ fn (h: mut HeaderTypes)->function_types(out: mut String, m: checked::Module, opa
         }
         let body: checked::Body = m.bodies.body(f.body)
         for i, p in m.export_param_run(x.params) {
+            h->wide_type(mut out, p.item)
             h->use_type(mut out, m, m.bodies.local(body, u32(i)).type, p.kind, opaque_)
         }
         if f.ret != null {
@@ -384,6 +479,7 @@ fn (h: mut HeaderTypes)->use_type(
 ) {
     h.uses->push(TypeUse{ type: t, kind: kind })
     for let use = h.uses->pop() {
+        h->wide_type(mut out, use.type)
         match use.kind {
             checked::ExportKind.Handle => {
                 if opaque_ {
@@ -412,7 +508,9 @@ fn (h: mut HeaderTypes)->use_type(
                 }
             }
             checked::ExportKind.Raw => {
-                let cb: ?checked::ExportFn = raw_type(m, use.type).callback
+                let raw: RawType = raw_type(m, use.type)
+                h->wide_type(mut out, raw.base)
+                let cb: ?checked::ExportFn = raw.callback
                 if cb != null {
                     if cb.ret != null {
                         h.uses->push(TypeUse{ type: cb.ret, kind: return_kind(cb.ret_kind) })
@@ -421,6 +519,7 @@ fn (h: mut HeaderTypes)->use_type(
                     let kinds: []checked::ExportParam = m.export_param_run(cb.kinds)
                     for i in 0..<kinds.len() {
                         let k: usize = kinds.len() - i - 1
+                        h->wide_type(mut out, kinds[k].item)
                         h.uses->push(TypeUse{ type: params[k].type, kind: kinds[k].kind })
                     }
                 }
@@ -449,6 +548,7 @@ fn (h: mut HeaderTypes)->define(out: mut String, m: checked::Module, slot: u32) 
         }
         let fields: []checked::Field = m.field_run(row.fields)
         if frame.next < fields.len() {
+            h->wide_type(mut out, fields[frame.next].type)
             let child: ?u32 = fields[frame.next].type.named_index()
             h.structs[at].next += 1
             if child != null && !h.seen[usize(child)] {
@@ -459,10 +559,51 @@ fn (h: mut HeaderTypes)->define(out: mut String, m: checked::Module, slot: u32) 
         }
         h.structs->pop()
         let name: String = type_name(m, t)
-        out->append("\ntypedef struct ${name} {\n")
+        var declaration = "\ntypedef struct ${name} {\n"
+        var needs_pair = false
+        var layout: checked::Layout = tables::EMPTY
+        var offsets = ""
+        let pointer: u64 = h.width.bytes()
         for f in fields {
-            out->append("    ${type_name(m, f.type)} ${String.over(m.text(f.name))};\n")
+            let member = String.over(m.text(f.name))
+            declaration->append("    ${type_name(m, f.type)} ${member};\n")
+            let child: ?u32 = f.type.named_index()
+            let part: ?checked::Layout
+            if child != null {
+                let nested: ?HeaderLayout = h.layouts.get(child)
+                if nested == null {
+                    panic("missing nested struct layout")
+                }
+                needs_pair = needs_pair || nested.needs_pair
+                part = nested.layout
+            } else {
+                needs_pair = (
+                    needs_pair || f.type == checked::TYPE_U128 || f.type == checked::TYPE_I128
+                )
+                part = tables::scalar_layout(
+                    f.type,
+                    checked::Layout{ size: pointer, align: pointer },
+                )
+            }
+            if part == null {
+                panic("missing exported field layout")
+            }
+            layout = tables::then(layout, part)
+            offsets->append(" && offsetof(${name}, ${member}) == ${layout.size - part.size}")
         }
+        if needs_pair {
+            out->append("\n#if defined(__SIZEOF_INT128__) && __SIZEOF_INT128__ == 16\n")
+        }
+        out->append(declaration)
         out->append("} ${name};\n")
+        layout = tables::padded(layout)
+        h.layouts->put(frame.slot, HeaderLayout{ layout: layout, needs_pair: needs_pair })
+        // Only wide numbers (directly or in a member) require 16-byte alignment here.
+        if layout.align == 16 {
+            assert_layout(mut out, name, layout, offsets)
+        }
+        if needs_pair {
+            out->append("#else\ntypedef struct ${name} ${name}; // Requires __int128.\n#endif\n")
+        }
     }
 }

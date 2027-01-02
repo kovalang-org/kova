@@ -409,7 +409,7 @@ fn (s: mut Walk)->parameter_literal(
     }
     let p: String = b.table_type_name(t, src)
     let spelled: String = tables::spelled_in(bounds)
-    for member in checked::INTEGERS {
+    for member in checked::WORD_INTEGERS {
         if tables::numeric_admits(bounds, member) && !value.fits(member, s.width) {
             let floor: String
             if value.negative {
@@ -478,28 +478,58 @@ fn (s: mut Walk)->parameter_shift(
     }
 }
 
-// Whether the divisor is written as literals that come to zero in every type the parameter admits.
-// It is reported then.
-fn (s: mut Walk)->parameter_zero(
-    src: diag::Source,
-    a: ast::Arena,
-    op: ast::BinOp,
-    divisor: ast::ExprRef,
-    bounds: u8,
-    suffix: String,
-) bool {
-    if (op != ast::BinOp.Div && op != ast::BinOp.Rem) || (bounds & tables::INTEGER_BOUND) == 0 {
-        return false
-    }
-    var work = FoldWork.new()
+// Wrapping can give zero in every word-sized type but not in a wider one. Use the same substituted
+// operands as the arithmetic check, even for a runtime dividend.
+fn (c: mut Rules)->zero_in_all(id: checked::ExprId, bounds: u8) bool!tables::BodyError {
+    let t: checked::Type = c.out.expr(id).type
     for member in checked::INTEGERS {
         if !tables::numeric_admits(bounds, member) {
             continue
         }
-        let value: ?Exact = work->literal(a, divisor, Range.of(member, s.width))
-        if value == null || !value.is_zero() {
+        c.rows.fold_bindings->push(RulesFoldBinding{ parent: 0, param: t, member: member })
+        let at = RulesFoldTypes{ body: true, binding: c.rows.fold_bindings.len(), .. }
+        let value: ?RulesFolded = try c->fold_value(false, id, at)
+        if value == null {
             return false
         }
+        match value {
+            RulesFolded.Int => {
+                if !value.value.is_zero() {
+                    return false
+                }
+            }
+            RulesFolded.WideInt => {
+                if value.words != [4]u64.filled(0) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return true
+}
+
+fn (s: mut Walk)->parameter_zero(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    op: ast::BinOp,
+    divisor: ast::ExprRef,
+    rhs: checked::ExprId,
+    suffix: String,
+) bool {
+    if (op != ast::BinOp.Div && op != ast::BinOp.Rem) || s.runtime_number(rhs) {
+        return false
+    }
+    let bounds: u8 = b.types.param_numeric_bound(s.out.expr(rhs).type)
+    if (bounds & tables::INTEGER_BOUND) == 0 {
+        return false
+    }
+    var c: Rules = s->lend(mut b, src)
+    let zero: bool!tables::BodyError = c->zero_in_all(rhs, bounds)
+    s->reclaim(mut b, mut c)
+    if zero.error != null || !zero {
+        return false
     }
     report_zero_divisor(mut s.reports, src, a, op, divisor, "${op.symbol()}${suffix}")
     return true

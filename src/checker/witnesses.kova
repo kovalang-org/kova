@@ -6,6 +6,7 @@
 import std
 import std::mem
 import kova_compiler::cells
+import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::std_assets
@@ -38,6 +39,10 @@ fn (site: DirectSite).key() u64 {
 
 // Only the edges that affect the local witness walk.
 enum WitnessDemand {
+    Division {
+        type: checked::Type,
+        remainder: bool,
+    },
     Hash,
     Call {
         call: WitnessCall,
@@ -164,6 +169,7 @@ pub struct WitnessReplay {
     namespaces: List<String> = List<String>.new(),
     // A reached body hashes a value (std_instances `hash_demands`).
     std_hashes: bool = false,
+    divisions: [4]?u32 = [null, null, null, null],
     methods: tables::MethodIndex,
 }
 
@@ -609,6 +615,11 @@ fn (w: mut WitnessReplay)->visit_demands(
     for k in run.start..<(run.start + run.len) {
         let d: WitnessDemand = w.demands[usize(k)]
         match d {
+            WitnessDemand.Division => {
+                if live {
+                    w->division(types, d.type, d.remainder)
+                }
+            }
             WitnessDemand.Hash => w.std_hashes = w.std_hashes || live
             WitnessDemand.Call => {
                 let value: ?checked::Type = d.value_type
@@ -908,6 +919,12 @@ fn (w: mut WitnessReplay)->visit_instances(
         for k in run.start..<(run.start + run.len) {
             let d: WitnessDemand = w.demands[usize(k)]
             match d {
+                WitnessDemand.Division => {
+                    if f.reached {
+                        let t: checked::Type = copy->concrete(mut types, d.type)
+                        w->division(types, t, d.remainder)
+                    }
+                }
                 WitnessDemand.Hash => w.std_hashes = w.std_hashes || f.reached
                 WitnessDemand.Call => {
                     let value: ?checked::Type = d.value_type
@@ -1587,6 +1604,7 @@ fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, id: checked::StmtId, l
         checked::Stmt.Call => w->call_edges(b, s.call, site)
         checked::Stmt.Assign => {
             let a: checked::Assign = s.assign
+            w->division_edge(a.op, a.type)
             let func: ?u32 = a.func
             if func != null {
                 w->target_edge(b, func, a.type_args, null, 0, site, null)
@@ -1726,7 +1744,10 @@ fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId, l
                 w->demand_target(b, slot, checked::Run<checked::Type>{ .. }, null, 0, null, null)
             }
         }
-        checked::ExprKind.Binary => w->items_edges([k.lhs, k.rhs])
+        checked::ExprKind.Binary => {
+            w->division_edge(k.op, e.type)
+            w->items_edges([k.lhs, k.rhs])
+        }
         checked::ExprKind.Select => w->items_edges([k.mask, k.a, k.b])
         checked::ExprKind.PlaceBound => w->items_edges([k.call, k.then])
         checked::ExprKind.Default => w->items_edges([k.optional, k.alt])
@@ -1834,4 +1855,10 @@ fn (w: mut WitnessReplay)->slice_edges(s: checked::Slicing) {
     w->expr_edge(s.end)
     w->expr_edge(s.start)
     w->expr_edge(s.object)
+}
+
+fn (w: mut WitnessReplay)->division_edge(op: ?ast::BinOp, t: checked::Type) {
+    if needs_division(op, t) {
+        w.demands->push(WitnessDemand.Division{ type: t, remainder: op == ast::BinOp.Rem })
+    }
 }

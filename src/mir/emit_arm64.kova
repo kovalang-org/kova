@@ -881,7 +881,7 @@ fn yes_when_nonzero(cmp: ?BranchCompare) ?bool {
                 _ => return null
             }
         }
-        BranchCompare.Float => return null
+        BranchCompare.Float, BranchCompare.Carry => return null
     }
 }
 
@@ -904,7 +904,7 @@ fn tested_bit(cmp: ?BranchCompare) ?TestedBit {
             }
             return TestedBit{ bit: u8(imm & 63), set: cmp.cmp.cond == Cond.NotEqual }
         }
-        BranchCompare.Float => return null
+        BranchCompare.Float, BranchCompare.Carry => return null
     }
 }
 
@@ -2692,6 +2692,9 @@ fn (w: mut ArmEmitter)->inst(
         }
         Op.Address => w->materialize(op, dst, ty)
         Op.Canonical => extended = w->canonical(op.lane, def, src[0])
+        Op.SeedCarry, Op.Carry, Op.ReadCarry, Op.Funnel, Op.DividePair => {
+            after = w->word_inst(m, x, n, op, ty, lane, dst, src)
+        }
         Op.Alu => {
             let a: abi::ArmReg = general(src[0])
             let c: abi::ArmReg = general(src[1])
@@ -3134,6 +3137,16 @@ fn (w: mut ArmEmitter)->inst(
                         w->compare(cmp.cmp, src)
                         on = try w->cond(cmp.cmp.cond)
                     }
+                    BranchCompare.Carry => {
+                        if !m.carry_before(x, n, cmp.input, cmp.sub) {
+                            panic("broken carry chain")
+                        }
+                        if cmp.sub {
+                            on = abi::ArmCondition.Lo
+                        } else {
+                            on = abi::ArmCondition.Hs
+                        }
+                    }
                     BranchCompare.Float => on = w->float_compare(m, cmp.cmp, src)
                     null => panic("a branch without a compare tests a register against zero")
                 }
@@ -3488,6 +3501,7 @@ fn (w: mut ArmEmitter)->inst(
                     w->compare(op.cmp.cmp, src[2..])
                     on = try w->cond(op.cmp.cmp.cond)
                 }
+                BranchCompare.Carry => panic("a float choice cannot read a carry")
                 BranchCompare.Float => on = w->float_compare(m, op.cmp.cmp, src[2..])
             }
             w.e->float_select(op.width.arm_float(), vdst, vreg(src[1]), vreg(src[0]), on)
@@ -3728,4 +3742,100 @@ fn (w: mut ArmEmitter)->fixed_saves(load: bool) {
             )
         }
     }
+}
+
+// Keep operations on parts of an integer together, outside the ordinary instruction loop.
+fn (w: mut ArmEmitter)->word_inst(
+    m: Func,
+    x: Allocator,
+    n: usize,
+    op: Op,
+    ty: Lane,
+    lane: abi::ArmWidth,
+    dst: abi::ArmReg,
+    src: []u8,
+) bool {
+    match op {
+        Op.SeedCarry => {
+            // AArch64 subtraction uses C = !borrow.
+            if op.sub {
+                w.e->arith(
+                    abi::ArmArith.Subs,
+                    abi::ArmWidth.X,
+                    abi::ARM_ZR,
+                    abi::ARM_ZR,
+                    general(src[0]),
+                    abi::ArmShift.Lsl,
+                    0,
+                )
+            } else {
+                w->compare_imm(general(src[0]), 1)
+            }
+            return false
+        }
+        Op.Carry => {
+            if !m.carry_after(n, op.output, op.sub) {
+                panic("broken carry chain")
+            }
+            let a: abi::ArmReg = general(src[0])
+            let breg: abi::ArmReg = general(src[1])
+            if op.input == NONE {
+                var kind = abi::ArmArith.Adds
+                if op.sub {
+                    kind = abi::ArmArith.Subs
+                }
+                w.e->arith(kind, abi::ArmWidth.X, dst, a, breg, abi::ArmShift.Lsl, 0)
+            } else {
+                if !m.carry_before(x, n, op.input, op.sub) {
+                    panic("broken carry chain")
+                }
+                w.e->carry(op.sub, dst, a, breg)
+            }
+            return false
+        }
+        Op.ReadCarry => {
+            if !m.carry_before(x, n, op.input, op.sub) {
+                panic("broken carry chain")
+            }
+            var cond = abi::ArmCondition.Hs
+            if op.sub {
+                cond = abi::ArmCondition.Lo
+            }
+            if ty == core::WIDE {
+                w.e->set_mask(dst, cond)
+            } else {
+                w.e->set(dst, cond)
+            }
+            return false
+        }
+        Op.Funnel => {
+            let a: abi::ArmReg = general(src[0])
+            let other: abi::ArmReg = general(src[1])
+            let count: ?u8 = op.count
+            if count != null {
+                if op.right || count == 0 {
+                    w.e->extract_pair(lane, dst, other, a, u32(count))
+                } else {
+                    w.e->extract_pair(lane, dst, a, other, 64 - u32(count))
+                }
+            } else {
+                var along = abi::ArmShift.Lsl
+                var back = abi::ArmShift.Lsr
+                if op.right {
+                    along = abi::ArmShift.Lsr
+                    back = abi::ArmShift.Lsl
+                }
+                // The split count 1 + (~amount & 63) shifts all of other out at zero.
+                let by: abi::ArmReg = general(src[2])
+                w.e->shift_imm(lane, back, xr(16), other, 1)
+                w.e->invert_bits(xr(17), by)
+                w.e->shift_reg(lane, back, xr(16), xr(16), xr(17))
+                w.e->shift_reg(lane, along, dst, a, by)
+                w.e->logic(abi::ArmLogic.Or, lane, dst, dst, xr(16))
+            }
+        }
+        Op.DividePair => panic("double-word divide needs x86-64")
+        _ => panic("expected a word operation")
+    }
+    return true
 }

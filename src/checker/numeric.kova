@@ -14,12 +14,7 @@ fn numeric_of(text: String) ?tables::RulesNumeric {
 }
 
 pub fn (_: Rules).admits(s: u8, t: checked::Type) bool {
-    for i, n in tables::RULES_NUMERICS {
-        if (s & (1 << u8(i))) != 0 && !n.numeric_meets(t) {
-            return false
-        }
-    }
-    return t.is_number()
+    return tables::numeric_admits(s, t)
 }
 
 pub fn (c: mut Rules)->set_of(t: checked::Type) u8!tables::BodyError {
@@ -30,7 +25,7 @@ pub fn (c: mut Rules)->set_of(t: checked::Type) u8!tables::BodyError {
     // The installed part of the type table is decoded on first read.
     let row: tables::TypeRow = try c->info_at(i)
     if row.param {
-        return (try c->info_at(i)).numeric
+        return row.numeric
     }
     return 0
 }
@@ -48,6 +43,7 @@ fn hash_fix(s: u8, p: String) String {
 }
 
 fn numeric_constant_grant(name: String) ?RulesConstantGrant {
+    let value: checked::TypeConst
     match name {
         "MIN" => {
             return RulesConstantGrant{
@@ -61,26 +57,12 @@ fn numeric_constant_grant(name: String) ?RulesConstantGrant {
                 value: checked::TypeConst.Max,
             }
         }
-        "INF" => {
-            return RulesConstantGrant{
-                grant: tables::RulesGrantKey.Float,
-                value: checked::TypeConst.Inf,
-            }
-        }
-        "NAN" => {
-            return RulesConstantGrant{
-                grant: tables::RulesGrantKey.Float,
-                value: checked::TypeConst.Nan,
-            }
-        }
-        "EPSILON" => {
-            return RulesConstantGrant{
-                grant: tables::RulesGrantKey.Float,
-                value: checked::TypeConst.Epsilon,
-            }
-        }
+        "INF" => value = checked::TypeConst.Inf
+        "NAN" => value = checked::TypeConst.Nan
+        "EPSILON" => value = checked::TypeConst.Epsilon
         _ => return null
     }
+    return RulesConstantGrant{ grant: tables::RulesGrantKey.Float, value: value }
 }
 
 pub fn (c: mut Rules)->meets_all(s: u8, a: checked::Type) bool!tables::BodyError {
@@ -91,13 +73,7 @@ pub fn (c: mut Rules)->meets_all(s: u8, a: checked::Type) bool!tables::BodyError
     if theirs == 0 {
         return false
     }
-    for k in 0..<(checked::INTEGERS.len() + checked::FLOATS.len()) {
-        let t: checked::Type = checked::Type.of_word(u64(k))
-        if (c.admits(theirs, t)) && !c.admits(s, t) {
-            return false
-        }
-    }
-    return true
+    return tables::numeric_meets(s, a, theirs)
 }
 
 pub fn (c: Rules).numeric_example_type(s: u8) ?checked::Type!tables::BodyError {
@@ -106,16 +82,7 @@ pub fn (c: Rules).numeric_example_type(s: u8) ?checked::Type!tables::BodyError {
             return t
         }
     }
-    for t in checked::INTEGERS {
-        if c.admits(s, t) {
-            return t
-        }
-    }
-    for t in checked::FLOATS {
-        if c.admits(s, t) {
-            return t
-        }
-    }
+    // Each satisfiable intersection admits f64, i64 or u64.
     return null
 }
 
@@ -127,35 +94,7 @@ pub fn (c: mut Rules)->numeric_unmet(
     a_name: String,
     arg_is: String,
 ) RulesNumericUnmet!tables::BodyError {
-    // The first built-in words are the integers followed by the floats.
-    let count: usize = checked::INTEGERS.len() + checked::FLOATS.len()
-    var n: usize = 0
-    for i in 0..<count {
-        if c.admits(s, checked::Type.of_word(u64(i))) {
-            n += 1
-        }
-    }
-    var list: String = ""
-    if n == checked::INTEGERS.len() {
-        list = "an integer type"
-    } else if n > checked::INTEGERS.len() {
-        list = "a number type"
-    } else {
-        var k: usize = 0
-        for i in 0..<count {
-            if c.admits(s, checked::Type.of_word(u64(i))) {
-                k += 1
-                if k != 1 {
-                    if k == n {
-                        list->append(" or ")
-                    } else {
-                        list->append(", ")
-                    }
-                }
-                list->append("`${checked::BUILTIN_NAMES[i]}`")
-            }
-        }
-    }
+    let list: String = numeric_choices(s)
     let example: checked::Type = (try c.numeric_example_type(s)) ?? checked::TYPE_F64
     let name: String = checked::BUILTIN_NAMES[usize(example.word())]
     let now: String = tables::spelled_in(s)
@@ -172,14 +111,7 @@ pub fn (c: mut Rules)->numeric_unmet(
     } else if is_param {
         let theirs: u8 = try c->set_of(a)
         let both: u8 = try c->reduced(theirs | s)
-        var any = false
-        for k in 0..<count {
-            if c.admits(both, checked::Type.of_word(u64(k))) {
-                any = true
-                break
-            }
-        }
-        if !any {
+        if try c.numeric_example_type(both) == null {
             let to: String = tables::spelled_in(theirs)
             fix = "no type meets both `${to}` and `${now}`: call `${of}` where the type is known, in the caller of this function"
         } else {

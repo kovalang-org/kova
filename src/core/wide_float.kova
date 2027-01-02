@@ -1,0 +1,144 @@
+//! Integer conversions through IEEE fields, so neither direction rounds twice or relies on an
+//! out-of-range hardware conversion. A nonzero return word means the result is out of range.
+
+import kova_compiler::checked
+
+struct BinaryFloat {
+    fraction: u64,
+    bias: u64,
+    sign: u64,
+}
+
+fn binary_float(single: bool) BinaryFloat {
+    if single {
+        return BinaryFloat{ fraction: 23, bias: 127, sign: 1 << 31 }
+    }
+    return BinaryFloat{ fraction: 52, bias: 1023, sign: 1 << 63 }
+}
+
+fn (w: mut BodyLowering)->word_select(cond: ValueId, yes: ValueId, no: ValueId) ValueId {
+    return w.graph->emit(WIDE, Op.Select{ cond: cond, yes: yes, no: no })
+}
+
+fn (w: mut BodyLowering)->word_shift(x: ValueId, distance: u64, right: bool) ValueId {
+    let zero: ValueId = w.graph->constant(WIDE, 0)
+    let amount: ValueId = w.graph->constant(WIDE, distance)
+    return w.graph->emit(WIDE, Op.Funnel{ pair: [x, zero], amount: amount, right: right })
+}
+
+fn (w: mut BodyLowering)->integer_float(
+    words: mut [5]ValueId,
+    from: checked::Type,
+    to: checked::Type,
+) ValueId {
+    let f: BinaryFloat = binary_float(to == checked::TYPE_F32)
+    let n: u32 = from.wide_words()
+    let last = usize(n - 1)
+    let zero: ValueId = w.graph->constant(WIDE, 0)
+    let one: ValueId = w.graph->constant(WIDE, 1)
+    var sign: ValueId = zero
+    if from.is_signed_number() {
+        let mask: ValueId = w->sign_fill(words[last], 1 << 63)
+        w->apply_sign(mut words, usize(n), mask)
+        let bit: ValueId = w.graph->constant(WIDE, f.sign)
+        sign = w->arithmetic(WIDE, Arithmetic.BitAnd, [mask, bit])
+    }
+    // Normalize the entire magnitude before separating retained bits, guard and sticky bits.
+    var leading: ValueId = zero
+    var offset: ValueId = zero
+    for i in 0..<n {
+        let part: ValueId = words[usize(i)]
+        let live: ValueId = w.graph->compare(Comparison.Ne, part, zero)
+        leading = w->word_select(live, part, leading)
+        let skipped: ValueId = w.graph->constant(WIDE, u64(n - 1 - i) * 64)
+        offset = w->word_select(live, skipped, offset)
+    }
+    let empty: ValueId = w.graph->compare(Comparison.Eq, leading, zero)
+    let count: ValueId = w.graph->emit(
+        w.graph.word(),
+        Op.BitCount{ kind: BitCount.Leading, value: leading },
+    )
+    let high: ValueId = w.graph->emit(WIDE, Op.Convert{ value: count })
+    let shift: ValueId = w->arithmetic(WIDE, Arithmetic.Add, [offset, high])
+    w->shift_words(mut words, n, shift, false, zero)
+    let cut: u64 = 63 - f.fraction
+    let kept: ValueId = w->word_shift(words[last], cut, true)
+    let guard: ValueId = w.graph->constant(WIDE, 1 << (cut - 1))
+    let discarded: ValueId = w.graph->constant(WIDE, (1 << cut) - 1)
+    let tail: ValueId = w->arithmetic(WIDE, Arithmetic.BitAnd, [words[last], discarded])
+    // A tie rounds up only if the retained bit is odd. OR that bit into the sticky test.
+    var rest: ValueId = w->arithmetic(WIDE, Arithmetic.BitAnd, [kept, one])
+    for i in 0..<last {
+        rest = w->arithmetic(WIDE, Arithmetic.BitOr, [rest, words[i]])
+    }
+    let sticky: ValueId = w.graph->compare(Comparison.Ne, rest, zero)
+    let low: ValueId = w->word_select(sticky, one, zero)
+    let round_bits: ValueId = w->arithmetic(WIDE, Arithmetic.BitOr, [tail, low])
+    let up: ValueId = w.graph->compare(Comparison.Gt, round_bits, guard)
+    let increment: ValueId = w->word_select(up, one, zero)
+    let rounded: ValueId = w->arithmetic(WIDE, Arithmetic.Add, [kept, increment])
+    // The retained hidden bit adds one to the exponent. Any rounding carry adds one more.
+    let base: ValueId = w.graph->constant(WIDE, f.bias + u64(n) * 64 - 2)
+    let exponent: ValueId = w->arithmetic(WIDE, Arithmetic.Sub, [base, shift])
+    let field: ValueId = w->word_shift(exponent, f.fraction, false)
+    let raw: ValueId = w->arithmetic(WIDE, Arithmetic.Add, [field, rounded])
+    let magnitude: ValueId = w->word_select(empty, zero, raw)
+    let inf: ValueId = w.graph->constant(WIDE, (2 * f.bias + 1) << f.fraction)
+    let overflow: ValueId = w.graph->compare(Comparison.Ge, magnitude, inf)
+    let limited: ValueId = w->word_select(overflow, inf, magnitude)
+    words[0] = w->arithmetic(WIDE, Arithmetic.BitOr, [limited, sign])
+    return w->word_select(overflow, one, zero)
+}
+
+fn (w: mut BodyLowering)->float_integer(
+    words: mut [5]ValueId,
+    value: ValueId,
+    to: checked::Type,
+) ValueId {
+    let lane: Lane = w.graph.lane(value)
+    let f: BinaryFloat = binary_float(lane == Lane.F32)
+    let n: u32 = to.wide_words()
+    let width: u64 = u64(n) * 64
+    let zero: ValueId = w.graph->constant(WIDE, 0)
+    let bits: ValueId = w.graph->emit(lane.float_bits(), Op.Bitcast{ value: value })
+    let raw: ValueId = w.graph->emit(WIDE, Op.Convert{ value: bits })
+    let mask: ValueId = w->sign_fill(raw, f.sign)
+    let negative: ValueId = w.graph->compare(Comparison.Ne, mask, zero)
+    let clear: ValueId = w.graph->constant(WIDE, f.sign - 1)
+    let mag: ValueId = w->arithmetic(WIDE, Arithmetic.BitAnd, [raw, clear])
+    // Positive IEEE magnitudes are ordered as unsigned integers. Cap the range at infinity so the
+    // same comparison rejects NaNs. A negative fraction above -1 truncates to unsigned zero.
+    let limit: u64 = f.bias + width - u64(to.is_signed_number())
+    let inf: u64 = 2 * f.bias + 1
+    var positive_bound: u64 = inf << f.fraction
+    var negative_bound: u64 = f.bias << f.fraction
+    if limit < inf {
+        positive_bound = limit << f.fraction
+    }
+    if to.is_signed_number() {
+        negative_bound = positive_bound + u64(limit < inf)
+    }
+    let positive: ValueId = w.graph->constant(WIDE, positive_bound)
+    let below: ValueId = w.graph->constant(WIDE, negative_bound)
+    let bound: ValueId = w->word_select(negative, below, positive)
+    let overflow: ValueId = w.graph->compare(Comparison.Ge, mag, bound)
+    let exponent: ValueId = w->word_shift(mag, f.fraction, true)
+    let bias: ValueId = w.graph->constant(WIDE, f.bias)
+    let small: ValueId = w.graph->compare(Comparison.Lt, exponent, bias)
+    let implicit: ValueId = w.graph->constant(WIDE, 1 << 63)
+    let fraction: ValueId = w->word_shift(mag, 63 - f.fraction, false)
+    let normalized: ValueId = w->arithmetic(WIDE, Arithmetic.BitOr, [implicit, fraction])
+    words[0] = w->word_select(small, zero, normalized)
+    let base: ValueId = w.graph->constant(WIDE, width - 1 + f.bias)
+    let shift: ValueId = w->arithmetic(WIDE, Arithmetic.Sub, [base, exponent])
+    w->shift_words(mut words, n, shift, true, zero)
+    for i in 0..<(usize(n) / 2) {
+        let j: usize = usize(n) - 1 - i
+        let tmp: ValueId = words[i]
+        words[i] = words[j]
+        words[j] = tmp
+    }
+    w->apply_sign(mut words, usize(n), mask)
+    let one: ValueId = w.graph->constant(WIDE, 1)
+    return w->word_select(overflow, one, zero)
+}

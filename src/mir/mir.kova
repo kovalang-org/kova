@@ -138,6 +138,7 @@ pub struct Compare implements std::Equality {
     pub mem: ?u32 = null,
     // Register comparison width. On arm64 the only narrow immediate is CMN Wn, #1 for u32.MAX.
     pub bytes: u8 = 8,
+    pub choices: u8 = 1,
     pub again: bool = false,
     pub bits: bool = false,
 }
@@ -175,6 +176,10 @@ pub fn (c: FloatCompare).reversed() bool {
 pub enum BranchCompare implements std::Equality {
     Int {
         cmp: Compare,
+    },
+    Carry {
+        input: u32,
+        sub: bool,
     },
     Float {
         cmp: FloatCompare,
@@ -225,6 +230,7 @@ pub enum Op {
     Zero {
         bytes: u32,
     },
+    DividePair,
     Div {
         remainder: bool,
         signed: bool,
@@ -232,6 +238,11 @@ pub enum Op {
     },
     Shift {
         kind: Shift,
+    },
+    // Base word, fill word, then the count in a register unless immediate.
+    Funnel {
+        right: bool,
+        count: ?u8,
     },
     ShiftImm {
         kind: Shift,
@@ -296,6 +307,21 @@ pub enum Op {
     },
     Canonical {
         lane: Lane,
+    },
+    // Flag links name the Core bit, not an allocatable register. NONE starts or ends a run.
+    SeedCarry {
+        output: u32,
+        sub: bool,
+    },
+    Carry {
+        mem: ?u32,
+        input: u32,
+        output: u32,
+        sub: bool,
+    },
+    ReadCarry {
+        input: u32,
+        sub: bool,
     },
     Alu {
         kind: Alu,
@@ -684,6 +710,7 @@ pub fn (op: Op).reuses_first_op() bool {
 pub fn (op: Op).commutes() bool {
     match op {
         Op.Mul => return true
+        Op.Carry => return !op.sub && op.mem == null
         Op.Alu => return op.kind != Alu.Sub
         Op.ExitAlu => return op.kind == core::Arithmetic.Add || op.kind == core::Arithmetic.Mul
         Op.FloatAlu => return op.mem == null && (op.kind == FloatOp.Add || op.kind == FloatOp.Mul)
@@ -710,12 +737,13 @@ pub fn (m: Func).memory_read(op: Op) ?Memory {
             if cmp != null {
                 match cmp {
                     BranchCompare.Int => k = cmp.cmp.mem
-                    BranchCompare.Float => {}
+                    BranchCompare.Float, BranchCompare.Carry => {}
                 }
             }
         }
         Op.FloatAlu => k = op.mem
         Op.AluMem => k = op.mem
+        Op.Carry => k = op.mem
         Op.AluRmw => k = op.mem
         Op.ExitBounds => k = op.mem
         _ => {}
@@ -767,6 +795,7 @@ fn (m: Func).leaf_body(splice: bool) bool {
             Op.Parameter,
             Op.CallPart,
             Op.Copy,
+            Op.Funnel,
             Op.Shift,
             Op.ShiftImm,
             Op.Field,
@@ -774,6 +803,9 @@ fn (m: Func).leaf_body(splice: bool) bool {
             Op.Lea,
             Op.LeaDisp,
             Op.Canonical,
+            Op.SeedCarry,
+            Op.Carry,
+            Op.ReadCarry,
             Op.Alu,
             Op.AluImm,
             Op.AluShifted,
@@ -810,6 +842,7 @@ fn (m: Func).leaf_body(splice: bool) bool {
                 }
             }
             Op.Count,
+            Op.DividePair,
             Op.Div,
             Op.FloatConst,
             Op.HashSeed,

@@ -1,0 +1,195 @@
+//! Wide patterns are closed intervals in the subject's order. Testing adjacency avoids needing a
+//! 257th bit to count all the members of a four-word type.
+
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::lexer
+
+struct WideInterval {
+    lo: [4]u64,
+    hi: [4]u64,
+    line: u32,
+}
+
+fn wide_successor(x: [4]u64, t: checked::Type) [4]u64 {
+    return wide_extended(wide_sum(x, [1, 0, 0, 0], false), t)
+}
+
+fn wide_previous(x: [4]u64, t: checked::Type) [4]u64 {
+    return wide_extended(wide_sum(x, [1, 0, 0, 0], true), t)
+}
+
+// Insert in order for coverage. Dispatch stays in source order, with the endpoints indexed in the
+// match's text run, just as for string patterns.
+fn (p: mut WalkPatterns)->wide_key(
+    s: mut Walk,
+    src: diag::Source,
+    at: u32,
+    t: checked::Type,
+    lo: [4]u64,
+    hi: [4]u64,
+) bool {
+    var index: usize = 0
+    for span in p.wide {
+        if wide_less(hi, span.lo, t) {
+            break
+        }
+        if !wide_less(span.hi, lo, t) {
+            s.reports->add(
+                src,
+                at,
+                "overlapping-arms",
+                "this pattern shares a value with the arm on line ${span.line}: two explicit patterns of a `match` never share a value",
+                "remove the overlap",
+            )
+            return false
+        }
+        index += 1
+    }
+    p.wide->insert_at(index, WideInterval{ lo: lo, hi: hi, line: src.line_col(at).line })
+    let first = checked::Int128.of_u64(u64(p.text.len()))
+    p.text->push(s.out->integer_text(lo))
+    var last: checked::Int128 = first
+    if lo != hi {
+        last = checked::Int128.of_u64(u64(p.text.len()))
+        p.text->push(s.out->integer_text(hi))
+    }
+    p.values->push(checked::Values{ min: first, max: last })
+    p.arms->push(u32(p.blocks.len()))
+    return true
+}
+
+fn (p: WalkPatterns).wide_covers(t: checked::Type) bool {
+    var next: [4]u64 = wide_limit(t, true)
+    for span in p.wide {
+        if span.lo != next {
+            return false
+        }
+        if span.hi == wide_limit(t, false) {
+            return true
+        }
+        next = wide_successor(span.hi, t)
+    }
+    return false
+}
+
+fn (s: mut Walk)->wide_bound(
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    bound: ast::ExprRef,
+    t: checked::Type,
+) ?[4]u64 {
+    let e: ast::ExprRef = bound.strip_parens(a)
+    let k: ast::ExprKind = a.expr(e).kind
+    let bits: ?[4]u64
+    match k {
+        ast::ExprKind.Int => bits = wide_literal_bits(t, [k.magnitude, 0, 0, 0], k.negative)
+        ast::ExprKind.LargeInt => {
+            let words: ?[4]u64 = lexer::wide_digits(src.spelling(k.digits))
+            if words == null {
+                bits = null
+            } else {
+                bits = wide_literal_bits(t, words, k.negative)
+            }
+        }
+        ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.PathCall => {
+            if s->names_expr(mut b, src, a, e, k, t) != t || s.value == null {
+                return null
+            }
+            return s.wide_input(s.value)
+        }
+        _ => return null
+    }
+    if bits == null {
+        let ty: String = b.table_type_name(t, src)
+        s.reports->add(
+            src,
+            a.expr(e).start,
+            "literal-range",
+            "`${source_of(src, a, e)}` doesn't fit in `${ty}`",
+            "give a pattern within the subject's range",
+        )
+    } else if s.notes.enabled {
+        s.notes->note_literal(src, a, e, t)
+    }
+    return bits
+}
+
+fn (p: mut WalkPatterns)->wide_range(
+    s: mut Walk,
+    b: mut BodyInput,
+    src: diag::Source,
+    a: ast::Arena,
+    t: checked::Type,
+    start: ast::ExprRef,
+    end: ast::ExprRef,
+    inclusive: bool,
+    pattern: ast::Pattern,
+) bool {
+    let lo: ?[4]u64 = s->wide_bound(mut b, src, a, start, t)
+    if lo == null {
+        return s->invalid_bound(b, src, a, t, start, pattern)
+    }
+    let bound: ?[4]u64 = s->wide_bound(mut b, src, a, end, t)
+    if bound == null {
+        return s->invalid_bound(b, src, a, t, end, pattern)
+    }
+    let text: String = src.text[usize(pattern.start)..<usize(pattern.end)]
+    if wide_less(bound, lo, t) || (!inclusive && lo == bound) {
+        s.reports->add(
+            src,
+            pattern.start,
+            "empty-range",
+            "`${text}` is empty, so this arm matches nothing",
+            "put the smaller bound first, or write one value",
+        )
+        return false
+    }
+    var hi: [4]u64 = bound
+    if !inclusive {
+        hi = wide_previous(bound, t)
+    }
+    if lo == hi {
+        s->control_edit(
+            src,
+            pattern.start,
+            pattern.end,
+            pattern.start,
+            "one-value-range",
+            "`${text}` holds one value: a range in a pattern has more than one",
+            source_of(src, a, start).clone(),
+        )
+        return false
+    }
+    return p->wide_key(mut s, src, pattern.start, t, lo, hi)
+}
+
+fn wide_decimal(words: [4]u64, t: checked::Type) String {
+    return integer_decimal(wide_magnitude(words, t), wide_negative(words, t))
+}
+
+fn wide_gap(lo: [4]u64, hi: [4]u64, t: checked::Type) String {
+    if lo == hi {
+        return wide_decimal(lo, t)
+    }
+    return "${wide_decimal(lo, t)}..=${wide_decimal(hi, t)}"
+}
+
+fn (p: WalkPatterns).wide_missing(t: checked::Type) List<String> {
+    var names = List<String>.new()
+    var next: [4]u64 = wide_limit(t, true)
+    let last: [4]u64 = wide_limit(t, false)
+    for span in p.wide {
+        if span.lo != next {
+            names->push(wide_gap(next, wide_previous(span.lo, t), t))
+        }
+        if span.hi == last {
+            return names
+        }
+        next = wide_successor(span.hi, t)
+    }
+    names->push(wide_gap(next, last, t))
+    return names
+}

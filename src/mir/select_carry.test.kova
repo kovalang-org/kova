@@ -1,0 +1,164 @@
+import std::testing
+import kova_compiler::core
+
+// A comparison needs only the borrow. Neither difference has an ordinary reader.
+test "a flag-only result survives allocation and must reach its own reader" {
+    var g = core::Graph.new(NATIVE)
+    g->start([WORD, WORD, Lane.Ptr])
+    let pair: [2]ValueId = [value_at(0), value_at(1)]
+    let low: ValueId = g->emit(
+        Lane.Bool,
+        core::Op.Carry{ pair: pair, input: null, sub: true, bit: true },
+    )
+    let high: ValueId = g->emit(
+        Lane.Bool,
+        core::Op.Carry{ pair: pair, input: low, sub: true, bit: true },
+    )
+    g->end(core::Term.Ret{ value: high })
+    for isa in TEST_ISAS {
+        for mode in [Mode.Fast, Mode.Full] {
+            let p = core::Payloads.new()
+            var m: Func = select_graph(
+                g,
+                p,
+                [WORD, WORD],
+                Lane.Bool,
+                isa,
+                Options{ matcher: mode == Mode.Full, .. },
+            )
+            let code: List<u8> = emitted(g, p, m, mode)
+            testing::expect(code.len() != 0)
+            var x = Allocator.new()
+            let outcome: Outcome = x->allocate(m, 0, mode)
+            x.check_allocation(m, outcome, "test", "borrow")
+            let second: Op = m.insts[4].op
+            match second {
+                Op.Carry => {
+                    testing::expect(second.input == low.index && second.output == high.index)
+                }
+                _ => panic("expected a borrow in flags")
+            }
+            m.insts[3].op = Op.Alu{ kind: Alu.Sub }
+            let checked: !AllocationFault = x.check(m)
+            testing::expect(checked.error == AllocationFault.MissingCompareFlags)
+        }
+    }
+}
+
+test "separated projections use an ordinary bit across a flag clobber" {
+    var g = core::Graph.new(NATIVE)
+    g->start([WORD, WORD, Lane.Ptr])
+    let pair: [2]ValueId = [value_at(0), value_at(1)]
+    let low: ValueId = g->emit(
+        WORD,
+        core::Op.Carry{ pair: pair, input: null, sub: false, bit: false },
+    )
+    let bit: ValueId = g->emit(
+        Lane.Bool,
+        core::Op.Carry{ pair: pair, input: null, sub: false, bit: true },
+    )
+    let other: ValueId = arith(mut g, core::Arithmetic.BitXor, low, value_at(0))
+    let high: ValueId = g->emit(
+        WORD,
+        core::Op.Carry{ pair: [other, low], input: bit, sub: false, bit: false },
+    )
+    g->end(core::Term.Ret{ value: high })
+    for isa in TEST_ISAS {
+        let p = core::Payloads.new()
+        let m: Func = select_graph(g, p, [WORD, WORD], WORD, isa, Options{ matcher: true, .. })
+        var seeds: u32 = 0
+        for i in m.insts {
+            match i.op {
+                Op.SeedCarry => seeds += 1
+                _ => {}
+            }
+        }
+        testing::expect(seeds == 1)
+        let code: List<u8> = emitted(g, p, m, Mode.Full)
+        testing::expect(code.len() != 0)
+    }
+}
+
+test "a borrow consumed as a mask needs neither a bit register nor a second subtraction" {
+    var g = core::Graph.new(NATIVE)
+    g->start([WORD, WORD, Lane.Ptr])
+    let zero: ValueId = word(mut g, 0)
+    let pair: [2]ValueId = [value_at(0), value_at(1)]
+    let bit: ValueId = g->emit(
+        Lane.Bool,
+        core::Op.Carry{ pair: pair, input: null, sub: true, bit: true },
+    )
+    let mask: ValueId = g->emit(
+        WORD,
+        core::Op.Carry{ pair: [zero, zero], input: bit, sub: true, bit: false },
+    )
+    g->end(core::Term.Ret{ value: mask })
+    for isa in TEST_ISAS {
+        let p = core::Payloads.new()
+        let m: Func = select_graph(g, p, [WORD, WORD], WORD, isa, Options{ matcher: true, .. })
+        var masks: u32 = 0
+        for i in m.insts {
+            match i.op {
+                Op.ReadCarry => {
+                    let dst: ?Operand = i.dst
+                    testing::expect(dst != null && dst.value == mask)
+                    masks += 1
+                }
+                _ => {}
+            }
+        }
+        testing::expect(masks == 1)
+        testing::expect(emitted(g, p, m, Mode.Full).len() != 0)
+    }
+}
+
+test "only the same complete difference supplies the order" {
+    for same in [false, true] {
+        var g = core::Graph.new(NATIVE)
+        g->start([WORD, WORD, Lane.Ptr])
+        let pair: [2]ValueId = [value_at(0), value_at(1)]
+        let reversed: [2]ValueId = [value_at(1), value_at(0)]
+        let low: ValueId = g->emit(
+            WORD,
+            core::Op.Carry{ pair: pair, input: null, sub: true, bit: false },
+        )
+        let borrow: ValueId = g->emit(
+            Lane.Bool,
+            core::Op.Carry{ pair: pair, input: null, sub: true, bit: true },
+        )
+        let high: ValueId = g->emit(
+            WORD,
+            core::Op.Carry{ pair: reversed, input: borrow, sub: true, bit: false },
+        )
+        let first: ValueId = g->emit(
+            Lane.Bool,
+            core::Op.Carry{ pair: pair, input: null, sub: true, bit: true },
+        )
+        var last: [2]ValueId = pair
+        if same {
+            last = reversed
+        }
+        let order: ValueId = g->emit(
+            Lane.Bool,
+            core::Op.Carry{ pair: last, input: first, sub: true, bit: true },
+        )
+        let result: ValueId = g->emit(
+            WORD,
+            core::Op.Carry{ pair: [low, high], input: order, sub: false, bit: false },
+        )
+        g->end(core::Term.Ret{ value: result })
+        for isa in TEST_ISAS {
+            let p = core::Payloads.new()
+            let m: Func = select_graph(g, p, [WORD, WORD], WORD, isa, Options{ matcher: true, .. })
+            var words: u32 = 0
+            for i in m.insts {
+                match i.op {
+                    Op.Carry => words += 1
+                    _ => {}
+                }
+            }
+            testing::expect(words == 5 - 2 * u32(same))
+            testing::expect(emitted(g, p, m, Mode.Full).len() != 0)
+        }
+    }
+}

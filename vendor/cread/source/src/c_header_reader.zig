@@ -316,7 +316,7 @@ const Reader = struct {
             .void, .bool => true,
             .float => |f| f == .float or f == .double,
             .int => |i| int: {
-                if (i == .char) break :int true;
+                if (i == .char or i == .int128 or i == .uint128) break :int true;
                 const bits = i.bits(comp);
                 const sign = qt.signedness(comp);
                 const signed: QualType = switch (bits) {
@@ -581,7 +581,7 @@ const Reader = struct {
                 else => continue,
             };
             const v = r.tree.value_map.get(node) orelse continue;
-            const n = v.toInt(i128, comp) orelse continue;
+            const n = v.toInt(i128, comp) orelse @as(i128, @bitCast(v.toInt(u128, comp) orelse continue));
             const name = r.tree.tokSlice(field.name_tok);
             if (r.table.macros.get(name)) |m| if (!m.function_like and named(shadowed, name)) continue;
             try r.table.constants.put(r.arena, name, .{
@@ -644,7 +644,7 @@ const Reader = struct {
                     continue;
                 };
                 if (qt.isInt(comp) and qt.isRealInt(comp)) {
-                    try r.define(name, .{ .int = val.toInt(i128, comp) orelse continue }, qt);
+                    try r.define(name, .{ .int = val.toInt(i128, comp) orelse @bitCast(val.toInt(u128, comp) orelse continue) }, qt);
                 } else if (qt.isFloat(comp) and qt.isRealInt(comp) == false) {
                     try r.define(name, .{ .float = val.toFloat(f64, comp) }, qt);
                 } else m.why = "not a number or a string";
@@ -678,7 +678,6 @@ const Reader = struct {
             .void => .void,
             .bool => .bool,
             .int => |i| switch (i) {
-                .int128, .uint128 => .{ .unsupported = "`__int128`" },
                 .int24, .uint24 => .{ .unsupported = "a 24-bit integer" },
                 else => .{ .int = .{
                     .bits = i.bits(comp),
@@ -688,7 +687,8 @@ const Reader = struct {
                         .short, .ushort => .short,
                         .int, .uint => .int,
                         .long, .ulong => .long,
-                        .long_long, .ulong_long => .long_long,
+                        // Rank only distinguishes types of equal width. The 128-bit pair has no peer.
+                        .long_long, .ulong_long, .int128, .uint128 => .long_long,
                         else => unreachable,
                     },
                     .char = i == .char,

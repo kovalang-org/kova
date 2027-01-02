@@ -1,0 +1,132 @@
+//! Wide decimal text. Take sixteen digits at a time, so both the group and twice the group base fit
+//! a word. The ordinary u64 formatter writes the leading digits, including zero.
+
+import kova_compiler::checked
+
+// Divide hi*B + lo by D = 10^16, with B = 2^64 and hi < D. The reciprocal floor(B^2/D) is 1844*B +
+// 0xaca5f6226f0ada61. Keep the integer part of (hi*floor(B^2/D) + lo*1844)/B. Before rounding down,
+// the shortfall is less than D/B + (B/D - 1844) < 1. Thus the residual fits one word even before
+// correcting the quotient, and the low product suffices to recover it.
+fn (w: mut BodyLowering)->decimal_step(hi: ValueId, lo: ValueId) [2]ValueId {
+    let base: ValueId = w.graph->constant(WIDE, 10000000000000000)
+    let top: ValueId = w.graph->constant(WIDE, 1844)
+    let bottom: ValueId = w.graph->constant(WIDE, 0xaca5f6226f0ada61)
+    let a: ValueId = w->arithmetic(WIDE, Arithmetic.Mul, [hi, bottom])
+    let b: ValueId = w->arithmetic(WIDE, Arithmetic.Mul, [lo, top])
+    let carry: ValueId = w->carry([a, b], null, false, true)
+    let x: ValueId = w->arithmetic(WIDE, Arithmetic.MulHigh, [hi, bottom])
+    let y: ValueId = w->arithmetic(WIDE, Arithmetic.MulHigh, [lo, top])
+    let sum: ValueId = w->carry([x, y], carry, false, false)
+    let whole: ValueId = w->arithmetic(WIDE, Arithmetic.Mul, [hi, top])
+    let q: ValueId = w->arithmetic(WIDE, Arithmetic.Add, [whole, sum])
+    let used: ValueId = w->arithmetic(WIDE, Arithmetic.Mul, [q, base])
+    let r: ValueId = w->arithmetic(WIDE, Arithmetic.Sub, [lo, used])
+    let short: ValueId = w.graph->compare(Comparison.Ge, r, base)
+    let corrected: ValueId = w->arithmetic(WIDE, Arithmetic.Sub, [r, base])
+    let rest: ValueId = w.graph->emit(WIDE, Op.Select{ cond: short, yes: corrected, no: r })
+    let quotient: ValueId = w->arithmetic(WIDE, Arithmetic.Add, [q, w.graph->widened(short)])
+    return [quotient, rest]
+}
+
+// For x < 10^8, x*ceil(2^64/10^8) represents the fraction x/10^8 with error below 10^-8.
+// Multiplying by 100 four times yields the exact pairs in the high halves. The low halves keep the
+// remaining fraction.
+fn (w: mut BodyLowering)->eight_digits(table: ValueId, dest: ValueId, offset: u32, x: ValueId) {
+    let scale: ValueId = w.graph->constant(WIDE, u64.MAX / 100000000 + 1)
+    let hundred: ValueId = w.graph->constant(WIDE, 100)
+    var fraction: ValueId = w->arithmetic(WIDE, Arithmetic.Mul, [x, scale])
+    for i in 0..<4 {
+        let pair: ValueId = w->arithmetic(WIDE, Arithmetic.MulHigh, [fraction, hundred])
+        let index: ValueId = w.graph->emit(w.graph.word(), Op.Convert{ value: pair })
+        let address: ValueId = w->offset_item(table, index, 2)
+        let digits: ValueId = w.graph->read_at(Lane.Int{ bits: 16, signed: false }, address, 0)
+        w.graph->write_at(dest, offset + u32(i) * 2, digits)
+        fraction = w->arithmetic(WIDE, Arithmetic.Mul, [fraction, hundred])
+    }
+}
+
+fn (w: mut BodyLowering)->append_wide_decimal(out: ValueId, t: checked::Type, source: ValueId) {
+    let bytes: u32 = t.wide_words() * 8
+    let tmp: ValueId = w.graph->storage(bytes, 8)
+    if t.is_signed_number() {
+        // The magnitude of MIN fits in the same words as an unsigned number.
+        let n: u32 = t.wide_words()
+        var parts = [5]ValueId.filled(source)
+        for i in 0..<n {
+            parts[usize(i)] = w.graph->read_at(WIDE, source, i * 8)
+        }
+        let mask: ValueId = w->sign_fill(parts[usize(n - 1)], 1 << 63)
+        w->apply_sign(mut parts, usize(n), mask)
+        for i in 0..<n {
+            w.graph->write_at(tmp, i * 8, parts[usize(i)])
+        }
+        let negative: ValueId = w.graph->compare(Comparison.Ne, mask, w.graph->constant(WIDE, 0))
+        let join: BlockId = w.graph->when(negative)
+        w->append_text(out, "-")
+        w.graph->close(join)
+    } else {
+        w.graph->copy_at(tmp, 0, source, 0, bytes)
+    }
+    // At most one suffix group per word: 2^256 / 10^64 and 2^128 / 10^32 both fit u64.
+    let buffer: ValueId = w.graph->storage(bytes * 2, 2)
+    let limit: ValueId = w.graph->integer(u64(bytes) * 2)
+    let zero: ValueId = w.graph->constant(WIDE, 0)
+    var pairs = [200]u8.filled(0)
+    for i in 0..<100 {
+        pairs[i * 2] = '0' + u8(i / 10)
+        pairs[i * 2 + 1] = '0' + u8(i % 10)
+    }
+    let table: ValueId = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: w.payloads->add_data(pairs) })
+    let head: BlockId = w.graph->block([w.graph.word()])
+    let again: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    w->jump_with(head, limit)
+    w.graph->begin(head)
+    let end = ValueId{ index: w.graph.basic(head).params.start }
+    let low_word: ValueId = w.graph->read_at(WIDE, tmp, 0)
+    var upper: ValueId = w.graph->read_at(WIDE, tmp, 8)
+    for i in 2..<t.wide_words() {
+        let word: ValueId = w.graph->read_at(WIDE, tmp, i * 8)
+        upper = w->arithmetic(WIDE, Arithmetic.BitOr, [upper, word])
+    }
+    let fits: ValueId = w.graph->compare(Comparison.Eq, upper, zero)
+    w.graph->end(Term.Branch{ cond: fits, yes: done, no: again })
+    w.graph->begin(again)
+    var group: ValueId = zero
+    for i in 0..<t.wide_words() {
+        let offset: u32 = bytes - 8 - i * 8
+        let word: ValueId = w.graph->read_at(WIDE, tmp, offset)
+        let part: [2]ValueId = w->decimal_step(group, word)
+        w.graph->write_at(tmp, offset, part[0])
+        group = part[1]
+    }
+    let size: ValueId = w.graph->integer(16)
+    let next: ValueId = w->arithmetic(w.graph.word(), Arithmetic.Sub, [end, size])
+    let dest: ValueId = w->offset_item(buffer, next, 1)
+    // ceil(2^90 / 10^8): rounding contributes < 10^16 / 2^90 < 10^-8.
+    let magic: ValueId = w.graph->constant(WIDE, 0xabcc77118461cefd)
+    let shift: ValueId = w.graph->constant(WIDE, 26)
+    let mask: ValueId = w.graph->constant(WIDE, u64.MAX >> 26)
+    let scaled: ValueId = w->arithmetic(WIDE, Arithmetic.MulHigh, [group, magic])
+    let rotated: ValueId = w->arithmetic(WIDE, Arithmetic.Rotr, [scaled, shift])
+    let high: ValueId = w->arithmetic(WIDE, Arithmetic.BitAnd, [rotated, mask])
+    let base: ValueId = w.graph->constant(WIDE, 100000000)
+    let used: ValueId = w->arithmetic(WIDE, Arithmetic.Mul, [high, base])
+    let low: ValueId = w->arithmetic(WIDE, Arithmetic.Sub, [group, used])
+    w->eight_digits(table, dest, 0, high)
+    w->eight_digits(table, dest, 8, low)
+    w->jump_with(head, next)
+    w.graph->begin(done)
+    let count: ValueId = w->arithmetic(w.graph.word(), Arithmetic.Sub, [limit, end])
+    let suffix: ValueId = w.graph->compare(Comparison.Ne, end, limit)
+    // Reserve for both writes at once, but keep the single-word path to one call.
+    let write: BlockId = w.graph->when(suffix)
+    let room: ValueId = w->arithmetic(w.graph.word(), Arithmetic.Add, [count, w.graph->integer(20)])
+    w->reserve_text(out, room)
+    w.graph->close(write)
+    w->runtime_value(null, runtime("text_u64"), [out, low_word])
+    let join: BlockId = w.graph->when(suffix)
+    let start: ValueId = w->offset_item(buffer, end, 1)
+    w->runtime_value(null, runtime("text_put"), [out, start, count])
+    w.graph->close(join)
+}

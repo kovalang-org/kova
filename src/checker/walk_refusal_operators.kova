@@ -9,7 +9,7 @@ import kova_compiler::target
 
 // Empty-range diagnostics compare written literals, allowing parentheses and one primitive
 // conversion. Named constants are not written literals.
-fn range_literal(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?checked::IntBound {
+fn range_literal(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
     var inner: ast::ExprRef = e.strip_parens(a)
     let k: ast::ExprKind = a.expr(inner).kind
     match k {
@@ -21,7 +21,13 @@ fn range_literal(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?checked::In
         }
         _ => {}
     }
-    let lit: ast::ExprKind = a.expr(inner).kind
+    match a.expr(inner).kind {
+        ast::ExprKind.Char, ast::ExprKind.Int, ast::ExprKind.LargeInt => return inner
+        _ => return null
+    }
+}
+
+fn range_word(lit: ast::ExprKind) ?checked::IntBound {
     match lit {
         ast::ExprKind.Char => return checked::IntBound{ negative: false, magnitude: u64(lit.value) }
         ast::ExprKind.Int => {
@@ -31,42 +37,68 @@ fn range_literal(src: diag::Source, a: ast::Arena, e: ast::ExprRef) ?checked::In
     }
 }
 
-fn (s: mut Walk)->range_rules(src: diag::Source, a: ast::Arena, r: ast::Range, t: checked::Type) {
-    if !t.is_int() {
+fn (s: mut Walk)->range_rules(
+    src: diag::Source,
+    a: ast::Arena,
+    r: ast::Range,
+    t: checked::Type,
+    start: ?checked::ExprId,
+    end: ?checked::ExprId,
+) {
+    let first_literal: ?ast::ExprRef = range_literal(src, a, r.start)
+    if first_literal == null {
         return
     }
-    let lo: ?checked::IntBound = range_literal(src, a, r.start)
-    if lo != null {
-        let hi: ?checked::IntBound = range_literal(src, a, r.end)
-        if hi != null && (lo > hi || (lo == hi && !r.inclusive)) {
-            if !s.running() || src.in_std {
-                s->stop_for(Stop.EmptyRange)
-                return
-            }
-            let name: String
-            if r.counter.text(src) == "_" {
-                name = "i"
-            } else {
-                name = r.counter.text(src)
-            }
-            let op: String = range_op(r.inclusive)
-            let fix: String
-            if lo > hi {
-                let first: String = parser::range_bound_text(src.text, r.end, a)
-                let last: String = parser::range_bound_text(src.text, r.start, a)
-                fix = "put the lower bound first; to count down, write `for ${name} in (${first}${op}${last}).reversed() {`"
-            } else {
-                fix = "write the bounds it counts between, or remove the loop"
-            }
-            s.reports->add(
-                src,
-                a.expr(r.start).start,
-                "empty-range",
-                "`${source_of(src, a, r.start)}${op}${source_of(src, a, r.end)}` is empty, so this loop never runs",
-                own fix,
-            )
-            s->missing(Stop.Other{ site: 2212 })
+    let last_literal: ?ast::ExprRef = range_literal(src, a, r.end)
+    if last_literal == null {
+        return
+    }
+    let backwards: bool
+    if t.is_wide_int() && start != null && end != null {
+        let lo: ?[4]u64 = s.wide_input(start)
+        let hi: ?[4]u64 = s.wide_input(end)
+        if lo == null || hi == null || wide_less(lo, hi, t) {
+            return
         }
+        backwards = lo != hi
+    } else if t.is_int() {
+        let lo: ?checked::IntBound = range_word(a.expr(first_literal).kind)
+        let hi: ?checked::IntBound = range_word(a.expr(last_literal).kind)
+        if lo == null || hi == null || lo < hi {
+            return
+        }
+        backwards = lo != hi
+    } else {
+        return
+    }
+    if backwards || !r.inclusive {
+        if !s.running() || src.in_std {
+            s->stop_for(Stop.EmptyRange)
+            return
+        }
+        let name: String
+        if r.counter.text(src) == "_" {
+            name = "i"
+        } else {
+            name = r.counter.text(src)
+        }
+        let op: String = range_op(r.inclusive)
+        let fix: String
+        if backwards {
+            let first: String = parser::range_bound_text(src.text, r.end, a)
+            let last: String = parser::range_bound_text(src.text, r.start, a)
+            fix = "put the lower bound first; to count down, write `for ${name} in (${first}${op}${last}).reversed() {`"
+        } else {
+            fix = "write the bounds it counts between, or remove the loop"
+        }
+        s.reports->add(
+            src,
+            a.expr(r.start).start,
+            "empty-range",
+            "`${source_of(src, a, r.start)}${op}${source_of(src, a, r.end)}` is empty, so this loop never runs",
+            own fix,
+        )
+        s->missing(Stop.Other{ site: 2212 })
     }
 }
 
@@ -195,22 +227,20 @@ fn (s: Walk).float_operand(id: checked::ExprId, allow_literal: bool) bool {
     }
 }
 
-// Only an integer value at the operand root is a fixed comparison bound. In particular,
-// usize(u32.MAX) is a conversion, not usize.MAX. As in integer_bound, the bound is one on every
-// target.
+// Only the operand root counts: usize(u32.MAX) is a conversion, not usize.MAX. A bound must hold on
+// every target: a usize can exceed 0xffff_ffff on a 64-bit target.
 fn (s: Walk).fixed_bound(id: checked::ExprId, upper: bool) bool {
     let row: checked::Expr = s.out.expr(id)
     let k: checked::ExprKind = row.kind
     match k {
+        checked::ExprKind.WideInt => {
+            return s.out.integer_words(k.words) == wide_limit(row.type, !upper)
+        }
         checked::ExprKind.Int => {
             if !row.type.is_int() {
                 return false
             }
-            let n = Exact.of_bits(k.value)
-            if upper {
-                return n == Exact.of_bound(row.type.max(target::WIDEST))
-            }
-            return n == Exact.of_bound(row.type.min(target::WIDEST))
+            return Exact.of_bits(k.value) == word_limit(row.type, !upper, target::WIDEST)
         }
         checked::ExprKind.TypeConstant => {
             if upper {

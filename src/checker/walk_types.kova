@@ -4,6 +4,7 @@ import kova_compiler::ast
 import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
+import kova_compiler::lexer
 import kova_compiler::tables
 import kova_compiler::target
 
@@ -390,7 +391,7 @@ fn is_float_literal(k: ast::ExprKind) bool {
 
 fn is_number_literal(k: ast::ExprKind) bool {
     match k {
-        ast::ExprKind.Int, ast::ExprKind.Float => return true
+        ast::ExprKind.Int, ast::ExprKind.LargeInt, ast::ExprKind.Float => return true
         _ => return false
     }
 }
@@ -428,6 +429,7 @@ fn (s: Walk).static_items(values: []checked::ExprId) bool {
         let item: checked::Expr = s.out.expr(v)
         match item.kind {
             checked::ExprKind.Int,
+            checked::ExprKind.WideInt,
             checked::ExprKind.Float,
             checked::ExprKind.Bool,
             checked::ExprKind.String,
@@ -631,6 +633,31 @@ fn (s: mut Walk)->types_expr(
             }
             return s->unfit(Stop.NullLiteral)
         }
+        ast::ExprKind.LargeInt => {
+            let t: checked::Type = want.base()
+            let text: String = source_of(src, a, e)
+            let words: ?[4]u64 = lexer::wide_digits(src.spelling(k.digits))
+            if !t.is_number() {
+                return s->unfit(Stop.NumberLiteral)
+            }
+            var bits: ?[4]u64 = null
+            if t.is_wide_int() && words != null {
+                bits = wide_literal_bits(t, words, k.negative)
+            }
+            if bits == null {
+                let name: String = b.types.type_name(t)
+                s.reports->add(
+                    src,
+                    a.expr(e).start,
+                    "literal-range",
+                    "`${text}` doesn't fit in `${name}`",
+                    "give a value within the type's range",
+                )
+                return s->missing_value(t)
+            }
+            let kind: checked::ExprKind = s.out->wide_integer(bits)
+            return s->emit(t, kind)
+        }
         ast::ExprKind.Int => {
             let t: checked::Type = want.base()
             if t == checked::TYPE_F32 {
@@ -641,12 +668,21 @@ fn (s: mut Walk)->types_expr(
                 return s->float_value(t, f64(k.magnitude), k.negative)
             }
             if !t.is_int() {
+                if t.is_number() {
+                    let bits: ?[4]u64 = wide_literal_bits(t, [k.magnitude, 0, 0, 0], k.negative)
+                    if bits == null {
+                        let n = checked::IntBound{ negative: true, magnitude: k.magnitude }
+                        return s->integer_misfit(b, src, a, e, t, n)
+                    }
+                    let kind: checked::ExprKind = s.out->wide_integer(bits)
+                    return s->emit(t, kind)
+                }
                 let bounds: u8 = b.types.param_numeric_bound(t)
                 if bounds == 0 || k.c != null {
                     return s->unfit(Stop.NumberLiteral)
                 }
                 let value = Exact.literal(k.magnitude, k.negative)
-                for member in checked::INTEGERS {
+                for member in checked::WORD_INTEGERS {
                     if tables::numeric_admits(bounds, member) && !value.fits(member, s.width) {
                         return s->parameter_misfit(b, src, a, e, t, bounds, member, value)
                     }
@@ -659,7 +695,7 @@ fn (s: mut Walk)->types_expr(
             }
             // A C constant already carries its exact parsed magnitude. Its C spelling matters only
             // for a failed fit.
-            if n < t.min(s.fits.width()) || n > t.max(s.fits.width()) {
+            if n < t.min(s.fits.width()) || n > t.word_max(s.fits.width()) {
                 return s->integer_misfit(b, src, a, e, t, n)
             }
             let bits: checked::Int128 = Exact.literal(k.magnitude, k.negative).bits()
@@ -801,9 +837,16 @@ fn (s: mut Walk)->types_expr(
                 return s->emit(t, checked::ExprKind.Not{ operand: operand })
             }
             if (
-                k.op == ast::UnaryOp.BitNot && (t.is_mask() || (t.is_vector() && t.lane().is_int()))
+                k.op == ast::UnaryOp.BitNot && t.is_split() && (!t.is_vector() || t.lane().is_int())
             ) {
-                return s->emit(t, checked::ExprKind.BitNot{ operand: operand })
+                s->emit(t, checked::ExprKind.BitNot{ operand: operand })
+                if t.is_wide_int() {
+                    let x: ?[4]u64 = s.wide_input(operand)
+                    if x != null {
+                        s->wide_result(wide_inverted(x, t))
+                    }
+                }
+                return t
             }
             if k.op == ast::UnaryOp.BitNot && t.is_int() {
                 s->emit(t, checked::ExprKind.BitNot{ operand: operand })
@@ -824,7 +867,7 @@ fn (s: mut Walk)->types_expr(
                 && (
                     t.is_float()
                     || (t.is_vector() && t.lane().is_float())
-                    || (t.is_int() && t.is_signed())
+                    || (t.is_integer() && t.is_signed_number())
                     || tables::grant_met(
                         b.types.param_numeric_bound(t),
                         tables::RulesGrantKey.Negate,
@@ -835,6 +878,23 @@ fn (s: mut Walk)->types_expr(
                 s->emit(t, checked::ExprKind.Neg{ operand: operand, loc: loc })
                 if s.width_constants.contains(operand.index) {
                     return s->width_constant(mut b, src, a, e, t)
+                }
+                if t.is_wide_int() {
+                    let x: ?[4]u64 = s.wide_input(operand)
+                    if x != null {
+                        if x == wide_limit(t, true) {
+                            s.reports->add(
+                                src,
+                                k.op_start,
+                                "constant-range",
+                                wide_fault(t, ast::BinOp.Sub),
+                                "correct the value",
+                            )
+                            return s->missing_value(t)
+                        }
+                        s->wide_result(wide_negated(x))
+                    }
+                    return t
                 }
                 if t.is_int() {
                     return s->integer_unary(src, a, e, t, operand, false)
@@ -1147,7 +1207,10 @@ fn (s: mut Walk)->types_expr(
                         if rhs_id != null && want != any {
                             let given: checked::Type = s.out.expr(rhs_id).type
                             if (
-                                (given.is_float() || (given.is_int() && whole_literal(a, k.lhs)))
+                                (
+                                    given.is_float()
+                                    || (given.is_integer() && whole_literal(a, k.lhs))
+                                )
                                 && b.never_converts(given, want, false)
                             ) {
                                 // The number would take that type, and the operation with it.
@@ -1654,15 +1717,24 @@ fn (s: mut Walk)->types_expr(
             var constants = false
             var folded = false
             var result: checked::Type = left
-            if left.is_lanes() {
-                if rhs_id == null || s.out.expr(rhs_id).type != left {
-                    return s->stop(18)
-                }
-                if !tables::lane_operator(left, op) {
-                    return s->lane_fault(b, src, a, e, left)
-                }
-                if op.is_comparison() {
-                    result = left.mask_of()
+            // Vector comparisons produce masks. Split integers use the usual comparison rules,
+            // including lifting the left side when the right side is optional.
+            if left.is_split() && (left.is_lanes() || !op.is_comparison()) {
+                if left.is_number() {
+                    if lhs_id == null || rhs_id == null {
+                        return s->missing_value(result)
+                    }
+                    return s->wide_operation(src, a, k.rhs, left, op, lhs_id, rhs_id, k.op_start)
+                } else {
+                    if rhs_id == null || s.out.expr(rhs_id).type != left {
+                        return s->stop(18)
+                    }
+                    if !tables::lane_operator(left, op) {
+                        return s->lane_fault(b, src, a, e, left)
+                    }
+                    if op.is_comparison() {
+                        result = left.mask_of()
+                    }
                 }
             } else if op.is_comparison() {
                 result = checked::BOOL
@@ -1902,7 +1974,7 @@ fn (s: mut Walk)->types_expr(
             }
             if (
                 !told
-                && (left.is_int() || (numeric & tables::INTEGER_BOUND) != 0)
+                && (left.is_integer() || (numeric & tables::INTEGER_BOUND) != 0)
                 && op.is_comparison()
                 && op != ast::BinOp.Eq
                 && op != ast::BinOp.Ne
@@ -1958,7 +2030,7 @@ fn (s: mut Walk)->types_expr(
                 if constants && s->parameter_literal(b, src, a, e, result) {
                     return s->missing_value(result)
                 }
-                if s->parameter_zero(src, a, op, k.rhs, b.types.param_numeric_bound(result), "") {
+                if s->parameter_zero(mut b, src, a, op, k.rhs, rhs, "") {
                     return s->missing_value(result)
                 }
                 if !constants {
@@ -2848,7 +2920,8 @@ fn (s: mut Walk)->operator_call(
 }
 
 fn (s: Walk).runtime_number(id: checked::ExprId) bool {
-    match s.out.expr(id).kind {
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
         // Generic binary and negation nodes have a runtime input unless they are recorded. Keep
         // that proof through compound expressions.
         checked::ExprKind.Local,
@@ -2864,6 +2937,9 @@ fn (s: Walk).runtime_number(id: checked::ExprId) bool {
         checked::ExprKind.Binary, checked::ExprKind.Neg, checked::ExprKind.BitNot => {
             return !s.parameter_constants.contains(id.index)
         }
+        // A wrapping cast of a constant need not have a parameter_constants entry of its own.
+        checked::ExprKind.Convert => return s.runtime_operand(k.operand)
+        checked::ExprKind.WrapConvert => return s.runtime_operand(k.operand)
         _ => return false
     }
 }
@@ -2876,7 +2952,7 @@ fn width_dependent_cast(bounds: u8, value: Exact, width: target::Width) bool {
         return false
     }
     var fits: ?bool = null
-    for t in checked::INTEGERS {
+    for t in checked::WORD_INTEGERS {
         if !tables::numeric_admits(bounds, t) {
             continue
         }

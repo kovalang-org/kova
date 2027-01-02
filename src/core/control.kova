@@ -28,6 +28,7 @@ struct CountedLoop {
 
 // A range after its bounds.
 struct RangeState {
+    type: checked::Type,
     loop: CountedLoop,
     index: ValueId,
     limit: ValueId,
@@ -401,6 +402,39 @@ fn (w: mut BodyLowering)->loop_end(
 }
 
 // A range's bounds, one at a time; after the last, its head, its test and its body.
+fn (w: mut BodyLowering)->range_compare(
+    b: checked::Bodies,
+    t: checked::Type,
+    op: ast::BinOp,
+    bounds: [2]ValueId,
+) ValueId!LowerFault {
+    if t.is_wide_int() {
+        return try w->wide_test(b, t, op, bounds[0], bounds[1])
+    }
+    let kind: ?Comparison = comparison(op)
+    if kind == null {
+        return LowerFault.BadPlan
+    }
+    return w.graph->compare(kind, bounds[0], bounds[1])
+}
+
+fn (w: mut BodyLowering)->range_advance(
+    b: checked::Bodies,
+    t: checked::Type,
+    counter: ValueId,
+    one: ValueId,
+    reversed: bool,
+) ValueId!LowerFault {
+    if t.is_wide_int() {
+        return try w->wide_advance(b, t, counter, one, reversed)
+    }
+    var kind: Arithmetic = Arithmetic.Add
+    if reversed {
+        kind = Arithmetic.Sub
+    }
+    return w->arithmetic(w.graph.lane(counter), kind, [counter, one])
+}
+
 fn (w: mut BodyLowering)->range_bounds(
     m: checked::Module,
     body: Lowered,
@@ -420,7 +454,12 @@ fn (w: mut BodyLowering)->range_bounds(
         }
         _ => panic("not a range frame")
     }
-    let bound: ValueId = try v.lane()
+    let bound: ValueId
+    if range.type.is_wide_int() {
+        bound = try w->wide_bound_copy(range.type, v)
+    } else {
+        bound = try v.lane()
+    }
     if earlier == null {
         w.frames->push(LowerFrame.RangeBounds{ site: site, range: range, first: bound })
         w->evaluate(range.end, false)
@@ -452,29 +491,24 @@ fn (w: mut BodyLowering)->range_bounds(
     } else {
         bounds = [counter, limit]
     }
-    let below: Comparison
+    var below: ast::BinOp = ast::BinOp.Lt
     if range.inclusive {
-        below = Comparison.Le
-    } else {
-        below = Comparison.Lt
+        below = ast::BinOp.Le
     }
-    let more: ValueId = w.graph->emit(Lane.Bool, Op.Compare{ kind: below, pair: bounds })
+    let more: ValueId = try w->range_compare(m.bodies, range.type, below, bounds)
     w.graph->end(Term.Branch{ cond: more, yes: pass, no: done })
     w.graph->begin(pass)
     // A reversed exclusive range carries the end just past the next item. Trim it only on the
     // nonempty path, where subtraction is in bounds.
-    let one: ValueId = w.graph->emit(lane, Op.Iconst{ bits: 1 })
+    let one: ValueId
     let index: ValueId
+    if lane == Lane.Ptr {
+        one = try w->wide_unit(range.type)
+    } else {
+        one = w.graph->emit(lane, Op.Iconst{ bits: 1 })
+    }
     if range.reversed && !range.inclusive {
-        index = w.graph->emit(
-            lane,
-            Op.Arithmetic{
-                kind: Arithmetic.Sub,
-                pair: [counter, one],
-                checked_at: null,
-                overflow_at: null,
-            },
-        )
+        index = try w->range_advance(m.bodies, range.type, counter, one, true)
     } else {
         index = counter
     }
@@ -491,9 +525,14 @@ fn (w: mut BodyLowering)->range_bounds(
         if cell == null {
             return LowerFault.BadFacts
         }
-        w->write(cell, index)
+        if lane == Lane.Ptr {
+            w.graph->copy_at(cell, 0, index, 0, range.type.wide_words() * 8)
+        } else {
+            w->write(cell, index)
+        }
     }
     let state = RangeState{
+        type: range.type,
         loop: CountedLoop{ head: head, step: step, done: done },
         index: index,
         limit: limit,
@@ -527,9 +566,11 @@ fn (w: mut BodyLowering)->range_end(
     if w->begin_step(range.loop.step) {
         if range.inclusive {
             // Do not step past the final endpoint, even on continue.
-            let at_end: ValueId = w.graph->emit(
-                Lane.Bool,
-                Op.Compare{ kind: Comparison.Eq, pair: [range.index, range.limit] },
+            let at_end: ValueId = try w->range_compare(
+                m.bodies,
+                range.type,
+                ast::BinOp.Eq,
+                [range.index, range.limit],
             )
             let advance: BlockId = w.graph->block([])
             w.graph->end(Term.Branch{ cond: at_end, yes: range.loop.done, no: advance })
@@ -539,20 +580,12 @@ fn (w: mut BodyLowering)->range_end(
         if range.reversed && !range.inclusive {
             next = range.index
         } else {
-            let kind: Arithmetic
-            if range.reversed {
-                kind = Arithmetic.Sub
-            } else {
-                kind = Arithmetic.Add
-            }
-            next = w.graph->emit(
-                w.graph.lane(range.index),
-                Op.Arithmetic{
-                    kind: kind,
-                    pair: [range.index, range.one],
-                    checked_at: null,
-                    overflow_at: null,
-                },
+            next = try w->range_advance(
+                m.bodies,
+                range.type,
+                range.index,
+                range.one,
+                range.reversed,
             )
         }
         w.graph->end(Term.Jump{ to: range.loop.head, args: w.payloads->add_values([next]) })
@@ -602,6 +635,8 @@ fn (w: mut BodyLowering)->match_subject(
             return LowerFault.BadFacts
         }
         try w->match_strings(m.bodies, state, home)
+    } else if source.is_wide_int() {
+        try w->match_wide(m.bodies, state, source, subject)
     } else {
         try w->match_scalars(m, state, source, subject, plan)
     }
@@ -1442,17 +1477,9 @@ fn (w: mut BodyLowering)->finish_store(
             let row: checked::Boundary = try binding_boundary(m, body, site)
             let rhs: checked::ValueRow = try value_of(m.bodies, body, row.input)
             value = try w->compound_call(m, plan, x.func, [old, input], rhs, x.loc)
-        } else if x.type.is_lanes() {
+        } else if x.type.is_split() {
             let ty = checked::ValueType{ source: x.type, .. }
-            value = try w->vector_binary(
-                m.bodies,
-                ty,
-                op,
-                x.type,
-                old.address(),
-                input.address(),
-                x.loc,
-            )
+            value = try w->vector_binary(m, ty, op, x.type, old.address(), input.address(), x.loc)
         } else {
             let lane: ?Lane = scalar_lane(x.type, w.graph.width)
             if lane == null {

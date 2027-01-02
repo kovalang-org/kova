@@ -56,6 +56,8 @@ test "C sizes and constants" {
 | C type | Kova type |
 |---|---|
 | `int`, `long`, `int64_t`, ... | fixed-width integer of that size and sign (`i32`, `i64`) |
+| `unsigned __int128` (`kova_u128`), `__int128` (`kova_i128`) | `u128`, `i128` |
+| `struct kova_u256`, `struct kova_i256` | `u256`, `i256` |
 | `size_t` / `char` | `usize` / `u8` |
 | `float`, `double`, `bool` | `f32`, `f64`, `bool` |
 | `T*`, `const T*` (result or field) | `?Ptr<T>` |
@@ -73,11 +75,14 @@ test "C sizes and constants" {
 
 - Test an optional buffer first: `if pixels != null { c::show(mut pixels) }`. C can write the items, not replace the buffer.
 - Any other `String` for a `const char*` is `c-string`: convert with `ptr::CString.from(own s) ?ptr::CString`, null when `s` holds a NUL byte. It doesn't copy.
-- Variadic arguments (`c::printf`) take typed numbers, C strings, pointers and `null`. A bare integer literal or `c::` constant needs its C type written: `c::fcntl(fd, c::F_SETFD, i32(c::FD_CLOEXEC))` (else `untyped-literal`). A float literal passes as a `double`.
+- Variadic arguments (`c::printf`) take typed numbers of at most 64 bits, C strings, pointers and `null`. A bare integer literal or `c::` constant needs its C type written: `c::fcntl(fd, c::F_SETFD, i32(c::FD_CLOEXEC))` (else `untyped-literal`). A float literal passes as a `double`.
 - `c::` types stay inside the package: a `pub` signature or field in a module other packages import can't name one (`c-in-pub`). A `pub const` may take its value from a `c::` number.
 
 ## C Types and Handles
 
+Use the generated header for the [128- and 256-bit integers](#calling-c). All four types have 16-byte alignment. Without `__int128` support, C can pass pointers to the 128-bit types but can't read them or pass or return them by value.
+
+The two 256-bit structs each hold `uint64_t words[4]`, least significant word first. The signed type uses two's complement. Don't cast a plain array's address: it may not be aligned.
 - A C struct or union is named by its typedef when it has one (`c::div_t`, `c::z_stream`). A tagged one with no typedef is `c::struct_timespec`, `c::union_sigval`.
 - C structs have no literal (`c-literal`): make one with `c::T.zero()`, then assign fields with `.`. A `char name[N]` field is `[N]u8`. A C struct is plain data, copied by `=`.
 - A C struct that C keeps a pointer to must not move: hold it in an `indirect` field (`strm: indirect c::z_stream`).
@@ -128,6 +133,8 @@ Read a union member with `u.field`, with no extra mark. All members are one plac
 After `.` on a C value, C field names include keywords, fields promoted from anonymous members, and object-like macros that expand to a field path. For an indexed or computed macro, put a `static inline` accessor in `c.h`.
 
 Read or assign a packed field normally. An argument that only reads an off-alignment field, or a slice of it, is an aligned copy. A `mut` argument for an off-alignment field uses a temporary copy and writes it back; taking its address with `ptr::of` is `off-alignment`. Bit-fields and fields without a Kova type can be carried in a whole C value, but need a C accessor to read or change them individually. A struct or union with an unnamed bit-field that GCC and Clang pass differently on the target, as `union { float value; unsigned : 0; }` on Linux, can't cross by value to or from C (`c-by-value`): pass its address, `mut` in Kova and a pointer in C.
+
+A bit-field declared with `__int128` or `unsigned __int128` is an exception: Kova can't hold the whole struct or union (`not-built`). Keep it in C and pass a pointer to it instead.
 
 On x86-64 Linux, GCC and Clang can disagree on how to pass a packed struct or union (`c-by-value`). A byte followed by a struct of `unsigned` bit-fields puts that struct off alignment. In an array of five-byte packed structs starting with a four-byte integer, the second integer is off alignment. In both cases pass the whole value by address. This restriction doesn't apply to plain packed structs of integers or to values larger than 16 bytes.
 
@@ -225,7 +232,7 @@ Every named function, method, `export c fn`, `c fn`, `cleanup` or `test` whose o
 - `src: []u8` gives C `const uint8_t *src, size_t src_len`. For strings and slices, `(NULL, 0)` means empty. NULL with a nonzero length or for a required pointer panics at entry. To distinguish absent from empty, use `?Ptr<u8>` and a length, not `?[]u8`. Check for `null` before reading.
 - An `export c fn` can't return `T!E`, `String` or a slice (`export-type`): return a status and write results through `mut` parameters or a caller's `mut []u8`. A number, `bool` or `export c struct` is returned as a copy, also when written `in` a parameter; no other result can be `in` one. To give C a new object or NULL, as a constructor that may fail does, return `?T`: `return null` gives NULL.
 - A type C holds only as an opaque pointer has no mark: the header declares it from the signatures that name it. `c struct` and `export c struct` have C layout and are copied: fields are numbers, `bool` or other `c struct`s, at least one. An exported signature or an `export c struct`'s field that names a plain `c struct` is `export-type`: C's callers need its fields, so write `export c struct`.
-- `export c const TALLY_OK: i32 = 0` becomes `#define TALLY_OK INT32_C(0)`. Fixed-width integers only; the name starts with the package name in capitals (`export-name`).
+- `export c const TALLY_OK: i32 = 0` becomes `#define TALLY_OK INT32_C(0)`. The name starts with the package name in capitals (`export-name`). Only fixed-width integers through 64 bits can be exported as constants. Return a wider value from an `export c fn` instead.
 - To call a function pointer C hands you, declare the parameter or field as `c fn(...)` (`?c fn(...)` if NULL is allowed) and use `ptr::call` in a marked function (`tally_visit` below). Pass a slice as one argument in Kova; C gets its address and length as two arguments. A `ctx` that C passes back must stay valid while C holds it.
 - An `export c fn` that itself calls `c::...` or `ptr::call` has its [C call mark](#c-call-marks) on the line above, as `tally_visit` does; one that only calls Kova has none.
 
@@ -283,6 +290,8 @@ int main(void) {
 On Linux, run `kova build` then `cc host.c kova-out/dev/libtime.a -o host && ./host`.
 
 An `export c const` appears in the generated C header as a typed macro. Its name starts with the uppercased package name and `_`, and cannot collide with a standard C or POSIX macro (`export-name`).
+
+The header reserves `kova_u128` and `kova_i128` for its own types. Don't use them as exported parameter or field names (`export-name`).
 
 An `export c fn` name cannot be `main`, a C or C++ keyword, end in `_t`, collide with a standard header macro, take a reserved library symbol or begin with `posix_` or `pthread_`. A `c fn`, whose name C never sees, only can't be `main`.
 

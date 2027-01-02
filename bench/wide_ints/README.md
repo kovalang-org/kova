@@ -12,7 +12,7 @@ One [scoreboard](../README.md) program takes `pidigits` or `mulhash`. All four p
 | [Go](go/main.go) | Slice of 64-bit limb triples, with `bits.Mul64`, `bits.Add64` and `bits.Sub64` | `bits.Mul64` |
 | [Rust](rust/src/main.rs) | `Vec` of 64-bit limb triples, with `u128` intermediates | `u128` |
 
-Kova has no integer type wider than 64 bits. In `pidigits`, 32-bit limbs take about twice as many limb updates as 64-bit limbs for the same digits, but the small factors let each update fit in one `u64` without splitting or recombining limbs. This was faster than using split 64-bit limbs in Kova. The Kova lane keeps release checks on; only operations that discard bits use wrapping forms.
+The Kova `pidigits` lane uses 32-bit limbs. They take about twice as many limb updates as 64-bit limbs for the same digits, but the small factors let each update fit in one `u64` without splitting or recombining limbs. This was faster than using split 64-bit limbs in Kova. The Kova lane keeps release checks on; only operations that discard bits use wrapping forms.
 
 To measure the cost of splitting arithmetic in C, build with `-DSPLIT_LIMBS` in addition to the usual flags. This matches Kova's 32-bit limbs, 64-bit intermediates and carries without adding Kova's safety checks. It also splits each hash product into four 32-bit partial products and a wrapping multiply. It is not a scoreboard lane.
 
@@ -21,6 +21,20 @@ From the repository root:
 ```sh
 python3 bench/bench.py bench/out/wide-ints-check --kova "$(command -v kova)" --smoke --only wide_ints
 ```
+
+## Checking word arithmetic on another target
+
+The `wide_words_*` cases in `tests/cases/native` fold each word of each result into a digest. `python3 bench/wide_ints/portable.py` computes the reference digests with Python integers. The cases cover every shift amount, values around powers of two, and 100,000 random pairs per width and sign. The cast matrix has separate expectations for 32-bit and 64-bit pointers.
+
+For a full run, switch all four arithmetic cases to ten million pairs. Both expected digests are in each case. This command edits the iteration counts in the checkout; switch them back after running the target's case lane in development and release. For example, to run the full browser replay (Node, Chrome and Firefox):
+
+```sh
+python3 bench/wide_ints/portable.py --set-count 10000000
+python3 bench/wide_ints/browser_words.py kova-out/compiler/bin/kova
+python3 bench/wide_ints/portable.py --set-count 100000
+```
+
+To recompute the full reference digests instead of switching cases, run `python3 bench/wide_ints/portable.py 10000000`.
 
 ## Extended comparison
 

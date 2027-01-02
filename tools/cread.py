@@ -10,11 +10,11 @@ from bootstrap import seed
 
 HEADER = '5277619042b82f1488ef37b1e6c0823176ccd4647420de8ed222cbb8bccdd04d'
 ARCHIVES = {
-    'macos-arm64': 'd22bbc044309ce475b969f230badc00917c15e586353e77ab21b1d82158c8e41',
-    'linux-arm64': '5d3610ce47e2ede6dc8019db3e57ca726ffdc1eb4cb8899d34ac4eb1130a6b11',
-    'linux-x86_64': 'b58ae8fc8168f5b2499c6f33992e7f9bc1452a5415fdd4c0c462a2f38fb0e5c3',
-    'windows-arm64': '3cf737e2428c7e01aa3637dd3e0fa351101a8475dfdf5ae477bc0ece3ef8a4d7',
-    'windows-x86_64': 'e67a9effc09c2c974a55d9849982c64d01b17b2d750aab95e18d030af508cd72',
+    'macos-arm64': 'f168b0e52eadccd8ba9ed9070e132a35cb48774a4d3a01ddfb31eaaaafb52de7',
+    'linux-arm64': '1d57dc6952a4d40de3025d724ae03a301d80f5a914a33aeb6915fd1840e46b38',
+    'linux-x86_64': 'fecb2e591d8bf10b3dfa93e6bb331f9092b9a74fe109d923fe202e97b13a7e69',
+    'windows-arm64': '68632231cf6656b72b42416daf532ae2d87f134866000ebd76e005aa06221d9d',
+    'windows-x86_64': 'fbb85e5cd0efa800c3cb6a2f94f535f862722bd140f9d5ada4e9ded536404725',
 }
 
 

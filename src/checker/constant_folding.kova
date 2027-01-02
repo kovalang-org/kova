@@ -7,7 +7,6 @@ import kova_compiler::host
 import kova_compiler::lexer
 import kova_compiler::parser
 import kova_compiler::tables
-import kova_compiler::target
 
 pub fn (c: mut Rules)->fold_value(
     reporting: bool,
@@ -85,58 +84,12 @@ fn float_operation(t: checked::Type, op: ast::BinOp, a: f64, b: f64) f64 {
     }
 }
 
-fn (x: Exact).wrap_to(t: checked::Type, width: target::Width) Exact {
-    // The modulus is a power of two at most 2^64. Only the low limb contributes.
-    let mask: u64 = u64.MAX >> (64 - u64(t.bits(width)))
-    var low: u64 = x.lo
-    if x.negative {
-        low = 0 -% low
-    }
-    low &= mask
-    if low > t.max(width).magnitude {
-        return Exact{ negative: true, lo: (0 -% low) & mask, .. }
-    }
-    return Exact{ lo: low, .. }
-}
-
 pub fn (c: Rules).wider_type(
     t: checked::Type,
     lo: checked::Int128,
     hi: checked::Int128,
 ) ?checked::Type!tables::BodyError {
-    let signed: [_]checked::Type = [
-        checked::TYPE_I8,
-        checked::TYPE_I16,
-        checked::TYPE_I32,
-        checked::TYPE_I64,
-    ]
-    let unsigned: [_]checked::Type = [
-        checked::TYPE_U8,
-        checked::TYPE_U16,
-        checked::TYPE_U32,
-        checked::TYPE_U64,
-    ]
-    let low = Exact.of_bits(lo)
-    let high = Exact.of_bits(hi)
-    let signed_first: bool = t.is_signed() || low.negative
-    for pass in 0..<2 {
-        let list: [4]checked::Type
-        if (pass == 0) == signed_first {
-            list = signed
-        } else {
-            list = unsigned
-        }
-        for candidate in list {
-            if (
-                candidate.bits(c.width()) >= t.bits(c.width())
-                && !(low < Exact.of_bound(candidate.min(c.width())))
-                && !(Exact.of_bound(candidate.max(c.width())) < high)
-            ) {
-                return candidate
-            }
-        }
-    }
-    return null
+    return wider_type(t, Exact.of_bits(lo), Exact.of_bits(hi), c.width())
 }
 
 struct SignatureAccess {
@@ -415,6 +368,7 @@ fn (c: mut Rules)->const_form(
     let k: ast::ExprKind = node.kind
     match k {
         ast::ExprKind.Int,
+        ast::ExprKind.LargeInt,
         ast::ExprKind.Float,
         ast::ExprKind.Bool,
         ast::ExprKind.String,
@@ -791,48 +745,7 @@ fn (c: mut Rules)->fold(
         }
         _ => {}
     }
-    let r: ?RulesFolded = try c->fold_value(true, v, types)
-    if r == null {
-        return null
-    }
-    match r {
-        RulesFolded.Int => {
-            let x: Exact = r.value
-            var bits = checked::Int128{ low: x.lo, high: x.hi }
-            if x.negative {
-                bits.low = ~x.lo +% 1
-                bits.high = ~x.hi +% u64(bits.low == 0)
-            }
-            return c->new_expr(t, checked::ExprKind.Int{ value: bits })
-        }
-        RulesFolded.Float => {
-            return c->new_expr(t, checked::ExprKind.Float{ bits: f64.to_bits(r.value) })
-        }
-        RulesFolded.Bool => {
-            return c->new_expr(checked::BOOL, checked::ExprKind.Bool{ value: r.value })
-        }
-        RulesFolded.StringValue => {
-            return c->new_expr(checked::STRING, checked::ExprKind.String{ text: r.value })
-        }
-        RulesFolded.Span => {
-            let bits = checked::Int128{ low: u64.wrap(r.value), high: u64.wrap(r.value >> 63) }
-            let n: checked::ExprId = c->new_expr(
-                checked::TYPE_I64,
-                checked::ExprKind.Int{ value: bits },
-            )
-            match k {
-                checked::ExprKind.StructLit => return try c->span_of(n, k.loc)
-                _ => panic("span constructor expected")
-            }
-        }
-        RulesFolded.Deferred => {
-            if needed == null {
-                needed.* = r.param
-            }
-            return c->new_expr(t, k)
-        }
-        RulesFolded.Overflow => panic("declaration overflow should have been reported")
-    }
+    return try c->fold_leaf(v, t, k, types, mut needed)
 }
 
 fn (c: mut Rules)->is_new_container(call: checked::Call, t: checked::Type) bool!tables::BodyError {
@@ -1030,22 +943,19 @@ pub fn (c: mut Rules)->fold_step(
     let open: bool = try c->fold_types_is_open(types, reporting, t)
     let k: checked::ExprKind = row.kind
     match k {
+        checked::ExprKind.WideInt => {
+            return RulesFolded.WideInt{ words: c.out.integer_words(k.words) }
+        }
         checked::ExprKind.Int => {
             if open {
                 return RulesFolded.Deferred{ param: t }
             }
             let n = Exact.of_bits(k.value)
+            if t.is_wide_int() {
+                return RulesFolded.WideInt{ words: sign_extended(k.value) }
+            }
             if t.is_float() {
-                let magnitude: f64
-                if t == checked::TYPE_F32 {
-                    magnitude = f64(f32(n.lo))
-                } else {
-                    magnitude = f64(n.lo)
-                }
-                if n.negative {
-                    return RulesFolded.Float{ value: -magnitude }
-                }
-                return RulesFolded.Float{ value: magnitude }
+                return RulesFolded.Float{ value: n.word_float(t) }
             }
             return RulesFolded.Int{ value: n }
         }
@@ -1068,33 +978,17 @@ pub fn (c: mut Rules)->fold_step(
             if !t.is_number() {
                 return null
             }
+            if t.is_wide_int() {
+                return RulesFolded.WideInt{
+                    words: wide_limit(t, k.which == checked::TypeConst.Min),
+                }
+            }
             if t.is_int() {
-                if k.which == checked::TypeConst.Min {
-                    return RulesFolded.Int{ value: Exact.of_bound(t.min(c.width())) }
+                return RulesFolded.Int{
+                    value: word_limit(t, k.which == checked::TypeConst.Min, c.width()),
                 }
-                return RulesFolded.Int{ value: Exact.of_bound(t.max(c.width())) }
             }
-            let bits: u64
-            match k.which {
-                checked::TypeConst.Inf => bits = INF_BITS
-                checked::TypeConst.Nan => bits = NAN_BITS
-                checked::TypeConst.Max => {
-                    if t == checked::TYPE_F32 {
-                        bits = F32_MAX_BITS
-                    } else {
-                        bits = F64_MAX_BITS
-                    }
-                }
-                checked::TypeConst.Epsilon => {
-                    if t == checked::TYPE_F32 {
-                        bits = F32_EPSILON_BITS
-                    } else {
-                        bits = F64_EPSILON_BITS
-                    }
-                }
-                checked::TypeConst.Min => panic("a float has no MIN constant")
-            }
-            return RulesFolded.Float{ value: f64.from_bits(bits) }
+            return RulesFolded.Float{ value: f64.from_bits(float_member(t, k.which)) }
         }
         checked::ExprKind.Float => return RulesFolded.Float{ value: f64.from_bits(k.bits) }
         checked::ExprKind.Bool => return RulesFolded.Bool{ value: k.value }
@@ -1117,6 +1011,9 @@ pub fn (c: mut Rules)->fold_step(
             }
             match x {
                 RulesFolded.Deferred => return x
+                RulesFolded.WideInt => {
+                    return RulesFolded.WideInt{ words: wide_inverted(x.words, t) }
+                }
                 _ => {}
             }
             if !t.is_int() {
@@ -1139,6 +1036,17 @@ pub fn (c: mut Rules)->fold_step(
             }
             match x {
                 RulesFolded.Deferred => return x
+                RulesFolded.WideInt => {
+                    return try c->fold_binary(
+                        reporting,
+                        ast::BinOp.Sub,
+                        RulesFolded.WideInt{ words: [4]u64.filled(0) },
+                        x,
+                        t,
+                        k.loc,
+                        types.body,
+                    )
+                }
                 RulesFolded.Float => return RulesFolded.Float{ value: -x.value }
                 RulesFolded.Span => {
                     let nanos = Exact.of_bits(
@@ -1186,7 +1094,31 @@ pub fn (c: mut Rules)->fold_step(
             if open {
                 return RulesFolded.Deferred{ param: t }
             }
-            if !(t.is_number() && from.is_number()) && !(t.is_int() && from == checked::BOOL) {
+            if !(t.is_number() && from.is_number()) && !(t.is_integer() && from == checked::BOOL) {
+                return null
+            }
+            if t.is_wide_int() || from.is_wide_int() {
+                let result: ?RulesFolded = x.converted_wide(from, t, c.width(), false)
+                if result != null {
+                    match result {
+                        RulesFolded.Float => {
+                            return try c->folded_float(reporting, result.value, t, k.loc)
+                        }
+                        _ => return result
+                    }
+                }
+                if reporting {
+                    let at: u32 = try c.loc_offset(k.loc)
+                    let name: String = try c->type_text(t)
+                    c->report(
+                        at,
+                        "constant-range",
+                        "the value doesn't fit in `${name}`",
+                        "correct the value, or use a type that holds it",
+                    )
+                } else if types.body {
+                    return RulesFolded.Overflow
+                }
                 return null
             }
             if t.is_float() {
@@ -1205,19 +1137,7 @@ pub fn (c: mut Rules)->fold_step(
                             return null
                         }
                     }
-                    RulesFolded.Int => {
-                        let magnitude: f64
-                        if t == checked::TYPE_F32 {
-                            magnitude = f64(f32(x.value.lo))
-                        } else {
-                            magnitude = f64(x.value.lo)
-                        }
-                        if x.value.negative {
-                            f = -magnitude
-                        } else {
-                            f = magnitude
-                        }
-                    }
+                    RulesFolded.Int => f = x.value.word_float(t)
                     _ => panic("float conversion expects a number")
                 }
                 return try c->folded_float(reporting, f, t, k.loc)
@@ -1239,10 +1159,15 @@ pub fn (c: mut Rules)->fold_step(
             if open {
                 return RulesFolded.Deferred{ param: t }
             }
+            let original: checked::Type = c.out.expr(k.operand).type
+            let from: checked::Type = try c->fold_types_ty(types, reporting, original)
+            if t.is_wide_int() || from.is_wide_int() {
+                return x.converted_wide(from, t, c.width(), true)
+            }
             match x {
                 RulesFolded.Int => {
                     if t.is_int() {
-                        return RulesFolded.Int{ value: x.value.wrap_to(t, c.width()) }
+                        return RulesFolded.Int{ value: x.value.wrapped_to(t, c.width()) }
                     }
                 }
                 _ => {}
@@ -1343,6 +1268,26 @@ pub fn (c: mut Rules)->fold_binary(
         _ => {}
     }
     match l {
+        RulesFolded.WideInt => {
+            let y: [4]u64
+            match r {
+                RulesFolded.WideInt => y = r.words
+                _ => panic("expected a wide integer operand")
+            }
+            if op.is_comparison() {
+                return RulesFolded.Bool{ value: wide_compare(t, op, l.words, y) }
+            }
+            let result: ?[4]u64 = wide_step(t, op, l.words, y)
+            if result != null {
+                return RulesFolded.WideInt{ words: result }
+            }
+            if reporting {
+                let at: u32 = try c.loc_offset(site)
+                c->report(at, "constant-range", wide_fault(t, op), "correct the value")
+                return null
+            }
+            return RulesFolded.Overflow
+        }
         RulesFolded.Span, RulesFolded.Deferred, RulesFolded.Overflow => {
             panic("unresolved constant operand")
         }
@@ -1423,9 +1368,15 @@ pub fn (c: mut Rules)->fold_binary(
                 ast::BinOp.Add => z = x + y
                 ast::BinOp.Sub => z = x - y
                 ast::BinOp.Mul => z = x * y
-                ast::BinOp.AddWrap => return RulesFolded.Int{ value: (x + y).wrap_to(t, c.width()) }
-                ast::BinOp.SubWrap => return RulesFolded.Int{ value: (x - y).wrap_to(t, c.width()) }
-                ast::BinOp.MulWrap => return RulesFolded.Int{ value: (x * y).wrap_to(t, c.width()) }
+                ast::BinOp.AddWrap => {
+                    return RulesFolded.Int{ value: (x + y).wrapped_to(t, c.width()) }
+                }
+                ast::BinOp.SubWrap => {
+                    return RulesFolded.Int{ value: (x - y).wrapped_to(t, c.width()) }
+                }
+                ast::BinOp.MulWrap => {
+                    return RulesFolded.Int{ value: (x * y).wrapped_to(t, c.width()) }
+                }
                 ast::BinOp.Div, ast::BinOp.Rem => {
                     if y.is_zero() {
                         if reporting {
@@ -1460,7 +1411,7 @@ pub fn (c: mut Rules)->fold_binary(
                     if moved == null {
                         panic("a checked shift fits in two words")
                     }
-                    return RulesFolded.Int{ value: moved.wrap_to(t, c.width()) }
+                    return RulesFolded.Int{ value: moved.wrapped_to(t, c.width()) }
                 }
                 _ => panic("expected an integer operator")
             }
@@ -1470,7 +1421,7 @@ pub fn (c: mut Rules)->fold_binary(
             if reporting {
                 let wrapping: ?ast::BinOp
                 if body {
-                    wrapping = try c.wrapping_op(op)
+                    wrapping = wrapping_op(op)
                 } else {
                     wrapping = null
                 }
@@ -1484,12 +1435,7 @@ pub fn (c: mut Rules)->fold_binary(
 }
 
 pub fn (_: Rules).wrapping_op(op: ast::BinOp) ?ast::BinOp!tables::BodyError {
-    match op {
-        ast::BinOp.Add => return ast::BinOp.AddWrap
-        ast::BinOp.Sub => return ast::BinOp.SubWrap
-        ast::BinOp.Mul => return ast::BinOp.MulWrap
-        _ => return null
-    }
+    return wrapping_op(op)
 }
 
 pub fn (c: mut Rules)->folded_span(
@@ -1518,42 +1464,7 @@ pub fn (c: mut Rules)->int_range(
     text: String,
     wrapping: ?ast::BinOp,
 ) !tables::BodyError {
-    var lo: Exact = x
-    var hi: Exact = x
-    for o in operands {
-        if o < lo {
-            lo = o
-        }
-        if hi < o {
-            hi = o
-        }
-    }
-    let all = Range.whole()
-    if lo < all.lo {
-        lo = all.lo
-    } else if all.hi < lo {
-        lo = all.hi
-    }
-    if hi < all.lo {
-        hi = all.lo
-    } else if all.hi < hi {
-        hi = all.hi
-    }
-    let wider: ?checked::Type = try c.wider_type(t, lo.bits(), hi.bits())
-    var range_fix = "correct the value: no integer type holds it and its operands"
-    if wider != null {
-        range_fix = "correct the value, or use a type that holds it, such as `${try c->type_text(wider)}`"
-    }
-    let bound: ?String = size_bound(t, x)
-    if bound != null {
-        range_fix = "write `${bound}`, which fits on every target, or ${range_fix}"
-    }
-    let fix: String
-    if wrapping != null {
-        fix = "${range_fix}; if wrapping is intended, use `${wrapping.symbol()}`"
-    } else {
-        fix = own range_fix
-    }
+    let fix: String = range_fix(t, c.width(), x, operands, wrapping)
     let at: u32 = try c.loc_offset(site)
     let message = "${text} is ${x.text()}, which doesn't fit in `${try c->type_text(t)}`, which holds ${Exact.of_bound(t.min(c.width())).text()} to ${Exact.of_bound(t.max(c.width())).text()}"
     c->report(at, "constant-range", own message, own fix)

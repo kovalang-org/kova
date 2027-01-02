@@ -26,6 +26,7 @@ fn (s: mut Walk)->pattern_rules(src: diag::Source, a: ast::Arena, e: ast::ExprRe
 // Alternative keys and their target blocks are parallel runs. A wildcard contributes only the last
 // block; the null arm has its own block ID.
 struct WalkPatterns {
+    wide: List<WideInterval> = List<WideInterval>.new(),
     extra_strings: Set<String> = Set<String>.new(),
     integers: Set<u64> = Set<u64>.new(),
     extra_values: Exact = Exact{ .. },
@@ -109,7 +110,7 @@ fn (p: mut WalkPatterns)->range_key(
 ) bool {
     let start: ?ast::ExprRef = r.start
     let end: ?ast::ExprRef = r.end
-    if !t.is_int() {
+    if !t.is_integer() {
         return false
     }
     for bound in [start, end] {
@@ -124,6 +125,9 @@ fn (p: mut WalkPatterns)->range_key(
     }
     if r.bare && !s.recover_syntax {
         return false
+    }
+    if t.is_wide_int() {
+        return p->wide_range(mut s, mut b, src, a, t, start, end, r.inclusive, pattern)
     }
     let lo: ?Exact = s->pattern_bound(mut b, src, a, start, t, pattern)
     if lo == null {
@@ -209,6 +213,9 @@ fn (s: mut Walk)->invalid_bound(
 // Whether no value of `t` is left. A `_` after such arms is unreachable only if it is so at every
 // width: after `0..=0xffff_ffff` a `usize` of 64 bits needs it.
 fn (p: WalkPatterns).covers(t: checked::Type, width: target::Width) bool {
+    if t.is_wide_int() {
+        return p.wide_covers(t)
+    }
     if !t.is_int() {
         return false
     }
@@ -454,6 +461,10 @@ fn (s: mut Walk)->constant_key(
     }
     let k: checked::ExprKind = s.out.expr(id).kind
     match k {
+        checked::ExprKind.WideInt => {
+            let words: [4]u64 = s.out.integer_words(k.words)
+            return p->wide_key(mut s, src, a.expr(e).start, t, words, words)
+        }
         checked::ExprKind.Int => {
             p->integer_key(k.value)
             return true
@@ -857,9 +868,11 @@ fn unbound_pattern(src: diag::Source, a: ast::Arena, p: ast::Pattern) bool {
             let k: ast::ExprKind = a.expr(p.kind.value.strip_parens(a)).kind
             match k {
                 ast::ExprKind.Name => return src.spelling(k.text) == "_"
-                ast::ExprKind.Null, ast::ExprKind.Int, ast::ExprKind.Bool, ast::ExprKind.String => {
-                    return true
-                }
+                ast::ExprKind.Null,
+                ast::ExprKind.Int,
+                ast::ExprKind.LargeInt,
+                ast::ExprKind.Bool,
+                ast::ExprKind.String => return true
                 _ => return false
             }
         }
@@ -979,7 +992,7 @@ fn (s: mut Walk)->unmatched(
     t: checked::Type,
     named: String,
 ) bool {
-    if t.is_optional() || t.is_int() || t == checked::STRING {
+    if t.is_optional() || t.is_integer() || t == checked::STRING {
         return false
     }
     s.reports->add(
@@ -1069,7 +1082,10 @@ fn (s: mut Walk)->invalid_enum_key(
                         }
                     }
                 }
-                ast::ExprKind.Int, ast::ExprKind.Bool, ast::ExprKind.String => {}
+                ast::ExprKind.Int,
+                ast::ExprKind.LargeInt,
+                ast::ExprKind.Bool,
+                ast::ExprKind.String => {}
                 _ => return false
             }
         }

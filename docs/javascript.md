@@ -117,12 +117,14 @@ For `browser-wasm`, `kova build --release` writes three files into `kova-out/bro
 | `bool` | `boolean` |
 | `String` | `string`, copied |
 | parameter `[]u8`, result `List<u8>` | `Uint8Array`, copied |
-| the same of another number, as `[]f32` | its array, as `Float32Array`, copied: `BigInt64Array` and `BigUint64Array` for 64 bits, `Int32Array` and `Uint32Array` for `isize` and `usize` |
+| the same of another number above, as `[]f32` | its array, as `Float32Array`, copied: `BigInt64Array` and `BigUint64Array` for 64 bits, `Int32Array` and `Uint32Array` for `isize` and `usize` |
 | parameter `[]String`, result `List<String>` | `string[]`, copied |
 | your struct, or a dependency's | an object of a class with the struct's name |
 | `?T` of any of these | `T \| null` |
 | result `T!E` | `T`; an error is thrown |
 | last parameter `io: std::Io` | a `Promise` of the result, and an optional last argument `options?: { signal?: AbortSignal }` |
+
+`u128`, `i128`, `u256` and `i256` don't cross directly, even as `bigint`. To exchange their values, use decimal [strings](types.md#conversions).
 
 Everything else is `export-type`, with what to write: enums, interfaces, `Map`, lists of structs, types of `std`, generic types, C's types, functions and `[N]T`. Hold such a value in a field of a struct, and give JavaScript that struct.
 

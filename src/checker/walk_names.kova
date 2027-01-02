@@ -393,7 +393,12 @@ fn (s: mut Walk)->resolve_name(
                         if target != any && (k.colons || k.arrow != null) {
                             return s->marked_member(b, src, a, e, target, text)
                         }
-                        let number: ?checked::ExprKind = number_constant(target, name, s.width)
+                        let number: ?checked::ExprKind = number_constant(
+                            mut s.out,
+                            target,
+                            name,
+                            s.width,
+                        )
                         if number != null {
                             s.notes.builtin = true
                             return s->emit(target, number)
@@ -1345,7 +1350,7 @@ fn (s: mut Walk)->resolve_name(
                                 ) {
                                     return s->stop(326)
                                 }
-                            } else if t.is_int() && !t.is_signed() && !src.in_std {
+                            } else if t.is_integer() && !t.is_signed_number() && !src.in_std {
                                 let call: ?String = hex_parse_call(t, text, src, a, args[0])
                                 if call != null {
                                     if static_type == any || s.lookup_root(a) != e {
@@ -1562,7 +1567,7 @@ fn (s: mut Walk)->resolve_name(
                 && k.type_args == null
                 && (name == "wrap" || name == "checked")
                 && (
-                    t.is_int()
+                    t.is_integer()
                     || (t == checked::TYPE_F32 && name == "checked")
                     || tables::grant_met(
                         b.types.param_numeric_bound(t),
@@ -1596,7 +1601,7 @@ fn (s: mut Walk)->resolve_name(
                 let from: checked::Type = s->expr(mut b, src, a, args[0], hint ?? any)
                 if name == "wrap" {
                     if (
-                        !from.is_int()
+                        !from.is_integer()
                         && !tables::grant_met(
                             b.types.param_numeric_bound(from),
                             tables::RulesGrantKey.Integer,
@@ -1619,6 +1624,9 @@ fn (s: mut Walk)->resolve_name(
                 }
                 if name == "wrap" {
                     s->emit(t, checked::ExprKind.WrapConvert{ operand: operand })
+                    if t.is_wide_int() || from.is_wide_int() {
+                        return s->wide_conversion(src, a, e, t, operand, true)
+                    }
                     if t.is_int() && from.is_int() {
                         return s->integer_conversion(src, a, e, t, operand, true)
                     }
@@ -1903,8 +1911,8 @@ fn (s: mut Walk)->resolve_name(
     }
 }
 
-// Only an f64 can overflow f32. A Float parameter may be f64, so promote it first. All other
-// numeric inputs convert and always fit.
+// Wide integers may overflow and must round directly. Defer integer parameters to lowering, where
+// their width is known. A Float parameter may be f64, so promote it first.
 fn (s: mut Walk)->checked_f32(
     b: BodyInput,
     src: diag::Source,
@@ -1917,6 +1925,15 @@ fn (s: mut Walk)->checked_f32(
     let loc: checked::Loc = s->location(src, at)
     var arg: checked::ExprId = operand
     s.view = false
+    if (
+        from.is_wide_int()
+        || (
+            from.named_index() != null
+            && !tables::grant_met(b.types.param_numeric_bound(from), tables::RulesGrantKey.Float)
+        )
+    ) {
+        return s->emit(result, checked::ExprKind.CheckedConvert{ operand: operand })
+    }
     if from != checked::TYPE_F64 {
         let promote: bool = tables::grant_met(
             b.types.param_numeric_bound(from),
@@ -2153,7 +2170,7 @@ fn (s: Walk).parameter_constant(b: BodyInput, operand: checked::ExprId, to: chec
         checked::ExprKind.Int => {
             // This checked conversion can fail before an enclosing step.
             return (
-                row.type.is_int()
+                row.type.is_integer()
                 && width_dependent_cast(
                     b.types.param_numeric_bound(to),
                     Exact.of_bits(k.value),
@@ -2163,7 +2180,7 @@ fn (s: Walk).parameter_constant(b: BodyInput, operand: checked::ExprId, to: chec
         }
         checked::ExprKind.TypeConstant => {
             return (
-                to.is_int()
+                to.is_integer()
                 && tables::grant_met(
                     b.types.param_numeric_bound(row.type),
                     tables::RulesGrantKey.Integer,
@@ -2188,6 +2205,9 @@ fn (s: Walk).integer_constant(b: BodyInput, operand: checked::ExprId, to: checke
         return false
     }
     let from: checked::Type = s.out.expr(operand).type
+    if from.is_wide_int() {
+        return s.wide_input(operand) != null
+    }
     if from.is_int() {
         return s.integer_operand(operand) != null
     }
@@ -2281,7 +2301,7 @@ fn (s: mut Walk)->numeric_conversion(
             && !s.parameter_constant(b, operand, cast)
         )
         if folded && !s.integer_constant(b, operand, cast) {
-            if !(b.types.floats(t) || t.is_int()) || !b.types.floats(cast) {
+            if !(b.types.floats(t) || t.is_integer()) || !b.types.floats(cast) {
                 return s->stop(25)
             }
             let loc: checked::Loc = source_loc(src, s.file, at)
@@ -2297,8 +2317,21 @@ fn (s: mut Walk)->numeric_conversion(
             }
             match s->parameter_step(mut b, src, made) {
                 ParameterFault.None => {}
+                ParameterFault.Overflow => {
+                    s.reports->add(
+                        src,
+                        at,
+                        "constant-range",
+                        "`${source_of(src, a, e)}` overflows for every type argument allowed by the bounds",
+                        "change the value or use a type that holds it",
+                    )
+                    return s->missing_value(cast)
+                }
                 _ => return s->stop(25)
             }
+        }
+        if concrete && (cast.is_wide_int() || t.is_wide_int()) {
+            return s->wide_conversion(src, a, e, cast, operand, false)
         }
         if concrete && cast.is_float() {
             return s->float_conversion(src, a, e, cast, t, operand)

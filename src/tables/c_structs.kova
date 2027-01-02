@@ -127,6 +127,48 @@ pub struct RecordTurn {
     pub fields: List<Field> = List<Field>.new(),
 }
 
+pub const C_U256: String = "struct kova_u256"
+pub const C_I256: String = "struct kova_i256"
+
+// A callback's record types normally compare by tag. For the two tags denoting numbers, a
+// declaration alone cannot establish that the signature matches.
+pub fn (h: ForeignHeader).callback_record_valid(name: String) bool {
+    return (name != C_U256 && name != C_I256) || h.wide_record(name) != null
+}
+
+// Only these two tags with the complete public layout denote numbers. Never infer a number from the
+// size of an unrelated struct or from an incomplete declaration.
+pub fn (h: ForeignHeader).wide_record(spelling: String) ?checked::Type {
+    let t: checked::Type
+    match spelling {
+        C_U256 => t = checked::TYPE_U256
+        C_I256 => t = checked::TYPE_I256
+        _ => return null
+    }
+    let i: ?u32 = h.records.get(spelling)
+    if i == null {
+        return null
+    }
+    let r: c_table::Record = h.table.records()[usize(i)].value
+    if r.union_ || r.size != 32 || r.alignment != 16 || r.fields.len() != 1 {
+        return null
+    }
+    let f: c_table::Field = r.fields[0]
+    if f.offset_bits != 0 || f.volatile_ || h.text(f.name) != "words" {
+        return null
+    }
+    let a: c_table::Ctype = h.table.type_at(f.type_)
+    match a {
+        c_table::Ctype.Array => {
+            if a.len == 4 && h.type_of(a.item) == checked::TYPE_U64 {
+                return t
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
 // Interning a record saves building its fields, not their checks. Each body that needs the layout
 // owns those names too, including records below pointers and arrays. An unfinished row on a
 // recursive path will contribute its name when it finishes.
@@ -315,6 +357,12 @@ fn (h: ForeignHeader).member_form(f: c_table::Field) MemberForm {
         let ct: c_table::Ctype = h.table.type_at(f.type_)
         match ct {
             c_table::Ctype.Unsupported => return MemberForm.Unsupported{ what: h.text(ct.spelling) }
+            c_table::Ctype.Int => {
+                if ct.value.bits == 128 {
+                    return MemberForm.Unsupported{ what: "`__int128`" }
+                }
+                return MemberForm.Bits
+            }
             _ => return MemberForm.Bits
         }
     }
@@ -400,6 +448,10 @@ pub fn (types: mut TypeStore)->make_c_record(
     standard: bool,
     refused: mut String,
 ) checked::Type!BodyError {
+    let number: ?checked::Type = h.wide_record(spelling)
+    if number != null {
+        return number
+    }
     var turns = List<RecordTurn>.new()
     let root: u32 = try types->start_record(h, src, spelling, at, mut turns)
     var layers = List<MemberLayer>.new()
@@ -500,6 +552,10 @@ pub fn (types: mut TypeStore)->make_c_record(
                 }
                 c_table::Ctype.Record => {
                     let named: String = h.text(ct.name)
+                    t = h.wide_record(named)
+                    if t != null {
+                        break
+                    }
                     let member: u32 = try types->start_record(h, src, named, at, mut turns)
                     t = checked::Type.of_named(member)
                     break

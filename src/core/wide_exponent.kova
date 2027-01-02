@@ -1,0 +1,133 @@
+//! Scientific notation for wide integers uses the exact decimal digits, not a rounded float.
+
+import kova_compiler::checked
+
+// The last nonzero digit, keeping at least the first. With the trailing zeros gone, a discarded 5
+// is a tie exactly when it is the last digit.
+fn (w: mut BodyLowering)->last_digit(digits: ValueId, count: ValueId) ValueId {
+    let word: Lane = w.graph.word()
+    let head: BlockId = w.graph->block([word])
+    let done: BlockId = w.graph->block([])
+    let probe: BlockId = w.graph->block([])
+    w->jump_with(head, count)
+    w.graph->begin(head)
+    let at = ValueId{ index: w.graph.basic(head).params.start }
+    let one: ValueId = w.graph->integer(1)
+    let first: ValueId = w.graph->compare(Comparison.Eq, at, one)
+    w.graph->end(Term.Branch{ cond: first, yes: done, no: probe })
+    w.graph->begin(probe)
+    let digit: ValueId = w->read(STATUS, w->offset_item(digits, at, 1))
+    let empty: ValueId = w.graph->compare(Comparison.Eq, digit, w.graph->constant(STATUS, u64('0')))
+    let again: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: empty, yes: again, no: done })
+    w.graph->begin(again)
+    w->jump_with(head, w->arithmetic(word, Arithmetic.Sub, [at, one]))
+    w.graph->begin(done)
+    return at
+}
+
+// Digits start at 1, with a leading zero to catch a carry and enough trailing zeros for the largest
+// precision (100 places) and the first discarded digit.
+fn (w: mut BodyLowering)->round_digits(digits: ValueId, keep: ValueId, last: ValueId) {
+    let word: Lane = w.graph.word()
+    let one: ValueId = w.graph->integer(1)
+    let end: ValueId = w->offset_item(digits, keep, 1)
+    let discarded: ValueId = w.graph->read_at(STATUS, end, 1)
+    let five: ValueId = w.graph->constant(STATUS, u64('5'))
+    let small: ValueId = w.graph->compare(Comparison.Lt, discarded, five)
+    let done: BlockId = w.graph->block([])
+    let check: BlockId = w.graph->block([])
+    let add: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: small, yes: done, no: check })
+    w.graph->begin(check)
+    let large: ValueId = w.graph->compare(Comparison.Gt, discarded, five)
+    let tie: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: large, yes: add, no: tie })
+    w.graph->begin(tie)
+    let next: ValueId = w->arithmetic(word, Arithmetic.Add, [keep, one])
+    let tail: ValueId = w.graph->compare(Comparison.Gt, last, next)
+    let parity: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: tail, yes: add, no: parity })
+    w.graph->begin(parity)
+    let low: ValueId = w->arithmetic(
+        STATUS,
+        Arithmetic.BitAnd,
+        [w->read(STATUS, end), w.graph->constant(STATUS, 1)],
+    )
+    let odd: ValueId = w.graph->compare(Comparison.Ne, low, w.graph->constant(STATUS, 0))
+    w.graph->end(Term.Branch{ cond: odd, yes: add, no: done })
+    w.graph->begin(add)
+    let head: BlockId = w.graph->block([word])
+    w->jump_with(head, keep)
+    w.graph->begin(head)
+    let at = ValueId{ index: w.graph.basic(head).params.start }
+    let addr: ValueId = w->offset_item(digits, at, 1)
+    let digit: ValueId = w->read(STATUS, addr)
+    let carry: ValueId = w.graph->compare(Comparison.Eq, digit, w.graph->constant(STATUS, u64('9')))
+    let zero: ValueId = w.graph->constant(STATUS, u64('0'))
+    let inc: ValueId = w->arithmetic(STATUS, Arithmetic.Add, [digit, w.graph->constant(STATUS, 1)])
+    w->write(addr, w.graph->emit(STATUS, Op.Select{ cond: carry, yes: zero, no: inc }))
+    let again: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: carry, yes: again, no: done })
+    w.graph->begin(again)
+    w->jump_with(head, w->arithmetic(word, Arithmetic.Sub, [at, one]))
+    w.graph->begin(done)
+}
+
+fn (w: mut BodyLowering)->wide_exponent(
+    out: ValueId,
+    t: checked::Type,
+    source: ValueId,
+    places: ?ValueId,
+    upper: bool,
+) {
+    let word: Lane = w.graph.word()
+    let before: ValueId = w->text_count(out)
+    w->append_wide_decimal(out, t, source)
+    let text: [2]ValueId = w->text_lanes(out)
+    let start: ValueId = w->offset_item(text[0], before, 1)
+    let minus: ValueId = w.graph->compare(
+        Comparison.Eq,
+        w->read(STATUS, start),
+        w.graph->constant(STATUS, u64('-')),
+    )
+    let one: ValueId = w.graph->integer(1)
+    let zero: ValueId = w.graph->integer(0)
+    let sign: ValueId = w.graph->emit(word, Op.Select{ cond: minus, yes: one, no: zero })
+    let base: ValueId = w->arithmetic(word, Arithmetic.Add, [before, sign])
+    let count: ValueId = w->arithmetic(word, Arithmetic.Sub, [text[1], base])
+    let src: ValueId = w->offset_item(start, sign, 1)
+    let digits: ValueId = w.graph->storage(103, 1)
+    let pad: ValueId = w.graph->constant(STATUS, u64('0'))
+    w.graph->effect(Op.MemFill{ disp: 0, dest: digits, byte: pad, bytes: 103 })
+    let dest: ValueId = w->item_address(digits, 1)
+    let none: ValueId = w.graph->null_address()
+    w->runtime_value(null, runtime("copy_run"), [dest, count, src, count, one, none, none])
+    w->runtime_value(null, runtime("string_keep_first"), [out, base, none])
+    let last: ValueId = w->last_digit(digits, count)
+    let precision: ValueId
+    if places == null {
+        precision = w->arithmetic(word, Arithmetic.Sub, [last, one])
+    } else {
+        precision = w.graph->emit(word, Op.Convert{ value: places })
+        let keep: ValueId = w->arithmetic(word, Arithmetic.Add, [precision, one])
+        w->round_digits(digits, keep, last)
+    }
+    let carried: ValueId = w.graph->compare(Comparison.Ne, w->read(STATUS, digits), pad)
+    let offset: ValueId = w.graph->emit(word, Op.Select{ cond: carried, yes: zero, no: one })
+    let first: ValueId = w->offset_item(digits, offset, 1)
+    w->runtime_value(null, runtime("text_put"), [out, first, one])
+    let fraction: BlockId = w.graph->when(w.graph->compare(Comparison.Ne, precision, zero))
+    w->append_text(out, ".")
+    let rest: ValueId = w->item_address(first, 1)
+    w->runtime_value(null, runtime("text_put"), [out, rest, precision])
+    w.graph->close(fraction)
+    if upper {
+        w->append_text(out, "E")
+    } else {
+        w->append_text(out, "e")
+    }
+    let power: ValueId = w->arithmetic(word, Arithmetic.Sub, [count, offset])
+    let exponent: ValueId = w.graph->emit(WIDE, Op.Convert{ value: power })
+    w->runtime_value(null, runtime("text_u64"), [out, exponent])
+}

@@ -94,23 +94,32 @@ pub fn (h: ForeignHeader).text(span: c_table::Span) String {
     return String.over(h.table.bytes(span)).clone()
 }
 
+pub fn c_integer(i: c_table::IntType) ?checked::Type {
+    if i.size {
+        return checked::USIZE
+    }
+    if i.char {
+        return checked::TYPE_U8
+    }
+    if i.bits == 128 {
+        if i.signed {
+            return checked::TYPE_I128
+        }
+        return checked::TYPE_U128
+    }
+    return checked::Type.int_of(i.bits, i.signed)
+}
+
 // The type of C type `id` here: an integer of its width and sign, `usize` for a `size_t`, `u8` for
 // C's `char`, `f32`, `f64`, `bool`, and `void` for a result of none. Null for one with no number
-// type here: a pointer, a struct, a function, or an unsupported C type.
+// type here: a pointer, an ordinary struct, a function, or an unsupported C type.
 pub fn (h: ForeignHeader).type_of(id: c_table::TypeId) ?checked::Type {
     let ct: c_table::Ctype = h.table.type_at(id)
     match ct {
         c_table::Ctype.Void => return checked::VOID
         c_table::Ctype.Bool => return checked::BOOL
-        c_table::Ctype.Int => {
-            if ct.value.size {
-                return checked::USIZE
-            }
-            if ct.value.char {
-                return checked::TYPE_U8
-            }
-            return checked::Type.int_of(ct.value.bits, ct.value.signed)
-        }
+        c_table::Ctype.Int => return c_integer(ct.value)
+        c_table::Ctype.Record => return h.wide_record(h.text(ct.name))
         c_table::Ctype.Float => {
             if ct.bits == 32 {
                 return checked::TYPE_F32
@@ -252,7 +261,14 @@ pub fn (h: ForeignHeader).record_spelling(name: String) ?String {
     if td != null {
         let ct: c_table::Ctype = h.table.type_at(h.table.typedefs()[usize(td)].value.type_)
         match ct {
-            c_table::Ctype.Record => return h.text(ct.name)
+            c_table::Ctype.Record => {
+                // A typedef of a wide number supports the same conversions as any numeric alias.
+                let spelling: String = h.text(ct.name)
+                if h.wide_record(spelling) != null {
+                    return null
+                }
+                return spelling
+            }
             _ => return null
         }
     }
@@ -287,7 +303,7 @@ pub fn (h: ForeignHeader).record_spelling(name: String) ?String {
 }
 
 // Whether `k` is `keyword rest`, as `struct stat`.
-pub fn spells(k: String, keyword: String, rest: String) bool {
+fn spells(k: String, keyword: String, rest: String) bool {
     return (
         k.len() == keyword.len() + 1 + rest.len()
         && k.starts_with(keyword)
@@ -368,7 +384,7 @@ pub fn (h: ForeignHeader).body_literals(
 }
 
 // A number keeps its name and C's type (`ast::FromC`) for the errors that name them. One no literal
-// holds, as past 64 bits or an infinity, is left for the check's error.
+// holds, as an infinity, is left for the check's error.
 pub fn (h: ForeignHeader).rewrite(
     src: mut diag::Source,
     arena: mut ast::Arena,
@@ -432,22 +448,29 @@ pub fn literal_of(
 ) ?ast::ExprKind {
     match value {
         c_table::Value.Int => {
-            // Its magnitude as a `u64`, else none: past 64 bits, as an `__int128` shift, no literal
-            // holds it.
-            let magnitude: u64
-            var negative = false
-            if value.high == 0 {
-                magnitude = value.low
-            } else if value.high == -1 && value.low != 0 {
-                magnitude = 0 -% value.low
-                negative = true
-            } else {
+            // The wire holds two's complement bits. The top bit of an unsigned
+            // __int128 belongs to its magnitude, not its sign.
+            let negative: bool = value.high < 0 && type_name != "u128"
+            var low: u64 = value.low
+            var high = u64.wrap(value.high)
+            if negative {
+                low = 0 -% low
+                high = ~high +% u64(low == 0)
+            }
+            if high != 0 && type_name != "i128" && type_name != "u128" {
                 return null
             }
             let from: ast::Ref<ast::FromC> = arena.from_c->add(
                 ast::FromC{ name: name.clone(), c_type: c_type.clone(), type: type_name.clone() },
             )
-            return ast::ExprKind.Int{ magnitude: magnitude, negative: negative, c: from }
+            if high != 0 {
+                return ast::ExprKind.LargeInt{
+                    digits: src->synthesize_spelling("0x${high:x}${low:016x}"),
+                    negative: negative,
+                    c: from,
+                }
+            }
+            return ast::ExprKind.Int{ magnitude: low, negative: negative, c: from }
         }
         c_table::Value.Float => {
             let x: f64 = f64.from_bits(value.bits)
@@ -1065,6 +1088,10 @@ pub fn (h: ForeignHeader).extern_type(
     match ct {
         c_table::Ctype.Pointer => return checked::ExternType.Pointer{ read_only: ct.const_ }
         c_table::Ctype.Record => {
+            let number: ?checked::Type = h.wide_record(h.text(ct.name))
+            if number != null {
+                return checked::ExternType.Value{ type: number }
+            }
             // Calls have already interned their records. Publication must use those same slots,
             // even for equal spellings in different headers.
             let slot: ?u32!RowError = store.c_record_index(h, h.text(ct.name))

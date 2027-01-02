@@ -24,7 +24,8 @@ Built-in types need no import: the numbers, `bool`, `String`, `[N]T`, `[]T`, `?T
 
 ## Numbers
 
-- Integers `i8` `i16` `i32` `i64` `isize` `u8` `u16` `u32` `u64` `usize`; floats `f32` `f64`. Lengths and indices are `usize`; `usize` and `isize` are pointer-width: 64 bits, or 32 for `browser-wasm`.
+- Signed integers `i8` `i16` `i32` `i64` `i128` `i256` `isize`; unsigned `u8` `u16` `u32` `u64` `u128` `u256` `usize`; floats `f32` `f64`. Lengths and indices are `usize`; `usize` and `isize` are pointer-width: 64 bits, or 32 for `browser-wasm`.
+- The 128- and 256-bit integers work like `i64` and `u64`, including [bitwise operators](syntax.md#operators), [patterns](control-flow.md#match), ranges, [formatting](strings.md#interpolation) and [parsing](#conversions). All integers work in [generic code](generics.md#constraints) over `std::Integer` and are [hashable](generics.md#hash), so they can be `Map` keys and `Set` items.
 - No implicit conversion, not even `u8` to `u64`: mixing them is `type-mismatch`, fixed with `u64(a)`.
 - With [runtime checks](cli.md#release-settings), integer `+` `-` `*` and unary `-` panic on overflow; `/` and `%` on a zero divisor (and `T.MIN / -1`); `<<` `>>` on a negative shift count or one at least the bit width.
 - Integer arithmetic that provably overflows is rejected at the failing step, even inside a function: `u64.MAX + 1`, `-i8.MIN`, and `LIMIT + 100` with `const LIMIT: u8 = 200` do not compile. A later step that would bring the result back into range does not make the overflow valid.
@@ -32,13 +33,16 @@ Built-in types need no import: the numbers, `bool`, `String`, `[N]T`, `[]T`, `?T
 - Unary `-` needs a signed or float type (`unsigned-negation`).
 - `+%` `-%` `*%` (and `+%=` `-%=` `*%=`) wrap instead of panicking; integers only.
 - `math::checked_add`, `checked_sub`, `checked_mul`, `checked_div` return `?T`, null where the operator would panic.
+- For any integer type, `math::mul_div(a, b, d)` and `math::mul_mod(a, b, d)` give the quotient and remainder of `a * b` divided by `d`. The product never overflows. Both panic on a zero divisor; only `mul_div` panics if the quotient doesn't fit.
+- Integer arithmetic isn't constant-time: how long `/`, `%`, `math::mul_div` and `math::mul_mod` take can depend on the values. Don't compute on private keys or other secrets with it where an attacker can measure time; use `std::crypto`.
 - `math::widening_mul(a, b)` returns all 128 bits of the product of two `u64`s as a `math::Product`. Its `low` field is `a *% b`; `high` is the upper 64 bits.
 - `math::leading_zeros(x)`, `math::trailing_zeros(x)` and `math::count_ones(x)` return a `usize`. They count bits within the integer's width, including the sign bit: `math::count_ones(i8(-1))` is `8`. For zero both zero counts give the width and `count_ones` gives `0`.
-- `math::rotate_left(x, n)` and `math::rotate_right(x, n)` rotate an integer's bits; `n` has `x`'s type and is taken modulo the width, so `0` and the width give `x` back and nothing panics. By shifts, `(x << n) | (x >> (64 - n))` panics at `n == 0`.
+- `math::rotate_left(x, n)` and `math::rotate_right(x, n)` rotate an integer's bits; `n` has `x`'s type and is taken modulo the width, so `0` and the width give `x` back and nothing panics. For a `u64`, `(x << n) | (x >> (64 - n))` panics at `n == 0`.
 - Floats are IEEE with no checks: dividing by zero gives an infinity or NaN. Float `%` is C's `fmod`. Multiplying by `1.0` may leave a signalling NaN unchanged, so don't rely on it to quiet one.
 - Test NaN with `math::is_nan(x)`; `x != x` and `x == f64.NAN` are `nan-test`.
 - Constants: integers have `T.MIN` and `T.MAX`; `f32` and `f64` have `MAX`, `EPSILON`, `INF` and `NAN`. Negative infinity is `-f64.INF`; there is no `f64.MIN`. Constant arithmetic that isn't finite, as `1.0 / 0.0`, is `not-finite`.
 - Floats have no `std::Hash`, so they can't be `Map` keys or `Set` items.
+- For integers sent to other programs, see [JSON](json-and-serde.md#structs), [C](c-abi.md#c-types-and-handles) and [JavaScript](javascript.md#what-crosses).
 
 ```kova
 import std::math
@@ -56,6 +60,15 @@ fn fnv1a(bytes: []u8) u64 {
 test "wrapping and checked arithmetic" {
     testing::expect(fnv1a("a") == 0xaf63dc4c8601ec8c)
     testing::expect(math::checked_mul(u64.MAX, 2) == null)
+}
+
+test "price a million tokens at $2.50 each" {
+    // Both token amounts and dollar prices have 18 decimal places.
+    let scale: u128 = 1_000_000_000_000_000_000
+    let amount: u128 = 1_000_000 * scale
+    let price: u128 = 5 * scale / 2
+    testing::expect(math::checked_mul(amount, price) == null)
+    testing::expect(math::mul_div(amount, price, scale) == 2_500_000 * scale)
 }
 ```
 
@@ -98,13 +111,13 @@ Conversions are called on the target type. A number has no methods: write `f64.t
 | `T.wrap(x)` | `T`, integer to integer, keeps the low bits | wraps |
 
 - An out-of-range `u8(300)` is `literal-range`; `u8.checked(300)` gives `null` and `u8.wrap(300)` gives `44`.
-- `f64(x)` never fails, so there is no `f64.checked`.
+- An integer converted to a float rounds once to the nearest value, ties to even. If it rounds to infinity, `f32(x)` panics and `f32.checked(x)` gives `null`. `f64(x)` never fails, so there is no `f64.checked`.
 - `bool` to an integer: `u32(b)` is 1 or 0; to a float: `f64(u8(b))`. A number to `bool`: `n != 0`.
 - `T.parse(s)` returns `?T` for every number type. Integer parsing accepts decimal digits with an optional leading `-`. For unsigned types, a leading `-` is accepted only for zero: `u64.parse("-0")` returns `0`, but `u64.parse("-1")` returns `null`. Spaces, `+`, `_`, prefixes and out-of-range values also give `null`. Unsigned types also have `T.parse_hex(s)` and `T.parse_octal(s)`, with no prefix.
 - `f32.parse` and `f64.parse` need a digit on at least one side of a decimal point: `.5`, `-5.` and `5.e3` work, but `.` and `.e3` give `null`. In source code and JSON, write `0.5`, `-5.0` and `5.0e3`.
 - Float parsers refuse a leading `+` to match integer parsers, which programs use for digits-only fields such as `Content-Length`. A `+` in an exponent is fine: `5.e+3` gives `5000`.
 - Float bits: `f64.to_bits(x) u64` and `f64.from_bits(n)`; `f32` pairs with `u32`.
-- Byte order: `T.from_little_endian(bytes)`, `T.from_big_endian(bytes)`, `T.to_little_endian(n)`, `T.to_big_endian(n)` for `u16` `u32` `u64` `i16` `i32` `i64` `f32` `f64`. A read takes exactly `T`'s size from a `[]u8` or `[N]u8` (a wrong length panics); a write gives `[N]u8`.
+- Byte order: `T.from_little_endian(bytes)`, `T.from_big_endian(bytes)`, `T.to_little_endian(n)`, `T.to_big_endian(n)` for floats and fixed-width integers of 16 bits or more. A read takes exactly `T`'s size from a `[]u8` or `[N]u8` (a wrong length panics); a write gives `[N]u8`.
 
 ## Structs
 

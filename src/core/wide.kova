@@ -1,0 +1,635 @@
+//! Wide integers travel in homes. Only their 64-bit words reach arithmetic.
+
+import kova_compiler::ast
+import kova_compiler::checked
+
+fn (w: mut BodyLowering)->wide_literal(t: checked::Type, words: [4]u64) Repr {
+    let home: ValueId = w.graph->cell(t.wide_words() * 8, 16, t, mode_index(checked::Mode.Value))
+    let low: ValueId = w.graph->constant(WIDE, words[0])
+    let high: ValueId = w.graph->constant(WIDE, words[1])
+    w.graph->write_at(home, 0, low)
+    w.graph->write_at(home, 8, high)
+    for i in 2..<t.wide_words() {
+        let part: ValueId = w.graph->constant(WIDE, words[usize(i)])
+        w.graph->write_at(home, i * 8, part)
+    }
+    return held_object(home, checked::Mode.Value)
+}
+
+fn (w: mut BodyLowering)->wide_binary(
+    b: checked::Bodies,
+    op: ast::BinOp,
+    input: checked::Type,
+    x: ?ValueId,
+    y: ?ValueId,
+    loc: checked::Loc,
+) Repr!LowerFault {
+    if x == null || y == null {
+        return LowerFault.BadFacts
+    }
+    let n: u32 = input.wide_words()
+    let cmp: ?Comparison = comparison(op)
+    if cmp != null {
+        if cmp == Comparison.Eq || cmp == Comparison.Ne {
+            let zero: ValueId = w.graph->constant(WIDE, 0)
+            var difference: ValueId = zero
+            for i in 0..<n {
+                let a: ValueId = w.graph->read_at(WIDE, x, i * 8)
+                let z: ValueId = w.graph->read_at(WIDE, y, i * 8)
+                let bits: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [a, z])
+                difference = w->arithmetic(WIDE, Arithmetic.BitOr, [difference, bits])
+            }
+            return Repr.Lane{ value: w.graph->compare(cmp, difference, zero) }
+        }
+        // x < y is the final borrow of x - y. Swap for >, complement for inclusive order.
+        let swap: bool = cmp == Comparison.Gt || cmp == Comparison.Le
+        var words: [4][2]ValueId = w->word_pairs(n, x, y, swap)
+        if input.is_signed_number() {
+            // Flipping the sign bits maps signed order to unsigned order.
+            let sign: ValueId = w.graph->constant(WIDE, 1 << 63)
+            let last = usize(n - 1)
+            for j in 0..<2 {
+                words[last][j] = w->arithmetic(WIDE, Arithmetic.BitXor, [words[last][j], sign])
+            }
+        }
+        var borrow: ?ValueId = null
+        for i in 0..<usize(n) {
+            borrow = w->carry(words[i], borrow, true, true)
+        }
+        if borrow == null {
+            return LowerFault.BadFacts
+        }
+        if cmp == Comparison.Ge || cmp == Comparison.Le {
+            let zero: ValueId = w.graph->constant(Lane.Bool, 0)
+            return Repr.Lane{ value: w.graph->compare(Comparison.Eq, borrow, zero) }
+        }
+        return Repr.Lane{ value: borrow }
+    }
+    let home: ValueId = w.graph->cell(n * 8, 16, input, mode_index(checked::Mode.Value))
+    let kind: ?Arithmetic = arithmetic(op)
+    if op == ast::BinOp.Shl || op == ast::BinOp.Shr {
+        try w->wide_shift(b, op, input, home, x, y, loc)
+        return held_object(home, checked::Mode.Value)
+    }
+    if kind == null {
+        return LowerFault.BadFacts
+    }
+    if kind == Arithmetic.BitAnd || kind == Arithmetic.BitOr || kind == Arithmetic.BitXor {
+        for i in 0..<n {
+            let a: ValueId = w.graph->read_at(WIDE, x, i * 8)
+            let z: ValueId = w.graph->read_at(WIDE, y, i * 8)
+            let value: ValueId = w->arithmetic(WIDE, kind, [a, z])
+            w.graph->write_at(home, i * 8, value)
+        }
+        return held_object(home, checked::Mode.Value)
+    }
+    if kind == Arithmetic.Mul {
+        let full: bool = w.graph.checked && op == ast::BinOp.Mul
+        var words: [4][2]ValueId = w->word_pairs(n, x, y, false)
+        var sign: ?ValueId = null
+        if full && input.is_signed_number() {
+            let a: ValueId = w->magnitude(mut words, usize(n), 0)
+            let z: ValueId = w->magnitude(mut words, usize(n), 1)
+            sign = w->arithmetic(WIDE, Arithmetic.BitXor, [a, z])
+        }
+        var product: [5]ValueId = w->wide_product(n, words, full)
+        if sign != null {
+            // For a negative result the magnitude may reach the sign bit, but no further.
+            let last = usize(n - 1)
+            let top: ValueId = w.graph->constant(WIDE, 1 << 63)
+            let at_limit: ValueId = w.graph->compare(Comparison.Ge, product[last], top)
+            let above: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [product[last], top])
+            let ones: ValueId = w.graph->constant(WIDE, u64.MAX)
+            let positive: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [sign, ones])
+            var extra: ValueId = w->arithmetic(WIDE, Arithmetic.BitOr, [above, positive])
+            for j in 0..<last {
+                extra = w->arithmetic(WIDE, Arithmetic.BitOr, [extra, product[j]])
+            }
+            let zero: ValueId = w.graph->constant(WIDE, 0)
+            let excess: ValueId = w.graph->emit(
+                WIDE,
+                Op.Select{ cond: at_limit, yes: extra, no: zero },
+            )
+            product[usize(n)] = w->arithmetic(WIDE, Arithmetic.BitOr, [product[usize(n)], excess])
+            w->apply_sign(mut product, usize(n), sign)
+        }
+        if full {
+            w->require_zero(b, product[usize(n)], loc, "integer overflow")
+        }
+        for i in 0..<n {
+            w.graph->write_at(home, i * 8, product[usize(i)])
+        }
+        return held_object(home, checked::Mode.Value)
+    }
+    if kind != Arithmetic.Add && kind != Arithmetic.Sub {
+        return LowerFault.BadFacts
+    }
+    let words: [4][2]ValueId = w->word_pairs(n, x, y, false)
+    let sub: bool = kind == Arithmetic.Sub
+    let checked_op: bool = w.graph.checked && (op == ast::BinOp.Add || op == ast::BinOp.Sub)
+    var carry: ?ValueId = null
+    var result = [4]ValueId.filled(x)
+    for i in 0..<usize(n) {
+        result[i] = w->carry(words[i], carry, sub, false)
+        if i + 1 < usize(n) || (checked_op && !input.is_signed_number()) {
+            carry = w->carry(words[i], carry, sub, true)
+        }
+    }
+    if checked_op && carry != null {
+        if input.is_signed_number() {
+            // Overflow iff the result differs in sign from x and from y (or ~y for subtraction).
+            let last = usize(n - 1)
+            let a: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [words[last][0], result[last]])
+            var z: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [words[last][1], result[last]])
+            let sign: ValueId = w.graph->constant(WIDE, 1 << 63)
+            if sub {
+                z = w->arithmetic(WIDE, Arithmetic.BitXor, [z, sign])
+            }
+            let both: ValueId = w->arithmetic(WIDE, Arithmetic.BitAnd, [a, z])
+            let bad: ValueId = w.graph->compare(Comparison.Ge, both, sign)
+            w->fail_if(b, bad, loc, "integer overflow")
+        } else {
+            w->fail_if(b, carry, loc, "integer overflow")
+        }
+    }
+    for i in 0..<n {
+        w.graph->write_at(home, i * 8, result[usize(i)])
+    }
+    return held_object(home, checked::Mode.Value)
+}
+
+// Read both values before the first word operation. Stores likewise follow the last word.
+fn (w: mut BodyLowering)->word_pairs(n: u32, x: ValueId, y: ValueId, swap: bool) [4][2]ValueId {
+    var words = [4][2]ValueId.filled([x, y])
+    for i in 0..<n {
+        let a: ValueId = w.graph->read_at(WIDE, x, i * 8)
+        let b: ValueId = w.graph->read_at(WIDE, y, i * 8)
+        words[usize(i)][usize(swap)] = a
+        words[usize(i)][usize(!swap)] = b
+    }
+    return words
+}
+
+fn (w: mut BodyLowering)->carry(pair: [2]ValueId, input: ?ValueId, sub: bool, bit: bool) ValueId {
+    let op = Op.Carry{ pair: pair, input: input, sub: sub, bit: bit }
+    if bit {
+        return w.graph->emit(Lane.Bool, op)
+    }
+    return w.graph->emit(WIDE, op)
+}
+
+fn (w: mut BodyLowering)->sign_fill(word: ValueId, bit: u64) ValueId {
+    let mask: ValueId = w.graph->constant(WIDE, bit)
+    let part: ValueId = w->arithmetic(WIDE, Arithmetic.BitAnd, [word, mask])
+    let zero: ValueId = w.graph->constant(WIDE, 0)
+    let negative: ValueId = w.graph->compare(Comparison.Ne, part, zero)
+    let ones: ValueId = w.graph->constant(WIDE, u64.MAX)
+    return w.graph->emit(WIDE, Op.Select{ cond: negative, yes: ones, no: zero })
+}
+
+// Conditional two's complement: (x XOR mask) - mask, with mask all zeroes or all ones.
+fn (w: mut BodyLowering)->apply_sign(words: mut [5]ValueId, n: usize, mask: ValueId) {
+    var borrow: ?ValueId = null
+    for i in 0..<n {
+        let flipped: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [words[i], mask])
+        words[i] = w->carry([flipped, mask], borrow, true, false)
+        if i + 1 < n {
+            borrow = w->carry([flipped, mask], borrow, true, true)
+        }
+    }
+}
+
+fn (w: mut BodyLowering)->magnitude(words: mut [4][2]ValueId, n: usize, j: usize) ValueId {
+    let mask: ValueId = w->sign_fill(words[n - 1][j], 1 << 63)
+    var parts = [5]ValueId.filled(mask)
+    for i in 0..<n {
+        parts[i] = words[i][j]
+    }
+    w->apply_sign(mut parts, n, mask)
+    for i in 0..<n {
+        words[i][j] = parts[i]
+    }
+    return mask
+}
+
+fn (w: mut BodyLowering)->wide_unary(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    at: checked::OccId,
+    t: checked::Type,
+    op: Unary,
+    v: Repr,
+) Repr!LowerFault {
+    match op {
+        Unary.Neg => {
+            let zero: Repr = w->wide_literal(t, [4]u64.filled(0))
+            return try w->wide_binary(
+                m.bodies,
+                ast::BinOp.Sub,
+                t,
+                zero.address(),
+                v.address(),
+                op.loc,
+            )
+        }
+        Unary.BitNot => return try w->wide_not(t, v)
+        _ => return try w->wide_convert(m, body, plan, at, op, v)
+    }
+}
+
+// A widening adds zero or sign words. A narrowing checks the discarded bits before it writes any
+// result. The optional form uses the same test but returns absence on failure.
+fn (w: mut BodyLowering)->wide_convert(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    at: checked::OccId,
+    op: ?Unary,
+    v: Repr,
+) Repr!LowerFault {
+    let row: checked::ValueRow = try value_of(m.bodies, body, at)
+    let src: checked::ValueRow = try value_of(m.bodies, body, checked::OccId{ index: at.index + 1 })
+    let to: checked::Type = row.source.base()
+    let from: checked::Type = src.source
+    let zero: ValueId = w.graph->constant(WIDE, 0)
+    var words = [5]ValueId.filled(zero)
+    let addr: ?ValueId = v.address()
+    var count: usize = 1
+    var excess: ValueId = zero
+    var n: u32 = 1
+    if to.is_wide_int() {
+        n = to.wide_words()
+    }
+    if from.is_float() {
+        excess = w->float_integer(mut words, try v.lane(), to)
+    } else if addr != null {
+        count = usize(from.wide_words())
+        for i in 0..<count {
+            words[i] = w.graph->read_at(WIDE, addr, u32(i) * 8)
+        }
+    } else {
+        let scalar: ValueId = try v.lane()
+        words[0] = w.graph->emit(WIDE, Op.Convert{ value: scalar })
+    }
+    // One extra extension word distinguishes a negative value from an equally wide unsigned one.
+    if !from.is_float() && from.is_signed_number() {
+        let fill: ValueId = w->sign_fill(words[count - 1], 1 << 63)
+        for i in count..<5 {
+            words[i] = fill
+        }
+    }
+    if to.is_float() {
+        excess = w->integer_float(mut words, from, to)
+    } else if !from.is_float() {
+        var top: u64 = 1 << 63
+        if !to.is_wide_int() {
+            top = 1 << (u64(to.bits(w.graph.width)) - 1)
+        }
+        // A conversion fits exactly if extending the truncated result reproduces the input.
+        var extension: ValueId = zero
+        if to.is_signed_number() {
+            extension = w->sign_fill(words[usize(n - 1)], top)
+        }
+        if !to.is_wide_int() {
+            let discarded: ValueId = w.graph->constant(WIDE, ~(top | (top - 1)))
+            let different: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [words[0], extension])
+            excess = w->arithmetic(WIDE, Arithmetic.BitAnd, [different, discarded])
+        }
+        for i in usize(n)..<5 {
+            let different: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [words[i], extension])
+            excess = w->arithmetic(WIDE, Arithmetic.BitOr, [excess, different])
+        }
+    }
+    let layout: ?Layout = w->value_layout(m, plan, row.source, row.mode)
+    if layout == null {
+        return LowerFault.BadPlan
+    }
+    let extent: Extent = layout.extent(w.graph.width)
+    let home: ValueId = w.graph->storage(extent.size, extent.alignment)
+    let join: ?BlockId
+    if op == null {
+        w->zero_bytes(home, extent)
+        let valid: ValueId = w.graph->compare(Comparison.Eq, excess, zero)
+        let yes: BlockId = w.graph->block([])
+        let done: BlockId = w.graph->block([])
+        w.graph->end(Term.Branch{ cond: valid, yes: yes, no: done })
+        w.graph->begin(yes)
+        join = done
+    } else {
+        join = null
+        if (
+            w.graph.checked
+            && from != checked::BOOL
+            && (from.is_float() || to.is_float() || !to.holds_all(from, w.graph.width))
+        ) {
+            match op {
+                Unary.Convert => {
+                    w->require_zero(m.bodies, excess, op.loc, "conversion out of range")
+                }
+                _ => {}
+            }
+        }
+    }
+    var bytes: u32 = n * 8
+    if to.is_wide_int() {
+        for i in 0..<n {
+            w.graph->write_at(home, i * 8, words[usize(i)])
+        }
+    } else {
+        let lane: ?Lane = scalar_lane(to, w.graph.width)
+        if lane == null {
+            return LowerFault.BadFacts
+        }
+        let low: ValueId
+        if to.is_float() {
+            let raw: ValueId = w.graph->emit(lane.float_bits(), Op.Convert{ value: words[0] })
+            low = w.graph->emit(lane, Op.Bitcast{ value: raw })
+        } else {
+            low = w.graph->emit(lane, Op.Convert{ value: words[0] })
+        }
+        if join == null {
+            return Repr.Lane{ value: low }
+        }
+        bytes = lane.fixed_bytes()
+        w->write(home, low)
+    }
+    if join != null {
+        w->set_optional_tag(home, bytes)
+        w->jump_if_open(join)
+        w.graph->begin(join)
+    }
+    return held_object(home, row.mode)
+}
+
+fn (w: mut BodyLowering)->wide_not(t: checked::Type, v: Repr) Repr!LowerFault {
+    let x: ?ValueId = v.address()
+    if x == null {
+        return LowerFault.BadFacts
+    }
+    let home: ValueId = w.graph->cell(t.wide_words() * 8, 16, t, mode_index(checked::Mode.Value))
+    let mask: ValueId = w.graph->constant(WIDE, u64.MAX)
+    for i in 0..<t.wide_words() {
+        let a: ValueId = w.graph->read_at(WIDE, x, i * 8)
+        let flipped: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [a, mask])
+        w.graph->write_at(home, i * 8, flipped)
+    }
+    return held_object(home, checked::Mode.Value)
+}
+
+// Move whole words by powers of two. In travel order the previous word supplies the bits shifted
+// in. A whole-word shift has no carry, including when its count is constant.
+fn (w: mut BodyLowering)->wide_shift(
+    b: checked::Bodies,
+    op: ast::BinOp,
+    input: checked::Type,
+    home: ValueId,
+    x: ValueId,
+    y: ValueId,
+    loc: checked::Loc,
+) !LowerFault {
+    let zero: ValueId = w.graph->constant(WIDE, 0)
+    let n: u32 = input.wide_words()
+    let low: ValueId = w.graph->read_at(WIDE, y, 0)
+    var upper: ValueId = zero
+    for i in 1..<n {
+        let word: ValueId = w.graph->read_at(WIDE, y, i * 8)
+        upper = w->arithmetic(WIDE, Arithmetic.BitOr, [upper, word])
+    }
+    let fits: ValueId = w.graph->compare(Comparison.Eq, upper, zero)
+    let bad: ValueId = w.graph->constant(WIDE, u64.MAX)
+    let amount: ValueId = w.graph->emit(WIDE, Op.Select{ cond: fits, yes: low, no: bad })
+    w->check(b, Predicate.UnsignedLimit{ value: amount, bound: u64(n) * 64 - 1 }, loc)
+    // Work from the far end, so each word can overwrite its input after its neighbour reads it.
+    var words = [5]ValueId.filled(zero)
+    let right: bool = op == ast::BinOp.Shr
+    for i in 0..<n {
+        var index: u32 = i
+        if right {
+            index = n - 1 - i
+        }
+        words[usize(i)] = w.graph->read_at(WIDE, x, index * 8)
+    }
+    var padding: ValueId = zero
+    if right && input.is_signed_number() {
+        padding = w->sign_fill(words[0], 1 << 63)
+    }
+    w->shift_words(mut words, n, low, right, padding)
+    for i in 0..<n {
+        var index: u32 = i
+        if right {
+            index = n - 1 - i
+        }
+        w.graph->write_at(home, index * 8, words[usize(i)])
+    }
+}
+
+// Words in travel order: low first for a left shift, high first for a right shift.
+fn (w: mut BodyLowering)->shift_words(
+    words: mut [5]ValueId,
+    n: u32,
+    low: ValueId,
+    right: bool,
+    padding: ValueId,
+) {
+    let zero: ValueId = w.graph->constant(WIDE, 0)
+    for j in 0..<n {
+        let i = usize(n - 1 - j)
+        var fill: ValueId = padding
+        if i != 0 {
+            fill = words[i - 1]
+        }
+        words[i] = w.graph->emit(
+            WIDE,
+            Op.Funnel{ pair: [words[i], fill], amount: low, right: right },
+        )
+    }
+    var step: u32 = 1
+    for step < n {
+        let flag: ValueId = w.graph->constant(WIDE, u64(step) * 64)
+        let bit: ValueId = w->arithmetic(WIDE, Arithmetic.BitAnd, [low, flag])
+        let move: ValueId = w.graph->compare(Comparison.Ne, bit, zero)
+        for j in 0..<n {
+            let i: u32 = n - 1 - j
+            var shifted: ValueId = padding
+            if i >= step {
+                shifted = words[usize(i - step)]
+            }
+            words[usize(i)] = w.graph->emit(
+                WIDE,
+                Op.Select{ cond: move, yes: shifted, no: words[usize(i)] },
+            )
+        }
+        step *= 2
+    }
+}
+
+fn (w: mut BodyLowering)->require_zero(
+    b: checked::Bodies,
+    value: ValueId,
+    loc: checked::Loc,
+    message: String,
+) {
+    let zero: ValueId = w.graph->constant(WIDE, 0)
+    let failed: ValueId = w.graph->compare(Comparison.Ne, value, zero)
+    w->fail_if(b, failed, loc, message)
+}
+
+fn (w: mut BodyLowering)->fail_if(
+    b: checked::Bodies,
+    failed: ValueId,
+    loc: checked::Loc,
+    message: String,
+) {
+    let success: BlockId = w.graph->block([])
+    let failure: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: failed, yes: failure, no: success })
+    w.graph->begin(failure)
+    let site: SiteId = w->site(b, loc)
+    let reason = PanicReason.Message{ text: w.payloads->add_data(message) }
+    let id: PanicId = w.payloads->add_panic(PanicRow{ site: site, reason: reason })
+    w.graph->end(Term.Panic{ payload: id })
+    w.graph->begin(success)
+}
+
+// Only the low n columns contribute to the result. A checked product also keeps one overflow word
+// per row. Any omitted product overflows by itself if both factors are nonzero.
+fn (w: mut BodyLowering)->wide_product(n: u32, words: [4][2]ValueId, full: bool) [5]ValueId {
+    let zero: ValueId = w.graph->constant(WIDE, 0)
+    var out = [5]ValueId.filled(zero)
+    var overflow: ValueId = zero
+    var omitted: ValueId = zero
+    for i in 0..<usize(n) {
+        let width: usize = usize(n) - i
+        let count: usize = width + usize(full)
+        var low = [5]ValueId.filled(zero)
+        var high = [5]ValueId.filled(zero)
+        for j in 0..<width {
+            let pair: [2]ValueId = [words[i][0], words[j][1]]
+            if j + 1 < count {
+                high[j + 1] = w->arithmetic(WIDE, Arithmetic.MulHigh, pair)
+            }
+            low[j] = w->arithmetic(WIDE, Arithmetic.Mul, pair)
+        }
+        var carry: ?ValueId = null
+        for j in 1..<count {
+            let pair: [2]ValueId = [high[j], low[j]]
+            low[j] = w->carry(pair, carry, false, false)
+            if j + 1 < count {
+                carry = w->carry(pair, carry, false, true)
+            }
+        }
+        // The shifted high halves plus the low halves give a word times a width-word integer.
+        // Adding the prior width words still fits in width + 1 words.
+        carry = null
+        for j in 0..<count {
+            if i == 0 {
+                out[j] = low[j]
+                continue
+            }
+            let pair: [2]ValueId = [out[i + j], low[j]]
+            out[i + j] = w->carry(pair, carry, false, false)
+            if j + 1 < count {
+                carry = w->carry(pair, carry, false, true)
+            }
+        }
+        if full {
+            overflow = w->arithmetic(WIDE, Arithmetic.BitOr, [overflow, out[usize(n)]])
+            out[usize(n)] = zero
+            if i != 0 {
+                omitted = w->arithmetic(WIDE, Arithmetic.BitOr, [omitted, words[width][1]])
+                let empty: ValueId = w.graph->compare(Comparison.Eq, words[i][0], zero)
+                let extra: ValueId = w.graph->emit(
+                    WIDE,
+                    Op.Select{ cond: empty, yes: zero, no: omitted },
+                )
+                overflow = w->arithmetic(WIDE, Arithmetic.BitOr, [overflow, extra])
+            }
+        }
+    }
+    out[usize(n)] = overflow
+    return out
+}
+
+// The same two unsigned library entries serve direct, generic and compound operators. Check the
+// operands at the source operator before discarding their signs. A remainder never overflows.
+fn (w: mut BodyLowering)->wide_divide(
+    m: checked::Module,
+    input: checked::Type,
+    x: ValueId,
+    y: ValueId,
+    remainder: bool,
+    loc: checked::Loc,
+) Repr!LowerFault {
+    let slot: ?u32 = m.divisions[input.division_index(remainder)]
+    if slot == null {
+        return LowerFault.BadPlan
+    }
+    let entry: ?u32 = w.types.plan.entry_of(slot)
+    if entry == null {
+        return w.missing_target(m, slot)
+    }
+    let n: u32 = input.wide_words()
+    let mode: u8 = mode_index(checked::Mode.Value)
+    let unsigned: checked::Type
+    if n == 2 {
+        unsigned = checked::TYPE_U128
+    } else {
+        unsigned = checked::TYPE_U256
+    }
+    let zero: ValueId = w.graph->constant(WIDE, 0)
+    var words: [4][2]ValueId = w->word_pairs(n, x, y, false)
+    if w.graph.checked {
+        var divisor: ValueId = zero
+        for i in 0..<usize(n) {
+            divisor = w->arithmetic(WIDE, Arithmetic.BitOr, [divisor, words[i][1]])
+        }
+        w->check(m.bodies, Predicate.Nonzero{ value: divisor }, loc)
+        if input.is_signed_number() && !remainder {
+            let ones: ValueId = w.graph->constant(WIDE, u64.MAX)
+            let top: ValueId = w.graph->constant(WIDE, 1 << 63)
+            var diff: ValueId = zero
+            for i in 0..<usize(n) {
+                var a: ValueId = words[i][0]
+                if i + 1 == usize(n) {
+                    a = w->arithmetic(WIDE, Arithmetic.BitXor, [a, top])
+                }
+                let b: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [words[i][1], ones])
+                diff = w->arithmetic(WIDE, Arithmetic.BitOr, [diff, a])
+                diff = w->arithmetic(WIDE, Arithmetic.BitOr, [diff, b])
+            }
+            let overflow: ValueId = w.graph->compare(Comparison.Eq, diff, zero)
+            w->fail_if(m.bodies, overflow, loc, "integer overflow")
+        }
+    }
+    var left: ValueId = x
+    var right: ValueId = y
+    var mask: ValueId = zero
+    if input.is_signed_number() {
+        left = w.graph->cell(n * 8, 16, unsigned, mode)
+        right = w.graph->cell(n * 8, 16, unsigned, mode)
+        mask = w->magnitude(mut words, usize(n), 0)
+        let other: ValueId = w->magnitude(mut words, usize(n), 1)
+        if !remainder {
+            mask = w->arithmetic(WIDE, Arithmetic.BitXor, [mask, other])
+        }
+        for i in 0..<n {
+            w.graph->write_at(left, i * 8, words[usize(i)][0])
+            w.graph->write_at(right, i * 8, words[usize(i)][1])
+        }
+    }
+    let home: ValueId = w.graph->cell(n * 8, 16, unsigned, mode)
+    let args: Run<ValueId> = w.payloads->add_values([home, left, right])
+    w->emit_callable_call(entry, args, w->site(m.bodies, loc), null, null, null, null)
+    if input.is_signed_number() {
+        var result = [5]ValueId.filled(zero)
+        for i in 0..<n {
+            result[usize(i)] = w.graph->read_at(WIDE, home, i * 8)
+        }
+        w->apply_sign(mut result, usize(n), mask)
+        for i in 0..<n {
+            w.graph->write_at(home, i * 8, result[usize(i)])
+        }
+    }
+    return held_object(home, checked::Mode.Value)
+}

@@ -2,12 +2,12 @@
 // the rest, and the ways into it; every other function on numbers is here, called as a program's
 // own are: `math::sqrt(x)`. `min`, `max` and `clamp` take any ordered type; the exact functions,
 // `abs` through `is_finite`, take either float, `abs` any signed number too, and the checked
-// functions, bit counts and rotations any integer; the library's, `sin` … `pow`, take an `f64`, and
-// an `f32` converts at the call, `f32(math::sin(f64(x)))`.
+// functions, `mul_div`, `mul_mod`, bit counts and rotations any integer. The library functions,
+// `sin` … `pow`, take an `f64`; convert an `f32` at the call, `f32(math::sin(f64(x)))`.
 //
 // `abs` through `is_finite` are exact under IEEE: one answer on every machine. The compiler
-// supplies these, checked integer operations, `widening_mul`, bit counts and rotations; their
-// source bodies are placeholders. `sin` through `pow` use musl's libm.
+// supplies these, checked integer operations, `widening_mul`, bit counts and rotations; wide
+// integers use the bodies below. `sin` through `pow` use musl's libm.
 
 import std
 
@@ -63,7 +63,10 @@ pub fn clamp<T: std::Order>(x: own T, lo: own T, hi: own T) T {
 // integer is never negative, and is no `std::Signed`.
 // Also: C "fabs", "fabsf".
 pub fn abs<T: std::Signed>(x: T) T {
-    panic("the compiler writes this body")
+    if x < 0 {
+        return -x
+    }
+    return x
 }
 
 // The square root of `x`, correctly rounded; a NaN for `x` below zero, `-0.0` for `-0.0`.
@@ -143,18 +146,36 @@ pub fn is_finite<T: std::Float>(x: T) bool {
 // program doesn't trust, as `math::checked_add(total, n) ?? T.MAX`.
 // Also: Rust "overflowing_add".
 pub fn checked_add<T: std::Integer>(a: T, b: T) ?T {
-    panic("the compiler writes this body")
+    if (b > 0 && a > T.MAX - b) || (b < 0 && a < T.MIN - b) {
+        return null
+    }
+    return a + b
 }
 
 // `a - b`, or null where it would fail its check, as `checked_add`'s: below 0 for an unsigned `T`.
 pub fn checked_sub<T: std::Integer>(a: T, b: T) ?T {
-    panic("the compiler writes this body")
+    if (b > 0 && a < T.MIN + b) || (b < 0 && a > T.MAX + b) {
+        return null
+    }
+    return a - b
 }
 
 // `a * b`, or null where it would fail its check, as `checked_add`'s.
 // Also: Rust "overflowing_mul".
 pub fn checked_mul<T: std::Integer>(a: T, b: T) ?T {
-    panic("the compiler writes this body")
+    var extra: u256 = 0
+    let product: u256 = full_product(magnitude(a), magnitude(b), mut extra)
+    if extra != 0 {
+        return null
+    }
+    if (a < 0) != (b < 0) {
+        let negative: ?i256 = signed256(product, true)
+        if negative == null {
+            return null
+        }
+        return T.checked(negative)
+    }
+    return T.checked(product)
 }
 
 // The full product of two `u64` values, in two words.
@@ -167,7 +188,7 @@ pub struct Product implements std::Equality {
 
 // All 128 bits of `a` times `b`, without overflow. To mix the two halves in a hash, write
 // `let p: math::Product = math::widening_mul(a, b)` then `p.high ^ p.low`. For just the upper word
-// use `math::widening_mul(a, b).high`.
+// use `math::widening_mul(a, b).high`. For a single `u128`, write `u128(a) * u128(b)`.
 // Also: Go "bits.Mul64", C# "Math.BigMul", C++ "_umul128".
 // Also: for the upper word, Java "Math.unsignedMultiplyHigh", "umulh", "mulhi".
 pub fn widening_mul(a: u64, b: u64) Product {
@@ -177,45 +198,91 @@ pub fn widening_mul(a: u64, b: u64) Product {
 // `a / b`, its fraction dropped, or null where it would fail its check: `b` is 0, or the quotient
 // is `-T.MIN`, out of a signed `T`'s range.
 pub fn checked_div<T: std::Integer>(a: T, b: T) ?T {
-    panic("the compiler writes this body")
+    if b == 0 || (a == T.MIN && b < 0 && b == ~T(0)) {
+        return null
+    }
+    return a / b
+}
+
+// Only the two wide widths use these bodies. MAX is positive for both signs.
+fn wide_bits<T: std::Integer>(_: T) u256 {
+    if (u256.wrap(T.MAX) >> 128) != 0 {
+        return 256
+    }
+    return 128
 }
 
 // `x`'s bits rotated left by `n`: each bit shifted out at the top comes back in at the bottom, as
 // in a hash's mix, `math::rotate_left(h, 31)`. `n` is taken modulo `T`'s width, so every amount is
-// defined: 0 and the width give `x` back, and a negative amount rotates the other way. One
-// instruction where the machine has one. By shifts, `(x << n) | (x >> (64 - n))` fails its check at
-// `n == 0`, a shift by the width.
+// defined: 0 and the width give `x` back. A negative amount rotates the other way. For a `u64`,
+// `(x << n) | (x >> (64 - n))` fails its check at `n == 0`, a shift by the width.
 // Also: C++ "rotl", Go "bits.RotateLeft32", "bits.RotateLeft64", Java "Integer.rotateLeft", C
 // "_rotl64", Go "bits.RotateLeft8", "bits.RotateLeft16".
 pub fn rotate_left<T: std::Integer>(x: T, n: T) T {
-    panic("the compiler writes this body")
+    let width: u256 = wide_bits(x)
+    let shift: u256 = u256.wrap(n) & (width - 1)
+    if shift == 0 {
+        return x
+    }
+    // Mask off sign extension before shifting right.
+    let bits: u256 = u256.wrap(x) & (u256.wrap(T.MAX) -% u256.wrap(T.MIN))
+    return T.wrap((bits << shift) | (bits >> (width - shift)))
 }
 
 // `x`'s bits rotated right by `n`: each bit shifted out at the bottom comes back in at the top. `n`
 // is taken modulo `T`'s width, as `rotate_left`'s is.
 // Also: C++ "rotr", Java "Integer.rotateRight", C "_rotr64".
 pub fn rotate_right<T: std::Integer>(x: T, n: T) T {
-    panic("the compiler writes this body")
+    return rotate_left(x, 0 -% n)
 }
 
 // Trailing zero bits in `x`'s two's complement representation; the width of `T` for zero.
 // Also: "ctz", "ctzll", "countr_zero", "TrailingZeros64", "trailingZeroBitCount",
 // "numberOfTrailingZeros".
 pub fn trailing_zeros<T: std::Integer>(x: T) usize {
-    panic("the compiler writes this body")
+    let width: usize = usize(wide_bits(x))
+    var bits: u256 = u256.wrap(x)
+    var count: usize = 0
+    for count < width {
+        let word: u64 = u64.wrap(bits)
+        if word != 0 {
+            return count + trailing_zeros(word)
+        }
+        count += 64
+        bits >>= 64
+    }
+    return width
 }
 
 // Leading zero bits in `x`'s two's complement representation; the width of `T` for zero.
 // Also: "clz", "clzll", "countl_zero", "LeadingZeros64", "leadingZeroBitCount",
 // "numberOfLeadingZeros".
 pub fn leading_zeros<T: std::Integer>(x: T) usize {
-    panic("the compiler writes this body")
+    let width: usize = usize(wide_bits(x))
+    var count: usize = 0
+    for count < width {
+        let word: u64 = u64.wrap(u256.wrap(x) >> u256(width - count - 64))
+        if word != 0 {
+            return count + leading_zeros(word)
+        }
+        count += 64
+    }
+    return width
 }
 
 // Set bits in `x`'s two's complement representation.
 // Also: "popcount", "popcountll", "OnesCount", "OnesCount64", "nonzeroBitCount", "bitCount".
 pub fn count_ones<T: std::Integer>(x: T) usize {
-    panic("the compiler writes this body")
+    let width: usize = usize(wide_bits(x))
+    var bits: u256 = u256.wrap(x)
+    var count: usize = 0
+    var left: usize = width
+    for left != 0 {
+        count += count_ones(u64.wrap(bits))
+        bits >>= 64
+        left -= 64
+    }
+    return count
 }
 
 // The ratio of a circle's circumference to its diameter, rounded to the nearest `f64`:

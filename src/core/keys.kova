@@ -395,6 +395,21 @@ fn (g: mut Graph)->fold_child(
     return [entry_input(2), g->read(WIDE, turn.state)]
 }
 
+// Borrow the complete representation as bytes for std's seeded string hash.
+fn (w: mut BodyLowering)->hash_view(address: ValueId, bytes: u32) ValueId {
+    let view: ValueId = w.graph->storage(
+        w.graph.string_extent().size,
+        w.graph.string_extent().alignment,
+    )
+    w->zero_bytes(view, w.graph.string_extent())
+    w->write(view, address)
+    w.graph->store(
+        w.graph->operand_at(view, w.graph.words(STRING_COUNT)),
+        w.graph->integer(u64(bytes)),
+    )
+    return view
+}
+
 fn (w: mut BodyLowering)->key_run(
     m: checked::Module,
     plan: Plan,
@@ -415,16 +430,7 @@ fn (w: mut BodyLowering)->key_run(
         if whole == null {
             return LowerFault.BadPlan
         }
-        let view: ValueId = w.graph->storage(
-            w.graph.string_extent().size,
-            w.graph.string_extent().alignment,
-        )
-        w->zero_bytes(view, w.graph.string_extent())
-        w->write(view, v.left)
-        w.graph->store(
-            w.graph->operand_at(view, w.graph.words(STRING_COUNT)),
-            w.graph->integer(u64(whole.extent(w.graph.width).size)),
-        )
+        let view: ValueId = w->hash_view(v.left, whole.extent(w.graph.width).size)
         let string: KeyApply = try plan.key_apply(m, KeyOp.Hash, checked::STRING, targets)
         let hashed: ValueId = try w->key_at_storage(m, string, checked::STRING, view, null)
         w->key_exit(v.turn, hashed)
@@ -943,7 +949,7 @@ fn (w: mut BodyLowering)->operation_input(
         KeyApply.Generated => return try w->stored_input(m, plan, op.stored, input)
         KeyApply.Lane => lane = op.lane
         KeyApply.HashBuiltin => lane = op.lane
-        KeyApply.Bytes => lane = null
+        KeyApply.Bytes, KeyApply.WideHash => lane = null
         _ => return LowerFault.BadPlan
     }
     let at: ?ValueId = input.value.address()
@@ -978,6 +984,10 @@ fn (w: mut BodyLowering)->key_operands(
     loc: ?checked::Loc,
 ) ValueId!LowerFault {
     match op {
+        KeyApply.WideHash => {
+            let arg: ValueId = w->hash_view(left, op.bytes)
+            return w->invoke_key_at(op.entry, [arg], WIDE, w->key_site(m, loc))
+        }
         KeyApply.HashBuiltin => {
             let arg: ValueId
             if op.lane == null {

@@ -8,7 +8,6 @@ import kova_compiler::checked
 import kova_compiler::diag
 import kova_compiler::parser
 import kova_compiler::tables
-import kova_compiler::target
 
 // An expression as a message quotes it: without its own parentheses, and with the blocks of an `if`
 // or `match` left out.
@@ -461,7 +460,7 @@ fn operand_use(
     let value: checked::ExprKind = out.expr(v).kind
     var literal: bool = false
     match value {
-        checked::ExprKind.Int, checked::ExprKind.Float => literal = true
+        checked::ExprKind.Int, checked::ExprKind.WideInt, checked::ExprKind.Float => literal = true
         _ => {}
     }
     var side: ast::ExprRef = e
@@ -469,7 +468,7 @@ fn operand_use(
         let x: ast::ExprRef = parser::strip_parens(side, a)
         let k: ast::ExprKind = a.expr(x).kind
         match k {
-            ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Char => {
+            ast::ExprKind.Int, ast::ExprKind.LargeInt, ast::ExprKind.Float, ast::ExprKind.Char => {
                 return RulesOperandUseKey.Constant
             }
             ast::ExprKind.Name => {
@@ -518,41 +517,9 @@ fn operand_use(
     }
 }
 
-// Which end of its type an integer operand stands for, on every target: `0xffff_ffff` is a
-// `usize`'s greatest value only where a size has 32 bits, and a guard that tests for it is needed
-// on the others. `numeric` holds the constraints of a type parameter.
-fn integer_bound(out: checked::Bodies, v: checked::ExprId, numeric: u8) ?RulesBoundKey {
-    let t: checked::Type = out.expr(v).type
-    let kind: checked::ExprKind = out.expr(v).kind
-    match kind {
-        checked::ExprKind.Int => {
-            if t.is_int() {
-                let n = Exact.of_bits(kind.value)
-                if n == Exact.of_bound(t.min(target::WIDEST)) {
-                    return RulesBoundKey.Lower
-                }
-                if n == Exact.of_bound(t.max(target::WIDEST)) {
-                    return RulesBoundKey.Upper
-                }
-            }
-        }
-        checked::ExprKind.TypeConstant => {
-            if (numeric & tables::INTEGER_BOUND) == 0 {
-                return null
-            }
-            match kind.which {
-                checked::TypeConst.Min => return RulesBoundKey.Lower
-                checked::TypeConst.Max => return RulesBoundKey.Upper
-                _ => return null
-            }
-        }
-        _ => {}
-    }
-    return null
-}
-
-fn fixed_comparison(
-    out: checked::Bodies,
+// An ordering against a bound is fixed only on one side. For example, MAX < x is false and MAX >= x
+// is true; the other two orderings still depend on x.
+fn (s: Walk).fixed_comparison(
     src: diag::Source,
     a: ast::Arena,
     e: ast::ExprRef,
@@ -562,7 +529,7 @@ fn fixed_comparison(
     lv: checked::ExprId,
     rv: checked::ExprId,
     ty: String,
-    numeric: u8,
+    integer: bool,
 ) ?tables::OperatorAdvice {
     if op != ast::BinOp.Lt && op != ast::BinOp.Le && op != ast::BinOp.Gt && op != ast::BinOp.Ge {
         return null
@@ -573,39 +540,23 @@ fn fixed_comparison(
     var reason: ?String = null
     for i, side in sides {
         let v: checked::Id<checked::Expr> = values[i]
-        if names_nan(out, v) {
+        if names_nan(s.out, v) {
             reason = "NaN is neither less than, equal to, nor greater than any value"
             break
         }
-        let bound: ?RulesBoundKey = integer_bound(out, v, numeric)
-        if bound == null {
-            continue
-        }
-        let inclusive: bool = op == ast::BinOp.Le || op == ast::BinOp.Ge
-        let lesser: bool
-        if i == 0 {
-            lesser = op == ast::BinOp.Lt || op == ast::BinOp.Le
-        } else {
-            lesser = op == ast::BinOp.Gt || op == ast::BinOp.Ge
-        }
-        let fixed: RulesBoundKey
-        if lesser == inclusive {
-            fixed = RulesBoundKey.Lower
-        } else {
-            fixed = RulesBoundKey.Upper
-        }
-        if bound != fixed {
+        let upper: bool = (op == ast::BinOp.Lt || op == ast::BinOp.Ge) == (i == 0)
+        if !integer || !s.fixed_bound(v, upper) {
             continue
         }
         let end: String
-        if bound == RulesBoundKey.Lower {
-            end = "least"
-        } else {
+        if upper {
             end = "greatest"
+        } else {
+            end = "least"
         }
         let text: String = expression_text(src, a, side)
         reason = "`${text}` is the ${end} value of `${ty}`"
-        answer = inclusive
+        answer = op == ast::BinOp.Le || op == ast::BinOp.Ge
         break
     }
     if reason == null {
@@ -619,8 +570,8 @@ fn fixed_comparison(
     }
     let text: String = expression_text(src, a, e)
     let message = "`${text}` is always ${result}, since ${reason}"
-    let left: RulesOperandUseKey = operand_use(out, src, a, l, lv)
-    let right: RulesOperandUseKey = operand_use(out, src, a, r, rv)
+    let left: RulesOperandUseKey = operand_use(s.out, src, a, l, lv)
+    let right: RulesOperandUseKey = operand_use(s.out, src, a, r, rv)
     if left == RulesOperandUseKey.Evaluation || right == RulesOperandUseKey.Evaluation {
         return tables::OperatorAdvice{
             code: "fixed-comparison",

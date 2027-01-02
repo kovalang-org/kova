@@ -956,6 +956,8 @@ fn (s: mut Selector)->select_inst(
             )
             s->select_int_compare(mut m, g, g.lane(own_cmp.pair[0]), own_cmp, dst)
         }
+        core::Op.Funnel => s.select_funnel(mut m, g, i.op.pair, i.op.amount, i.op.right, dst)
+        core::Op.Carry => panic("word chains are selected together")
         core::Op.CpuVector => s.select_instruction(mut m, i.op.selector, i.op.args, in_reg(result))
         core::Op.Vector => {
             s.select_vector(mut m, g, i.op.kind, i.op.lane, i.op.pair, in_reg(result))
@@ -1105,6 +1107,10 @@ fn (s: mut Selector)->select_inst(
             let call: core::CallRow = p.call(i.op.call)
             if call.callee == s.caller {
                 s.recursive = true
+            }
+            if call.callee == inputs.divide_pair && s.rules.isa == Isa.X8664 {
+                s.select_divide_pair(mut m, p.values(call.args), result)
+                return
             }
             let op = Op.Call{ code: Code.Entry{ ordinal: call.callee } }
             var shape: ?core::Shape = null
@@ -1551,16 +1557,17 @@ fn (s: mut Selector)->select_arithmetic(
     }
 }
 
-// Two adjacent choices on the same float order can read one set of flags. No intervening
-// instruction may set flags or need the comparison as a value.
-fn (s: mut Selector)->select_pair(m: mut Func, g: core::Graph, k: usize) bool {
-    let row: core::Inst = g.inst_rows()[k]
-    let cond: ValueId = row.result ?? NO_RESULT
-    if !s.facts || s.uses[usize(cond.index)] != 2 {
-        return false
+// Adjacent choices share flags only if they consume every use of the comparison. A saturated count
+// cannot establish that, nor can we sink a flag-setting instruction between the readers.
+fn (s: mut Selector)->select_choices(m: mut Func, g: core::Graph, k: usize, end: usize) usize {
+    let cond: ValueId = g.inst_rows()[k].result ?? NO_RESULT
+    let count: u8 = s.uses[usize(cond.index)]
+    let stop: usize = k + 1 + usize(count)
+    if count == u8.MAX || stop > end {
+        return k
     }
-    let pair: []core::Inst = g.inst_rows()[(k + 1)..<(k + 3)]
-    for i in pair {
+    let rows: []core::Inst = g.inst_rows()[(k + 1)..<stop]
+    for i in rows {
         match i.op {
             core::Op.Select => {
                 if (
@@ -1568,15 +1575,34 @@ fn (s: mut Selector)->select_pair(m: mut Func, g: core::Graph, k: usize) bool {
                     || s.sunk(i.op.yes) != Sink.None
                     || s.sunk(i.op.no) != Sink.None
                 ) {
-                    return false
+                    return k
                 }
             }
-            _ => return false
+            _ => return k
         }
     }
     let cmp: ?IntComparison = s.compare_of(g, cond)
     if cmp == null {
-        return false
+        return k
+    }
+    let ty: Lane = g.lane(cmp.pair[0])
+    if !lane_float(ty) {
+        for i in rows {
+            match g.lane(i.result ?? NO_RESULT) {
+                Lane.Int => {}
+                _ => return k
+            }
+        }
+        var sel: Selected = s->int_compare(mut m, g, ty, cmp)
+        sel.op.choices = count
+        s.add(mut m, Op.Compare{ cmp: sel.op }, sel.uses[0..<sel.n], null, 0)
+        for i in rows {
+            s->select_select(mut m, g, i, in_reg(i.result ?? NO_RESULT), sel.op.cond)
+        }
+        return stop
+    }
+    if !s.o.scalar_float || count != 2 {
+        return k
     }
     // Arm sets C on unordered, so LO and LS exclude it; signed GT and GE do too. x86 reverses < and
     // <= so the unsigned above tests exclude unordered.
@@ -1587,25 +1613,25 @@ fn (s: mut Selector)->select_pair(m: mut Func, g: core::Graph, k: usize) bool {
             core::Comparison.Le => on = Cond.BelowEqual
             core::Comparison.Gt => on = Cond.Greater
             core::Comparison.Ge => on = Cond.GreaterEqual
-            _ => return false
+            _ => return k
         }
     } else {
         match cmp.op {
             core::Comparison.Lt, core::Comparison.Gt => on = Cond.Above
             core::Comparison.Le, core::Comparison.Ge => on = Cond.AboveEqual
-            _ => return false
+            _ => return k
         }
     }
     let fc: FloatComparison = s.float_comparison(mut m, g, g.lane(cmp.pair[0]), cmp)
     s.add(mut m, Op.FloatCompare{ cmp: fc.cmp }, fc.uses[0..<fc.n], null, 0)
-    for i in pair {
+    for i in rows {
         let out: Operand = in_reg(i.result ?? NO_RESULT)
         if s.rules.isa == Isa.X8664 && s.float_extreme(mut m, g, i.op, cmp, out) {
             continue
         }
         s->select_select(mut m, g, i, out, on)
     }
-    return true
+    return stop
 }
 
 // MIN and MAX take the second operand on equal or unordered inputs. That is exactly the false arm
@@ -1932,5 +1958,67 @@ fn (s: Selector).copy_inline(m: mut Func, dest: ValueId, src: ValueId, bytes: u3
     }
     for k in 0..<n {
         s.add2(mut m, Op.Store{ mem: lanes[k] }, in_reg(values[k]), in_reg(dest), null, 0)
+    }
+}
+
+fn (s: Selector).select_funnel(
+    m: mut Func,
+    g: core::Graph,
+    pair: [2]ValueId,
+    amount: ValueId,
+    right: bool,
+    dst: ?Operand,
+) {
+    let a: Operand = in_reg(pair[0])
+    let other: Operand = in_reg(pair[1])
+    let k: ?u64 = s.integer_literal(g, amount)
+    var kind = Shift.Left
+    var back = Shift.Right
+    if right {
+        kind = Shift.Right
+        back = Shift.Left
+    }
+    let plain: bool = s.is_zero(g, pair[1])
+    if k == null {
+        let by: Operand = s.use_of(Form.Shift, 1, amount)
+        if plain {
+            s.add2(mut m, Op.Shift{ kind: kind }, a, by, dst, 0)
+        } else {
+            let op = Op.Funnel{ right: right, count: null }
+            s.add(mut m, op, [a, other, by], dst, 0)
+        }
+        return
+    }
+    let count = u8(k & 63)
+    let main = Op.ShiftImm{ kind: kind, count: count }
+    if plain || count == 0 {
+        s.add1(mut m, main, a, dst, 0)
+    } else if s.rules.isa == Isa.Arm64 {
+        let op = Op.Funnel{ right: right, count: count }
+        s.add2(mut m, op, a, other, dst, 0)
+    } else {
+        // On x86 the two immediate shifts can run in parallel. SHLD imm puts a longer dependency on
+        // each word in a chain of shifts.
+        let cross = Op.ShiftImm{ kind: back, count: 64 - count }
+        let part: Operand = in_reg(Selector.temp(mut m, core::WIDE))
+        let extra: Operand = in_reg(Selector.temp(mut m, core::WIDE))
+        s.add1(mut m, cross, other, extra, 0)
+        s.add1(mut m, main, a, part, 0)
+        s.add2(mut m, Op.Alu{ kind: Alu.BitOr }, extra, part, dst, 0)
+    }
+}
+
+fn (s: Selector).select_divide_pair(m: mut Func, args: []ValueId, result: ValueId) {
+    let src: [3]Operand = [
+        pinned(x86(X86_RDX), args[0]),
+        pinned(x86(X86_RAX), args[1]),
+        pinned(x86(X86_RCX), args[2]),
+    ]
+    s.add(mut m, Op.DividePair, src, pinned(x86(X86_RAX), result), x86(X86_RDX).bit())
+    if usize(result.index) < s.lanes_of.len() && s.lanes_of[usize(result.index)] != NO_DEF {
+        let rest: ?ValueId = s.later_lanes[usize(s.lanes_of[usize(result.index)])][1]
+        if rest != null {
+            s.add0(mut m, Op.CallPart, pinned(x86(X86_RDX), rest))
+        }
     }
 }

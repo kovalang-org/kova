@@ -111,6 +111,50 @@ fn (m: Func).param_run(i: Inst) Span {
     }
 }
 
+// Check at emission too: a missing producer must never silently read unrelated flags.
+fn (m: Func).carry_before(x: Allocator, at: usize, input: u32, sub: bool) bool {
+    if at == 0 || input == NONE {
+        return false
+    }
+    let prior: Inst = m.insts[at - 1]
+    if prior.block != m.insts[at].block {
+        return false
+    }
+    match prior.op {
+        Op.Carry => {
+            return (
+                prior.op.output == input
+                && prior.op.sub == sub
+                && x.scan.points[at - 1].def != NO_PREG
+            )
+        }
+        Op.SeedCarry => return prior.op.output == input && prior.op.sub == sub
+        _ => return false
+    }
+}
+
+fn (m: Func).carry_after(at: usize, output: u32, sub: bool) bool {
+    if output == NONE {
+        return true
+    }
+    if at + 1 >= m.insts.len() || m.insts[at + 1].block != m.insts[at].block {
+        return false
+    }
+    let next: Op = m.insts[at + 1].op
+    match next {
+        Op.Carry => return next.input == output && next.sub == sub
+        Op.ReadCarry => return next.input == output && next.sub == sub
+        Op.Branch => {
+            let cmp: ?BranchCompare = next.cmp
+            match cmp {
+                BranchCompare.Carry => return cmp.input == output && cmp.sub == sub
+                null, _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
 // Whether the plan of the body `x` allocated last keeps every value where `m`'s instructions read
 // it.
 pub fn (x: Allocator).check(m: Func) !AllocationFault {
@@ -148,13 +192,14 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
     // local edit order and replay the writes.
     let env: abi::RegEnv = m.env()
     var flags_block: u32 = NONE
+    var choices: u8 = 0
     var float_choices: u8 = 0
     for at in 0..<m.insts.len() {
         let i: Inst = m.insts[at]
         let q: Point = s.points[at]
-        // Only the compare, arm and select chain carries flags between instructions. Its producer
-        // is emitted in this block; only deferred materializations and allocation edits, both
-        // preserving flags, come between it and the readers.
+        // The compare, arm and select chain allows materializations. Its producer is emitted in
+        // this block; only deferred materializations and allocation edits, both preserving flags,
+        // come between it and the readers.
         let emitted: bool = i.dst == null || q.def != NO_PREG
         if (
             (at == 0 || m.insts[at - 1].block != i.block)
@@ -164,8 +209,37 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
         }
         let op: Op = i.op
         match op {
+            Op.Branch => {
+                flags_block = NONE
+                let cmp: ?BranchCompare = op.cmp
+                match cmp {
+                    BranchCompare.Carry => {
+                        if !m.carry_before(x, at, cmp.input, cmp.sub) {
+                            return AllocationFault.MissingCompareFlags
+                        }
+                    }
+                    null, _ => {}
+                }
+            }
+            Op.Carry => {
+                flags_block = NONE
+                if (
+                    !emitted
+                    || !m.carry_after(at, op.output, op.sub)
+                    || (op.input != NONE && !m.carry_before(x, at, op.input, op.sub))
+                ) {
+                    return AllocationFault.MissingCompareFlags
+                }
+            }
+            Op.ReadCarry => {
+                flags_block = NONE
+                if !m.carry_before(x, at, op.input, op.sub) {
+                    return AllocationFault.MissingCompareFlags
+                }
+            }
             Op.Compare => {
                 if !op.cmp.again {
+                    choices = op.cmp.choices
                     float_choices = 0
                     flags_block = NONE
                     if emitted {
@@ -181,6 +255,7 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
                 flags_block = NONE
                 if i.dst == null {
                     flags_block = i.block.index
+                    choices = 0
                     float_choices = 2
                 }
             }
@@ -188,7 +263,9 @@ pub fn (x: Allocator).check(m: Func) !AllocationFault {
                 if emitted && op.select.cond != null && flags_block != i.block.index {
                     return AllocationFault.MissingCompareFlags
                 }
-                if op.select.cond != null && float_choices == 2 {
+                if op.select.cond != null && choices > 1 {
+                    choices -= 1
+                } else if op.select.cond != null && float_choices == 2 {
                     float_choices = 1
                 } else {
                     flags_block = NONE

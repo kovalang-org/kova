@@ -257,82 +257,157 @@ pub fn (a: Exact).bitwise(op: ast::BinOp, b: Exact) Exact {
     }
 }
 
+fn word_limit(t: checked::Type, minimum: bool, width: target::Width) Exact {
+    if minimum {
+        return Exact.of_bound(t.min(width))
+    }
+    return Exact.of_bound(t.word_max(width))
+}
+
 // Whether integer type `t` holds `x`.
 pub fn (x: Exact).fits(t: checked::Type, width: target::Width) bool {
-    return !(x < Exact.of_bound(t.min(width))) && !(Exact.of_bound(t.max(width)) < x)
+    if t.is_wide_int() {
+        return wide_literal_bits(t, [x.lo, x.hi, 0, 0], x.negative) != null
+    }
+    return !(x < Exact.of_bound(t.min(width))) && !(Exact.of_bound(t.word_max(width)) < x)
 }
 
 // `x` wrapped into integer type `t`: its low bits, read in `t`.
 pub fn (x: Exact).wrapped_to(t: checked::Type, width: target::Width) Exact {
     let w = u64(t.bits(width))
-    let mask: u64
-    if w < 64 {
-        mask = (u64(1) << w) - 1
-    } else {
-        mask = u64.MAX
+    // The modulus is a power of two at most 2^64. Only the low limb contributes.
+    let mask: u64 = u64.MAX >> (64 - w)
+    var v: u64 = x.lo
+    if x.negative {
+        v = 0 -% v
     }
-    let v: u64 = x.bits().low & mask
+    v &= mask
     if t.is_signed() && ((v >> (w - 1)) & 1) == 1 {
         return Exact.signed(0, (0 -% v) & mask, true)
     }
     return Exact.of_u64(v)
 }
 
+// Round directly to the requested precision, never through f64 for f32.
+fn (n: Exact).word_float(t: checked::Type) f64 {
+    let value: f64
+    if t == checked::TYPE_F32 {
+        value = f64(f32(n.lo))
+    } else {
+        value = f64(n.lo)
+    }
+    if n.negative {
+        return -value
+    }
+    return value
+}
+
+// Keep 64 significant bits, folding discarded ones into the low sticky bit. Both float precisions
+// discard that bit when rounding. Rescaling by a power of two is exact.
+fn (n: Exact).rounded_float(t: checked::Type) f64 {
+    if n.hi == 0 {
+        return n.word_float(t)
+    }
+    var hi: u64 = n.hi
+    var lo: u64 = n.lo
+    var scale: f64 = 1.0
+    for hi != 0 {
+        lo = (hi << 63) | (lo >> 1) | (lo & 1)
+        hi >>= 1
+        scale *= 2.0
+    }
+    return Exact.literal(lo, n.negative).word_float(t) * scale
+}
+
 // The decimal digits, after `-` for a negative value.
 pub fn (x: Exact).text() String {
-    if x.is_zero() {
+    return integer_decimal([x.lo, x.hi, 0, 0], x.negative)
+}
+
+// Divide by ten in half-words: a remainder and the next half together fit in one word.
+fn integer_decimal(magnitude: [4]u64, negative: bool) String {
+    var rest: [4]u64 = magnitude
+    let zero: [4]u64 = [4]u64.filled(0)
+    if rest == zero {
         return "0"
     }
     var digits = List<u8>.new()
-    var rest: Exact = Exact.magnitude(x.hi, x.lo)
-    let ten: Exact = Exact.of_u64(10)
-    for !rest.is_zero() {
-        let parts: [2]Exact = rest.divided(ten)
-        digits->push(u8('0') + u8(parts[1].lo))
-        rest = parts[0]
+    for rest != zero {
+        var carry: u64 = 0
+        for i in (0..<4).reversed() {
+            let hi: u64 = (carry << 32) | (rest[i] >> 32)
+            let lo: u64 = ((hi % 10) << 32) | (rest[i] & LOW32)
+            rest[i] = ((hi / 10) << 32) | (lo / 10)
+            carry = lo % 10
+        }
+        digits->push(u8('0') + u8(carry))
     }
-    var out = ""
-    if x.negative {
-        out->append("-")
+    var text = ""
+    if negative {
+        text->append("-")
     }
-    var i: usize = digits.len()
-    for i > 0 {
-        i -= 1
-        out->push(digits[i])
+    for byte in digits.reversed() {
+        text->push(byte)
     }
-    return out
+    return text
 }
 
 // The narrowest integer type at least as wide as `t` that holds `lo` to `hi`, preferring `t`'s
 // signedness unless `lo` is negative.
 pub fn wider_type(t: checked::Type, lo: Exact, hi: Exact, width: target::Width) ?checked::Type {
-    let signed_types: [4]checked::Type = [
-        checked::TYPE_I8,
-        checked::TYPE_I16,
-        checked::TYPE_I32,
-        checked::TYPE_I64,
-    ]
-    let unsigned_types: [4]checked::Type = [
-        checked::TYPE_U8,
-        checked::TYPE_U16,
-        checked::TYPE_U32,
-        checked::TYPE_U64,
-    ]
     let signed_first: bool = t.is_signed() || lo.negative
     for pass in 0..<2 {
-        for k in 0..<4 {
-            let c: checked::Type
-            if signed_first == (pass == 0) {
-                c = signed_types[k]
-            } else {
-                c = unsigned_types[k]
-            }
-            if c.bits(width) >= t.bits(width) && lo.fits(c, width) && hi.fits(c, width) {
+        let first: usize
+        if signed_first == (pass == 0) {
+            first = usize(checked::TYPE_I8.word())
+        } else {
+            first = usize(checked::TYPE_U8.word())
+        }
+        for c in checked::WORD_INTEGERS[first..<(first + 4)] {
+            if (
+                c.bits(width) >= t.bits(width)
+                && lo >= Exact.of_bound(c.min(width))
+                && hi <= Exact.of_bound(c.word_max(width))
+            ) {
                 return c
             }
         }
     }
     return null
+}
+
+// A result outside signed 128 bits still fits no suggested word type. Keep its full magnitude when
+// considering both the result and its operands.
+fn range_fix(
+    t: checked::Type,
+    width: target::Width,
+    value: Exact,
+    operands: []Exact,
+    wrapping: ?ast::BinOp,
+) String {
+    var lo: Exact = value
+    var hi: Exact = value
+    for n in operands {
+        if n < lo {
+            lo = n
+        }
+        if hi < n {
+            hi = n
+        }
+    }
+    let wider: ?checked::Type = wider_type(t, lo, hi, width)
+    var fix = "correct the value: no integer type holds it and its operands"
+    if wider != null {
+        fix = "correct the value, or use a type that holds it, such as `${tables::SPELLINGS[usize(wider.word())]}`"
+    }
+    let bound: ?String = size_bound(t, value)
+    if bound != null {
+        fix = "write `${bound}`, which fits on every target, or ${fix}"
+    }
+    if wrapping != null {
+        fix->append("; if wrapping is intended, use `${wrapping.symbol()}`")
+    }
+    return fix
 }
 
 // The name of a size's bound that `n` is where sizes are widest: a mark such as
@@ -392,7 +467,7 @@ fn Range.admitted(bounds: u8, width: target::Width) ?Range {
     var r: Range = Range.whole()
     r.exact = false
     var found: bool = false
-    for t in checked::INTEGERS {
+    for t in checked::WORD_INTEGERS {
         if !tables::numeric_admits(bounds, t) {
             continue
         }
@@ -741,11 +816,27 @@ fn (c: mut Rules)->fold_constant(
         }
         _ => {}
     }
+    return try c->fold_leaf(v, t, k, types, mut needed)
+}
+
+// Constants and field defaults resolve aggregate declarations differently, but store the same
+// checked value for each leaf.
+fn (c: mut Rules)->fold_leaf(
+    v: checked::ExprId,
+    t: checked::Type,
+    k: checked::ExprKind,
+    types: RulesFoldTypes,
+    needed: mut ?checked::Type,
+) ?checked::ExprId!tables::BodyError {
     let r: ?RulesFolded = try c->fold_value(true, v, types)
     if r == null {
         return null
     }
     match r {
+        RulesFolded.WideInt => {
+            let kind: checked::ExprKind = c.out->wide_integer(r.words)
+            return c->new_expr(t, kind)
+        }
         RulesFolded.Int => return c->new_expr(t, checked::ExprKind.Int{ value: r.value.bits() })
         RulesFolded.Float => {
             return c->new_expr(t, checked::ExprKind.Float{ bits: f64.to_bits(r.value) })
@@ -799,7 +890,7 @@ fn (c: mut Rules)->empty_value(
     if c.input.types.pointee(t) != null {
         return c->new_expr(t, checked::ExprKind.PtrNull)
     }
-    if t.is_int() {
+    if t.is_integer() {
         return c->new_expr(t, checked::ExprKind.Int{ value: checked::Int128{ .. } })
     }
     let i: ?u32 = t.named_index()
@@ -877,7 +968,7 @@ fn (c: mut Rules)->fold_items(
 
 // The upper *exclusive* bound is exact, even for i64 and u64.
 pub fn float_to_int(f: f64, t: checked::Type, width: target::Width) ?checked::Int128 {
-    if !t.is_int() {
+    if !t.is_integer() {
         return null
     }
     let whole: f64 = math::trunc(f)
@@ -969,7 +1060,10 @@ pub fn (c: mut Rules)->all_overflow(
         } else {
             member = checked::FLOATS[i - checked::INTEGERS.len()]
         }
-        if !tables::numeric_admits(split.numeric, member) || (split.hashable && !member.is_int()) {
+        if (
+            !tables::numeric_admits(split.numeric, member)
+            || (split.hashable && !member.is_integer())
+        ) {
             continue
         }
         if budget == 0 {
@@ -1019,9 +1113,9 @@ pub fn (c: mut Rules)->int_conversion_fails(
 ) bool!tables::BodyError {
     let from: checked::Type = c.out.expr(operand).type
     if (
-        !t.is_int()
+        !t.is_integer()
         || !from.is_number()
-        || (from.is_int() && t.holds_all(from, c.width()))
+        || (from.is_integer() && t.holds_all(from, c.width()))
         || c.input.types.open_constant() != null
     ) {
         return false

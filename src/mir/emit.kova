@@ -1897,6 +1897,7 @@ fn (m: Func).canonical_result(i: Inst) bool {
         // Written extended, or read so.
         Op.Imm,
         Op.SetSite,
+        Op.ReadCarry,
         Op.Compare,
         Op.FloatCompare,
         Op.Load,
@@ -2433,6 +2434,9 @@ fn (w: mut Emitter)->insts(
                     w.e->mov(x86_reg(dst), x86_reg(src[0]))
                 }
             }
+            Op.SeedCarry, Op.Carry, Op.ReadCarry, Op.Funnel, Op.DividePair => {
+                w->word_inst(m, x, n, inst, dst, src)
+            }
             Op.Alu => {
                 let other: u8 = w->tie(dst, src)
                 w.e->alu(inst.op.kind.x86_alu(), x86_reg(dst), x86_reg(other), m.lane_bits(inst))
@@ -2637,7 +2641,7 @@ fn (w: mut Emitter)->insts(
                 w->float_to_int(inst.op.width.float_of(), inst.op.wide, abi::Rounding.Trunc)
             }
             Op.Compare => {
-                w.compare_flags = 1
+                w.compare_flags = inst.op.cmp.choices
                 // Allocation keeps live-through values out of dst, but may reuse a dying input,
                 // including an address register. XOR also needs fresh flags from the comparison
                 // that follows. Limit this to order comparisons: on Zen 4, extending it to equality
@@ -2835,7 +2839,9 @@ fn (w: mut Emitter)->insts(
             // No zero register: both arms are operands.
             Op.ScalarSelect => {
                 let cond: ?Cond = inst.op.select.cond
-                w.compare_flags >>= 1
+                if w.compare_flags != 0 {
+                    w.compare_flags -= 1
+                }
                 // For a low select MOVSXD copies enough bits in the same space as MOV. It schedules
                 // better in a tight clamp loop on Zen 4.
                 if inst.low && dst != src[0] {
@@ -2882,6 +2888,12 @@ fn (w: mut Emitter)->insts(
                         BranchCompare.Int => {
                             w->compare(m, cmp.cmp, src)
                             flags = Condition{ cond: cmp.cmp.cond.x86_cond(), unordered: null }
+                        }
+                        BranchCompare.Carry => {
+                            if !m.carry_before(x, n, cmp.input, cmp.sub) {
+                                panic("broken carry chain")
+                            }
+                            flags = Condition{ cond: abi::X86Condition.Below, unordered: null }
                         }
                         BranchCompare.Float => flags = w->float_flags(m, cmp.cmp, src)
                     }
@@ -3667,4 +3679,68 @@ fn (w: mut Emitter)->pad_loops(loops: []LoopAlign, insts: usize) u64 {
         return FETCH_LINE
     }
     return CODE_ALIGNMENT
+}
+
+// Keep operations on parts of an integer together, outside the ordinary instruction loop.
+fn (w: mut Emitter)->word_inst(m: Func, x: Allocator, n: usize, inst: Inst, dst: u8, src: []u8) {
+    match inst.op {
+        Op.SeedCarry => {
+            w.e->low_bit(x86_reg(src[0]))
+            w.compare_flags = 1
+        }
+        Op.Carry => {
+            if !m.carry_after(n, inst.op.output, inst.op.sub) {
+                panic("broken carry chain")
+            }
+            let input: u32 = inst.op.input
+            let sub: bool = inst.op.sub
+            var kind = abi::X86Alu.Add
+            if input != NONE {
+                if !m.carry_before(x, n, input, sub) {
+                    panic("broken carry chain")
+                }
+                kind = abi::X86Alu.Adc
+                if sub {
+                    kind = abi::X86Alu.Sbb
+                }
+            } else if sub {
+                kind = abi::X86Alu.Sub
+            }
+            let at: ?u32 = inst.op.mem
+            if at != null {
+                w.e->mov(x86_reg(dst), x86_reg(src[0]))
+                let mem: Memory = m.memories[usize(at)]
+                w.e->alu_from_memory(
+                    kind,
+                    x86_reg(dst),
+                    w.operand_address(mem, src[1..]),
+                    mem.mem_width(),
+                )
+            } else {
+                let other: u8 = w->tie(dst, src)
+                w.e->alu(kind, x86_reg(dst), x86_reg(other), abi::X86Width.Qword)
+            }
+            w.compare_flags = u8(inst.op.output != NONE)
+        }
+        Op.ReadCarry => {
+            if !m.carry_before(x, n, inst.op.input, inst.op.sub) {
+                panic("broken carry chain")
+            }
+            if m.dst_lane(inst) == core::WIDE {
+                w.e->alu(abi::X86Alu.Sbb, x86_reg(dst), x86_reg(dst), abi::X86Width.Qword)
+            } else {
+                w.e->set(abi::X86Condition.Below, x86_reg(dst))
+            }
+            w.compare_flags = 0
+        }
+        Op.Funnel => {
+            if src[2] != X86_RCX || (dst == X86_RCX && src[0] != X86_RCX) {
+                panic("core: a funnel shift's amount is in rcx until it has run")
+            }
+            w.e->mov(x86_reg(dst), x86_reg(src[0]))
+            w.e->funnel(inst.op.right, x86_reg(dst), x86_reg(src[1]))
+        }
+        Op.DividePair => w.e->divide_pair(x86_reg(X86_RCX))
+        _ => panic("expected a word operation")
+    }
 }

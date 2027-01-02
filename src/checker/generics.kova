@@ -488,75 +488,19 @@ fn (c: mut InstanceCopy)->stmt(
 }
 
 fn instance_constant(
+    out: mut checked::Bodies,
     k: checked::TypeConst,
     t: checked::Type,
     width: target::Width,
 ) checked::ExprKind {
-    if t.is_int() {
-        let bound: checked::IntBound
-        if k == checked::TypeConst.Min {
-            bound = t.min(width)
-        } else {
-            bound = t.max(width)
-        }
-        // The checked literal stores the signed bound in two's complement.
-        if bound.negative {
-            return checked::ExprKind.Int{
-                value: checked::Int128{ low: 0 -% bound.magnitude, high: u64.MAX },
-            }
-        }
-        return checked::ExprKind.Int{ value: checked::Int128.of_u64(bound.magnitude) }
+    if t.is_float() {
+        return checked::ExprKind.Float{ bits: float_member(t, k) }
     }
-    let bits: u64
-    match k {
-        checked::TypeConst.Inf => bits = INF_BITS
-        checked::TypeConst.Nan => bits = NAN_BITS
-        checked::TypeConst.Max => {
-            if t == checked::TYPE_F32 {
-                bits = F32_MAX_BITS
-            } else {
-                bits = F64_MAX_BITS
-            }
-        }
-        checked::TypeConst.Epsilon => {
-            if t == checked::TYPE_F32 {
-                bits = F32_EPSILON_BITS
-            } else {
-                bits = F64_EPSILON_BITS
-            }
-        }
-        checked::TypeConst.Min => panic("a float has no MIN constant")
+    let minimum: bool = k == checked::TypeConst.Min
+    if t.is_wide_int() {
+        return out->wide_integer(wide_limit(t, minimum))
     }
-    return checked::ExprKind.Float{ bits: bits }
-}
-
-// Round once at the argument width. For integers wider than a machine word, parse the exact signed
-// digits directly at that width.
-fn (n: Exact).instance_float(t: checked::Type) f64 {
-    if n.hi != 0 {
-        if t == checked::TYPE_F32 {
-            let parsed: ?f32 = f32.parse(n.text())
-            if parsed != null {
-                return f64(parsed)
-            }
-        } else {
-            let parsed: ?f64 = f64.parse(n.text())
-            if parsed != null {
-                return parsed
-            }
-        }
-        panic("a signed 128-bit integer fits either float format")
-    }
-    let value: f64
-    if t == checked::TYPE_F32 {
-        value = f64(f32(n.lo))
-    } else {
-        value = f64(n.lo)
-    }
-    if n.negative {
-        return -value
-    }
-    return value
+    return checked::ExprKind.Int{ value: word_limit(t, minimum, width).bits() }
 }
 
 // The queued expression walk combines the walk of expressions, the literal arms of specialization,
@@ -571,8 +515,10 @@ fn (c: mut InstanceCopy)->patch_expr(
     match e.kind {
         checked::ExprKind.Int => {
             if e.type.is_float() {
-                let value: f64 = Exact.of_bits(e.kind.value).instance_float(e.type)
+                let value: f64 = Exact.of_bits(e.kind.value).rounded_float(e.type)
                 e.kind = checked::ExprKind.Float{ bits: f64.to_bits(value) }
+            } else if e.type.is_wide_int() {
+                e.kind = out->wide_integer(sign_extended(e.kind.value))
             }
         }
         checked::ExprKind.ParamFloat => {
@@ -584,9 +530,10 @@ fn (c: mut InstanceCopy)->patch_expr(
         }
         checked::ExprKind.TypeConstant => {
             if e.type.is_number() {
-                e.kind = instance_constant(e.kind.which, e.type, types.width())
+                e.kind = instance_constant(mut out, e.kind.which, e.type, types.width())
             }
         }
+        checked::ExprKind.WideInt,
         checked::ExprKind.String,
         checked::ExprKind.Float,
         checked::ExprKind.Bool,

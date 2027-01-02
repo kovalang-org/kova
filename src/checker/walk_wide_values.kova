@@ -1,0 +1,79 @@
+//! Constant operands of split operations. Keep the original expression and its facts: the checked
+//! value is evidence for the next operation, not a replacement for an operand.
+
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+
+fn (s: Walk).wide_input(id: checked::ExprId) ?[4]u64 {
+    let k: checked::ExprKind = s.out.expr(id).kind
+    match k {
+        checked::ExprKind.WideInt => return s.out.integer_words(k.words)
+        _ => return s.wide_values.get(id.index)
+    }
+}
+
+fn (s: mut Walk)->wide_result(value: [4]u64) {
+    if s.value != null {
+        s.wide_values->put(s.value.index, value)
+    }
+}
+
+fn (s: mut Walk)->wide_operation(
+    src: diag::Source,
+    a: ast::Arena,
+    right: ast::ExprRef,
+    t: checked::Type,
+    op: ast::BinOp,
+    lhs: checked::ExprId,
+    rhs: checked::ExprId,
+    start: u32,
+) checked::Type {
+    let loc: checked::Loc = s->location(src, start)
+    let y: ?[4]u64 = s.wide_input(rhs)
+    var result: ?[4]u64 = null
+    if y != null {
+        let x: ?[4]u64 = s.wide_input(lhs)
+        if s->bad_wide_amount(src, a, right, t, op, y, "") {
+            return s->missing_value(t)
+        }
+        if x != null {
+            result = wide_step(t, op, x, y)
+            if result == null {
+                s.reports->add(src, start, "constant-range", wide_fault(t, op), "correct the value")
+                return s->missing_value(t)
+            }
+        }
+    }
+    s->emit(t, checked::ExprKind.Binary{ op: op, lhs: lhs, rhs: rhs, loc: loc })
+    if result != null {
+        s->wide_result(result)
+    }
+    return t
+}
+
+fn (s: mut Walk)->bad_wide_amount(
+    src: diag::Source,
+    a: ast::Arena,
+    right: ast::ExprRef,
+    t: checked::Type,
+    op: ast::BinOp,
+    y: [4]u64,
+    suffix: String,
+) bool {
+    if (op == ast::BinOp.Div || op == ast::BinOp.Rem) && y == [4]u64.filled(0) {
+        report_zero_divisor(mut s.reports, src, a, op, right, "${op.symbol()}${suffix}")
+        return true
+    }
+    if (op == ast::BinOp.Shl || op == ast::BinOp.Shr) && !valid_wide_shift(t, y) {
+        s.reports->add(
+            src,
+            a.expr(right).start,
+            "constant-range",
+            wide_fault(t, op),
+            "correct the amount",
+        )
+        return true
+    }
+    return false
+}

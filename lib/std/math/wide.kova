@@ -1,0 +1,400 @@
+// Normalized long division, base B = 2^64. For the reciprocal and the one-word step see Möller and
+// Granlund, Improved division by invariant integers, algorithms 2 and 4.
+import std
+
+// floor((B^2 - 1) / d) - B, for d >= B/2. Refine a nine-bit seed twice, then use the high product
+// to reach word precision. The last subtraction corrects the possible one-unit error.
+fn reciprocal(d: u64) u64 {
+    let odd: u64 = d & 1
+    let rounded: u64 = (d >> 24) + 1
+    let seed: u64 = 523520 / (d >> 55)
+    let first: u64 = (seed << 11) - ((seed * seed * rounded) >> 40) - 1
+    let residual: u64 = (1 << 60) - first * rounded
+    let second: u64 = (first << 13) + ((first * residual) >> 47)
+    let error_word: u64 = ((second >> 1) * odd) -% (second *% ((d >> 1) + odd))
+    let guess: u64 = (second << 31) +% (widening_mul(second, error_word).high >> 1)
+    let p: Product = widening_mul(guess, d)
+    return guess -% p.high -% d -% u64((p.low +% d) < d)
+}
+
+fn pair(hi: u64, lo: u64) u128 {
+    return (u128(hi) << 64) | u128(lo)
+}
+
+fn step_one(hi: u64, lo: u64, d: u64, v: u64, rest: mut u64) u64 {
+    let p: Product = widening_mul(v, hi)
+    let low: u64 = p.low +% lo
+    var q: u64 = p.high +% hi +% u64(low < lo) +% 1
+    var r: u64 = lo -% (q *% d)
+    if r > low {
+        q = q -% 1
+        r = r +% d
+    }
+    if r >= d {
+        q += 1
+        r -= d
+    }
+    rest.* = r
+    return q
+}
+
+fn halves(hi: u128, lo: u128) u256 {
+    return (u256(hi) << 128) | u256(lo)
+}
+
+// Schoolbook in two halves, here in base B and in full_product in base B^2. Add the cross products
+// separately. In either radix R the largest intermediate is (R-1)^2 + 2*(R-1), so two digits
+// suffice.
+fn double_product(a: u128, b: u128) u256 {
+    let x: u128 = u128(u64.wrap(a))
+    let y: u128 = u128(u64.wrap(b))
+    let hi: u128 = a >> 64
+    let top: u128 = b >> 64
+    let low: u128 = x *% y
+    let first: u128 = hi *% y +% (low >> 64)
+    let second: u128 = x *% top +% u128(u64.wrap(first))
+    let high: u128 = hi *% top +% (first >> 64) +% (second >> 64)
+    return halves(high, pair(u64.wrap(second), u64.wrap(low)))
+}
+
+fn full_product(a: u256, b: u256, upper: mut u256) u256 {
+    let x: u128 = u128.wrap(a)
+    let y: u128 = u128.wrap(b)
+    let hi: u128 = u128.wrap(a >> 128)
+    let top: u128 = u128.wrap(b >> 128)
+    let low: u256 = double_product(x, y)
+    let first: u256 = double_product(hi, y) +% (low >> 128)
+    let second: u256 = double_product(x, top) +% u256(u128.wrap(first))
+    upper.* = double_product(hi, top) +% (first >> 128) +% (second >> 128)
+    return halves(u128.wrap(second), u128.wrap(low))
+}
+
+// Knuth’s Algorithm D with four normalized words. Subtract all three lower products at once instead
+// of testing the second word first. A negative residue needs at most two add-backs. In the
+// saturated case the high subtraction leaves mid + top; a carry there covers even the largest lower
+// product. After an add-back the residue is still negative exactly when the addition did not wrap
+// (result >= d).
+fn long_digit(rest: mut u256, lo: u64, d: u256) u64 {
+    let prefix: u256 = rest
+    let hi: u64 = u64.wrap(prefix >> 192)
+    let mid: u64 = u64.wrap(prefix >> 128)
+    let top: u64 = u64.wrap(d >> 192)
+    let digit: Division = divide_pair(hi, mid, top)
+    var q: u64 = digit.quotient
+    var r: u64 = digit.rest
+    var carried: bool = false
+    if hi == top {
+        r = r +% top
+        carried = r < top
+    }
+    let a: u128 = u128(q) *% u128(u64.wrap(d))
+    let b: u128 = u128(q) *% u128(u64.wrap(d >> 64))
+    let c: u128 = u128(q) *% u128(u64.wrap(d >> 128))
+    let tail: u256 = halves(c, a) +% (u256(b) << 64)
+    let head: u256 = (u256(r) << 192) | (u256(u128.wrap(prefix)) << 64) | u256(lo)
+    var difference: u256 = head -% tail
+    if !carried && head < tail {
+        q = q -% 1
+        difference = difference +% d
+        if difference >= d {
+            q = q -% 1
+            difference = difference +% d
+        }
+    }
+    rest.* = difference
+    return q
+}
+
+// Shift a four-word window left by less than a word, bringing in bits from below.
+fn normalized(x: u256, below: u64, shift: u64) u256 {
+    let a: u64 = u64.wrap(x >> 192)
+    let b: u64 = u64.wrap(x >> 128)
+    let c: u64 = u64.wrap(x >> 64)
+    let e: u64 = u64.wrap(x)
+    return halves(
+        pair(cross(a, b, shift), cross(b, c, shift)),
+        pair(cross(c, e, shift), cross(e, below, shift)),
+    )
+}
+
+// extra < divisor, so normalization never needs a ninth word. Three-word divisors take the same
+// path with a zero low word. With no extra half at most two digits fit.
+fn by_long(extra: u256, x: u256, divisor: u256, remainder: bool) u256 {
+    var d: u256 = divisor
+    var low: u256 = x
+    var r: u256 = extra
+    var padding: u64 = 0
+    if (divisor >> 192) == 0 {
+        padding = 64
+        d = divisor << 64
+        low = x << 64
+        r = (extra << 64) | (x >> 192)
+    }
+    let shift: u64 = u64(leading_zeros(u64.wrap(d >> 192)))
+    if shift != 0 {
+        d = normalized(d, 0, shift)
+        r = normalized(r, u64.wrap(low >> 192), shift)
+        low = normalized(low, 0, shift)
+    }
+    var first: u64 = 0
+    var second: u64 = 0
+    if extra != 0 {
+        first = long_digit(mut r, u64.wrap(low >> 192), d)
+        second = long_digit(mut r, u64.wrap(low >> 128), d)
+    } else {
+        r = (r << 128) | (low >> 128)
+    }
+    var third: u64 = 0
+    if extra != 0 || padding != 0 {
+        third = long_digit(mut r, u64.wrap(low >> 64), d)
+    } else {
+        r = (r << 64) | u256(u64.wrap(low >> 64))
+    }
+    let last: u64 = long_digit(mut r, u64.wrap(low), d)
+    if remainder {
+        return r >> u256(shift + padding)
+    }
+    return halves(pair(first, second), pair(third, last))
+}
+
+// Let x = a*R + s, y = b*R + t, where s and t are below R. Then q = a/b
+// is an upper bound. If a - q*b >= q, even q copies of t fit in the residue:
+// q*t <= q*R <= (a - q*b)*R + s. No lower word can change the quotient.
+fn leading_quotient(a: u64, b: u64) ?u64 {
+    let q: u64 = a / b
+    if a -% (q *% b) >= q {
+        return q
+    }
+    return null
+}
+
+struct Division {
+    quotient: u64,
+    rest: u64,
+}
+
+// A total operation. On overflow (including zero divisor), saturate and preserve the low word. The
+// native double-word divide uses exactly this convention. Otherwise normalize for step_one.
+fn divide_pair(hi: u64, lo: u64, d: u64) Division {
+    if hi >= d {
+        return Division{ quotient: u64.MAX, rest: lo }
+    }
+    let shift: u64 = u64(leading_zeros(d))
+    let top: u64 = d << shift
+    var r: u64 = 0
+    let q: u64 = step_one(cross(hi, lo, shift), lo << shift, top, reciprocal(top), mut r)
+    return Division{ quotient: q, rest: r >> shift }
+}
+
+fn cross(hi: u64, lo: u64, shift: u64) u64 {
+    return (hi << shift) | ((lo >> 1) >> (63 - shift))
+}
+
+// The trial quotient in Knuth’s Algorithm D, with a normalized two-word divisor and a partial
+// remainder less than d. The leading-word estimate is at most two too high. For a saturated
+// estimate hi == top; then subtracting (B-1)*top leaves mid + top. A carry makes the estimate
+// exact.
+fn trial(prefix: u128, lo: u64, d: u128, rest: mut u128) u64 {
+    let hi: u64 = u64.wrap(prefix >> 64)
+    let mid: u64 = u64.wrap(prefix)
+    let top: u64 = u64.wrap(d >> 64)
+    let digit: Division = divide_pair(hi, mid, top)
+    var q: u64 = digit.quotient
+    var r: u64 = digit.rest
+    var carried: bool = false
+    if hi == top {
+        r = r +% top
+        carried = r < top
+    }
+    let tail: u128 = u128(q) * u128(u64.wrap(d))
+    let head: u128 = pair(r, lo)
+    var difference: u128 = head -% tail
+    if !carried && head < tail {
+        q = q -% 1
+        difference = difference +% d
+        if difference >= d {
+            q = q -% 1
+            difference = difference +% d
+        }
+    }
+    rest.* = difference
+    return q
+}
+
+// Divide extra:x by a two-word d. extra < d is exactly the condition that the quotient fits.
+// Normalize directly into the next digit, without an array or a shift by a full word.
+fn by_pair(extra: u128, x: u256, d: u128, remainder: bool) u256 {
+    let shift: u64 = u64(leading_zeros(u64.wrap(d >> 64)))
+    let divisor: u128 = d << u128(shift)
+    let a: u64 = u64.wrap(x >> 192)
+    let b: u64 = u64.wrap(x >> 128)
+    let c: u64 = u64.wrap(x >> 64)
+    let e: u64 = u64.wrap(x)
+    var r: u128 = pair(
+        cross(u64.wrap(extra >> 64), u64.wrap(extra), shift),
+        cross(u64.wrap(extra), a, shift),
+    )
+    var first: u64 = 0
+    var second: u64 = 0
+    if extra != 0 {
+        let start: u128 = r
+        first = trial(start, cross(a, b, shift), divisor, mut r)
+    } else {
+        r = pair(u64.wrap(r), cross(a, b, shift))
+    }
+    if a != 0 || extra != 0 {
+        let start: u128 = r
+        second = trial(start, cross(b, c, shift), divisor, mut r)
+    } else {
+        r = pair(u64.wrap(r), cross(b, c, shift))
+    }
+    let middle: u128 = r
+    let third: u64 = trial(middle, cross(c, e, shift), divisor, mut r)
+    let end: u128 = r
+    let last: u64 = trial(end, e << shift, divisor, mut r)
+    if remainder {
+        return u256(r >> u128(shift))
+    }
+    return (u256(pair(first, second)) << 128) | u256(pair(third, last))
+}
+
+fn by_word(extra: u64, x: u256, d: u64, remainder: bool) u256 {
+    if d == 0 {
+        panic("division by zero")
+    }
+    let first: Division = divide_pair(extra, u64.wrap(x >> 192), d)
+    let second: Division = divide_pair(first.rest, u64.wrap(x >> 128), d)
+    let third: Division = divide_pair(second.rest, u64.wrap(x >> 64), d)
+    let last: Division = divide_pair(third.rest, u64.wrap(x), d)
+    if remainder {
+        return u256(last.rest)
+    }
+    return (
+        (u256(pair(first.quotient, second.quotient)) << 128)
+        | u256(pair(third.quotient, last.quotient))
+    )
+}
+
+fn short_division(a: u128, d: u64, remainder: bool) u128 {
+    if d == 0 {
+        panic("division by zero")
+    }
+    let hi: u64 = u64.wrap(a >> 64)
+    var first: u64 = 0
+    var r: u64 = hi
+    if hi >= d {
+        first = hi / d
+        r = hi -% (first *% d)
+    }
+    let last: Division = divide_pair(r, u64.wrap(a), d)
+    if remainder {
+        return u128(last.rest)
+    }
+    return pair(first, last.quotient)
+}
+
+fn wide_quotient128(a: u128, b: u128) u128 {
+    let divisor: u64 = u64.wrap(b >> 64)
+    if divisor == 0 {
+        return short_division(a, u64.wrap(b), false)
+    }
+    let short: ?u64 = leading_quotient(u64.wrap(a >> 64), divisor)
+    if short != null {
+        return u128(short)
+    }
+    return u128(by_pair(0, u256(a), b, false))
+}
+
+fn wide_quotient256(a: u256, b: u256) u256 {
+    let divisor: u64 = u64.wrap(b >> 192)
+    if divisor != 0 {
+        let short: ?u64 = leading_quotient(u64.wrap(a >> 192), divisor)
+        if short != null {
+            return u256(short)
+        }
+    } else if (b >> 128) == 0 {
+        if (b >> 64) == 0 {
+            let d: u64 = u64.wrap(b)
+            if d == 0 {
+                panic("division by zero")
+            }
+            if (a >> 64) == 0 {
+                return u256(u64.wrap(a) / d)
+            }
+            return by_word(0, a, d, false)
+        }
+        return by_pair(0, a, u128.wrap(b), false)
+    }
+    return by_long(0, a, b, false)
+}
+
+fn wide_remainder128(a: u128, b: u128) u128 {
+    if (b >> 64) == 0 {
+        return short_division(a, u64.wrap(b), true)
+    }
+    return u128(by_pair(0, u256(a), b, true))
+}
+
+fn wide_remainder256(a: u256, b: u256) u256 {
+    if (b >> 128) == 0 {
+        if (b >> 64) == 0 {
+            return by_word(0, a, u64.wrap(b), true)
+        }
+        return by_pair(0, a, u128.wrap(b), true)
+    }
+    return by_long(0, a, b, true)
+}
+
+// Divide the exact product of `a` and `b` by `d`, rounding toward zero. Panics if `d` is zero or
+// the quotient is outside `T`'s range.
+pub fn mul_div<T: std::Integer>(a: T, b: T, d: T) T {
+    return product_part(a, b, d, false)
+}
+
+// The remainder of the exact product of `a` and `b` divided by `m`, with the sign of the product.
+// Panics if `m` is zero. The quotient need not fit in `T`.
+pub fn mul_mod<T: std::Integer>(a: T, b: T, m: T) T {
+    return product_part(a, b, m, true)
+}
+
+fn magnitude<T: std::Integer>(x: T) u256 {
+    if x < 0 {
+        return magnitude256(i256.wrap(x))
+    }
+    return u256.wrap(x)
+}
+
+fn product_part<T: std::Integer>(a: T, b: T, d: T, remainder: bool) T {
+    if d == 0 {
+        panic("division by zero")
+    }
+    let result: u256 = divide_product(magnitude(a), magnitude(b), magnitude(d), remainder)
+    if ((a < 0) != (b < 0)) != (!remainder && d < 0) {
+        let negative: ?i256 = signed256(result, true)
+        if negative == null {
+            panic("integer overflow")
+        }
+        return T(negative)
+    }
+    return T(result)
+}
+
+fn divide_product(a: u256, b: u256, divisor: u256, remainder: bool) u256 {
+    var extra: u256 = 0
+    let low: u256 = full_product(a, b, mut extra)
+    // Each division starts with a partial remainder strictly below the divisor. Reducing the high
+    // half discards only quotient bits, which must be zero when returning a quotient.
+    if extra >= divisor {
+        if !remainder {
+            panic("integer overflow")
+        }
+        extra %= divisor
+    }
+    if (divisor >> 128) == 0 {
+        if (divisor >> 64) == 0 {
+            return by_word(u64.wrap(extra), low, u64.wrap(divisor), remainder)
+        }
+        return by_pair(u128.wrap(extra), low, u128.wrap(divisor), remainder)
+    }
+    return by_long(extra, low, divisor, remainder)
+}

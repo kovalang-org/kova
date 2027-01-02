@@ -417,7 +417,7 @@ fn (s: mut Simplify)->pure(
     }
     let ty: Lane = g.lane(result)
     if s.parts.fold {
-        var f: ?Fold = s.fold(g, ix, op, ty)
+        var f: ?Fold = s.fold(g, ix, op, ty, i)
         if f == null && ty.unsigned() {
             match op {
                 Op.Convert => {
@@ -809,7 +809,7 @@ fn (c: FitsClaim).bears(g: Graph, _: Payloads, ix: Index, _: WordIdentity, t: Te
 // The result of `op` at its operands where it is total there; never a division by zero, a signed
 // `MIN / -1`, a shift by the width or more, or a conversion out of range: their checks fail at run
 // time.
-fn (s: Simplify).fold(g: Graph, ix: Index, op: Op, ty: Lane) ?Fold {
+fn (s: Simplify).fold(g: Graph, ix: Index, op: Op, ty: Lane, i: usize) ?Fold {
     match op {
         Op.Arithmetic => {
             let a: ValueId = s.value(op.pair[0])
@@ -861,6 +861,13 @@ fn (s: Simplify).fold(g: Graph, ix: Index, op: Op, ty: Lane) ?Fold {
             // checked operation keeps the order of its check, which selection makes one instruction
             // with it.
             let same: ?Fold = identity(ty, op.kind, op.pair, l, r)
+            if (
+                op.kind == Arithmetic.MulHigh
+                && same == null
+                && s.product_limit(g, ix, op.pair, 4).high == 0
+            ) {
+                return konst(ty, 0)
+            }
             if same == null && l != null && op.checked_at == null && commutes(op.kind) {
                 return Fold.Rewrite{
                     op: Op.Arithmetic{
@@ -904,6 +911,11 @@ fn (s: Simplify).fold(g: Graph, ix: Index, op: Op, ty: Lane) ?Fold {
             let left: ?Op = s.def_op(g, ix, op.pair[0])
             let x: ?u64 = constant_bits(left)
             if x == null {
+                if (
+                    op.kind == Comparison.Lt && !signed_lane(t) && s.literal(g, ix, op.pair[1]) == 0
+                ) {
+                    return boolean(false)
+                }
                 // A bool packed into an integer lane is exactly zero or one. Unpacking it with a
                 // nonzero test recovers the bool, even through several such round trips.
                 match left {
@@ -974,6 +986,26 @@ fn (s: Simplify).fold(g: Graph, ix: Index, op: Op, ty: Lane) ?Fold {
             }
             return Fold.Rewrite{ op: Op.Iconst{ bits: masked } }
         }
+        Op.Funnel => {
+            let amount: ?u64 = s.literal(g, ix, op.amount)
+            if amount == null {
+                return null
+            }
+            let bits: u64 = amount & 63
+            if bits == 0 {
+                return Fold.Value{ value: s.value(op.pair[0]) }
+            }
+            let a: ?u64 = s.literal(g, ix, op.pair[0])
+            let b: ?u64 = s.literal(g, ix, op.pair[1])
+            if a == null || b == null {
+                return null
+            }
+            if op.right {
+                return konst(ty, (a >> bits) | (b << (64 - bits)))
+            }
+            return konst(ty, (a << bits) | (b >> (64 - bits)))
+        }
+        Op.Carry => return s.fold_carry(g, ix, i, op.pair, op.input, op.sub, op.bit)
         Op.BitCount => {
             let raw: ?u64 = s.literal(g, ix, op.value)
             if raw == null {
@@ -1011,6 +1043,11 @@ fn (s: Simplify).fold(g: Graph, ix: Index, op: Op, ty: Lane) ?Fold {
             }
             let cond: ?u64 = s.literal(g, ix, op.cond)
             if cond == null {
+                // Distinct computations can fold to the same bits, including an overflow word.
+                let yes: ?u64 = s.literal(g, ix, op.yes)
+                if yes != null && yes == s.literal(g, ix, op.no) {
+                    return Fold.Value{ value: op.yes }
+                }
                 return null
             }
             if (cond & 1) != 0 {
@@ -1479,6 +1516,58 @@ fn (s: Simplify).maybe_set(g: Graph, p: Payloads, ix: Index, value: ValueId, ste
     }
 }
 
+// Bound unsigned word expressions locally. Stop at joins and limit depth since a shared
+// subexpression may occur in both operands. A low word that might wrap has no useful bound.
+fn (s: Simplify).word_limit(g: Graph, ix: Index, v: ValueId, depth: u32) u64 {
+    if depth == 0 {
+        return u64.MAX
+    }
+    let op: ?Op = s.def_op(g, ix, s.value(v))
+    match op {
+        Op.Iconst => return op.bits
+        Op.Convert => {
+            let from: Lane = g.lane(op.value)
+            if from.unsigned() {
+                return from.mask()
+            }
+        }
+        Op.Arithmetic => {
+            if op.kind == Arithmetic.Mul || op.kind == Arithmetic.MulHigh {
+                let product: math::Product = s.product_limit(g, ix, op.pair, depth - 1)
+                if op.kind == Arithmetic.MulHigh {
+                    return product.high
+                }
+                if product.high == 0 {
+                    return product.low
+                }
+            }
+        }
+        Op.Carry => {
+            if !op.sub && !op.bit {
+                return s.sum_limit(g, ix, op.pair, op.input != null, depth - 1) ?? u64.MAX
+            }
+        }
+        null, _ => {}
+    }
+    return u64.MAX
+}
+
+fn (s: Simplify).product_limit(g: Graph, ix: Index, pair: [2]ValueId, depth: u32) math::Product {
+    return math::widening_mul(
+        s.word_limit(g, ix, pair[0], depth),
+        s.word_limit(g, ix, pair[1], depth),
+    )
+}
+
+fn (s: Simplify).sum_limit(g: Graph, ix: Index, pair: [2]ValueId, input: bool, depth: u32) ?u64 {
+    let a: u64 = s.word_limit(g, ix, pair[0], depth)
+    let b: u64 = s.word_limit(g, ix, pair[1], depth)
+    if a > u64.MAX - b || (input && a == u64.MAX - b) {
+        return null
+    }
+    return a + b + u64(input)
+}
+
 fn commutes(kind: Arithmetic) bool {
     match kind {
         Arithmetic.Add,
@@ -1521,7 +1610,10 @@ fn identity(ty: Lane, kind: Arithmetic, pair: [2]ValueId, l: ?u64, r: ?u64) ?Fol
             }
             _ => {}
         }
-        if zero && (kind == Arithmetic.BitAnd || kind == Arithmetic.Mul) {
+        if (
+            zero
+            && (kind == Arithmetic.BitAnd || kind == Arithmetic.Mul || kind == Arithmetic.MulHigh)
+        ) {
             return konst(ty, 0)
         }
         if kind == Arithmetic.BitAnd && r == ones {
@@ -1543,7 +1635,10 @@ fn identity(ty: Lane, kind: Arithmetic, pair: [2]ValueId, l: ?u64, r: ?u64) ?Fol
             }
             _ => {}
         }
-        if zero && (kind == Arithmetic.BitAnd || kind == Arithmetic.Mul) {
+        if (
+            zero
+            && (kind == Arithmetic.BitAnd || kind == Arithmetic.Mul || kind == Arithmetic.MulHigh)
+        ) {
             return konst(ty, 0)
         }
         if kind == Arithmetic.BitAnd && l == ones {
@@ -1623,7 +1718,7 @@ fn int_arithmetic(ty: Lane, kind: Arithmetic, l: u64, r: u64) ?Fold {
         Arithmetic.Add => return konst(ty, x +% y)
         Arithmetic.Sub => return konst(ty, x -% y)
         Arithmetic.Mul => return konst(ty, x *% y)
-        Arithmetic.MulHigh => return null
+        Arithmetic.MulHigh => return konst(ty, math::widening_mul(x, y).high)
         Arithmetic.BitAnd => return konst(ty, x & y)
         Arithmetic.BitOr => return konst(ty, x | y)
         Arithmetic.BitXor => return konst(ty, x ^ y)
@@ -1765,4 +1860,113 @@ fn exact_fits(ty: Lane, kind: Arithmetic, l: u64, r: u64) ?bool {
     }
     // Past ±(2^64 - 1) a value lies outside every lane.
     return exact != null && in_lane(ty, exact)
+}
+
+// Subtracting a bit from zero gives a full word mask and passes the same bit on. The low word can
+// get the bit as a widened operand, the others as a borrow.
+fn (s: Simplify).fold_carry(
+    g: Graph,
+    ix: Index,
+    i: usize,
+    pair: [2]ValueId,
+    input: ?ValueId,
+    sub: bool,
+    bit: bool,
+) ?Fold {
+    let a: ?u64 = s.literal(g, ix, pair[0])
+    let b: ?u64 = s.literal(g, ix, pair[1])
+    var incoming: ?u64 = 0
+    if input != null {
+        incoming = s.literal(g, ix, input)
+    }
+    if a != null && b != null && incoming != null {
+        // With an incoming one, equality also borrows. For a sum the same boundary is reached when
+        // b plus the incoming one wraps to zero.
+        if sub {
+            if bit {
+                return boolean(a < b || (a == b && incoming == 1))
+            }
+            return konst(core::WIDE, a -% b -% incoming)
+        }
+        let sum: u64 = a +% b +% incoming
+        if bit {
+            return boolean(sum < a || (sum == a && incoming == 1))
+        }
+        return konst(core::WIDE, sum)
+    }
+    if sub && a == 0 {
+        var flag: ?ValueId = null
+        if input == null {
+            let rhs: ?Op = s.def_op(g, ix, pair[1])
+            let source: ?ValueId
+            match rhs {
+                Op.NumericConvert => source = rhs.value
+                Op.Convert => source = rhs.value
+                null, _ => source = null
+            }
+            if source != null && g.lane(source) == Lane.Bool {
+                flag = s.value(source)
+            }
+        } else if b == 0 {
+            flag = input
+        }
+        if flag != null {
+            if bit {
+                return Fold.Value{ value: flag }
+            }
+            let mask: ?ValueId = s.prior_mask(g, ix, i, flag)
+            if mask != null {
+                return Fold.Value{ value: mask }
+            }
+            if input == null {
+                return Fold.Rewrite{
+                    op: Op.Carry{ pair: [pair[0], pair[0]], input: flag, sub: true, bit: false },
+                }
+            }
+        }
+    }
+    if bit && !sub && s.sum_limit(g, ix, pair, input != null, 4) != null {
+        return boolean(false)
+    }
+    if incoming != 0 {
+        return null
+    }
+    if b == 0 || (!sub && a == 0) {
+        if bit {
+            return boolean(false)
+        }
+        return Fold.Value{ value: s.value(pair[usize(b != 0)]) }
+    }
+    if input != null {
+        return Fold.Rewrite{ op: Op.Carry{ pair: pair, input: null, sub: sub, bit: bit } }
+    }
+    return null
+}
+
+// Only look within this run of word operations in the same block.
+fn (s: Simplify).prior_mask(g: Graph, ix: Index, i: usize, flag: ValueId) ?ValueId {
+    let here: ?Def = ix.definition(result_of(g.inst_rows()[i]))
+    if here == null {
+        return null
+    }
+    var j: usize = i
+    for i - j + 1 < usize(here.order) && i - j < MAX_STEPS {
+        j -= 1
+        let prev: Op = s.op_at(g, j)
+        match prev {
+            Op.Carry => {
+                if (
+                    !prev.bit
+                    && prev.sub
+                    && prev.input == flag
+                    && s.literal(g, ix, prev.pair[0]) == 0
+                    && s.literal(g, ix, prev.pair[1]) == 0
+                ) {
+                    return s.value(result_of(g.inst_rows()[j]))
+                }
+            }
+            _ => break
+        }
+    }
+    return null
 }

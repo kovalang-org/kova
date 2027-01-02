@@ -7,6 +7,19 @@ import kova_compiler::abi
 import kova_compiler::core
 import kova_compiler::link::wasm
 
+// Clang splits a sole __int128 parameter into low and high i64, including through a single-field
+// record. A result instead uses the hidden address.
+fn int128_pair(content: abi::Content) bool {
+    return content == abi::Content.One{ kind: abi::SoleKind.Int, bytes: 16 }
+}
+
+fn result_content(record: abi::Value) abi::Content {
+    if int128_pair(record.content) {
+        return abi::Content.More
+    }
+    return record.content
+}
+
 fn scalar_of(kind: abi::SoleKind, bytes: u8) core::Lane {
     match kind {
         abi::SoleKind.Bool => return core::Lane.Bool
@@ -38,7 +51,14 @@ fn put_content(to: mut List<wasm::ValueType>, record: abi::Value) {
     let content: abi::Content = record.content
     match content {
         abi::Content.Nothing => {}
-        abi::Content.One => to->push(value_type(scalar_of(content.kind, content.bytes)))
+        abi::Content.One => {
+            if int128_pair(content) {
+                to->push(wasm::ValueType.I64)
+                to->push(wasm::ValueType.I64)
+            } else {
+                to->push(value_type(scalar_of(content.kind, content.bytes)))
+            }
+        }
         abi::Content.More => to->push(wasm::ValueType.I32)
     }
 }
@@ -61,7 +81,7 @@ fn (e: mut Emitter)->c_arguments(
     var result: ?ResultStore = null
     let record: ?abi::Value = proto.record_result
     if record != null {
-        let content: abi::Content = record.content
+        let content: abi::Content = result_content(record)
         match content {
             abi::Content.Nothing => {}
             abi::Content.One => {
@@ -82,6 +102,17 @@ fn (e: mut Emitter)->c_arguments(
         match content {
             abi::Content.Nothing => {}
             abi::Content.One => {
+                if int128_pair(content) {
+                    let base: u32 = e.code->local(wasm::ValueType.I32)
+                    e->value(g, p, ix, v)
+                    e.code->set(base)
+                    e.code->get(base)
+                    e.code->load(SIGNED_64, 0)
+                    e.code->get(base)
+                    e.code->load(SIGNED_64, 8)
+                    e.code->give_back(wasm::ValueType.I32, base)
+                    continue
+                }
                 let offset: u32 = e->address(g, p, ix, v, 0)
                 e.code->load(scalar_of(content.kind, content.bytes), offset)
             }
@@ -156,7 +187,7 @@ fn (e: mut Emitter)->inputs(x: core::Prototypes, proto: core::Shape) {
     e.homes_in->clear()
     e.given = proto.record_result
     var next: u32 = 0
-    if e.given != null && e.given.content == abi::Content.More {
+    if e.given != null && result_content(e.given) == abi::Content.More {
         next = 1
     }
     for i in 0..<proto.inputs() {
@@ -168,6 +199,9 @@ fn (e: mut Emitter)->inputs(x: core::Prototypes, proto: core::Shape) {
                 home = e.homes->reserve(record.size, record.alignment)
             }
             e.homes_in->push(HomeIn{ input: u32(i), param: next, home: home, record: record })
+            if int128_pair(record.content) {
+                next += 1
+            }
             if record.content == abi::Content.Nothing {
                 continue
             }
@@ -196,9 +230,17 @@ fn (e: mut Emitter)->store_inputs() {
         let content: abi::Content = row.record.content
         match content {
             abi::Content.One => {
-                e.code->get(e.frame)
-                e.code->get(row.param)
-                e.code->store_scalar(scalar_of(content.kind, content.bytes), row.home)
+                if int128_pair(content) {
+                    for j in 0..<2 {
+                        e.code->get(e.frame)
+                        e.code->get(row.param + u32(j))
+                        e.code->store(SIGNED_64, row.home + u32(j) * 8)
+                    }
+                } else {
+                    e.code->get(e.frame)
+                    e.code->get(row.param)
+                    e.code->store_scalar(scalar_of(content.kind, content.bytes), row.home)
+                }
             }
             _ => {}
         }
@@ -218,7 +260,7 @@ fn (e: mut Emitter)->give_record(
     record: abi::Value,
     v: core::ValueId,
 ) {
-    let content: abi::Content = record.content
+    let content: abi::Content = result_content(record)
     match content {
         abi::Content.Nothing => {}
         abi::Content.One => {

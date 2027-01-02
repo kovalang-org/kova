@@ -1,0 +1,113 @@
+//! A wide literal in a display entry inherits the caller's hex style, even through a witness.
+
+import kova_compiler::checked
+
+fn (w: mut BodyLowering)->append_wide_text(
+    out: ValueId,
+    t: checked::Type,
+    source: ValueId,
+    literal: bool,
+) !LowerFault {
+    if !literal {
+        w->append_wide_decimal(out, t, source)
+        return
+    }
+    let zero: ValueId = w.graph->constant(SIGNED32, 0)
+    let flags: ?ValueId = w->runtime_value(SIGNED32, runtime("text_swap_hex"), [zero])
+    if flags == null {
+        return LowerFault.BadPlan
+    }
+    w->runtime_value(SIGNED32, runtime("text_swap_hex"), [flags])
+    let radix: BlockId = w.graph->block([])
+    let decimal: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    let active: ValueId = w.graph->compare(Comparison.Ne, flags, zero)
+    w.graph->end(Term.Branch{ cond: active, yes: radix, no: decimal })
+    w.graph->begin(radix)
+    w->wide_radix(out, t, source, 16, flags)
+    w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+    w.graph->begin(decimal)
+    w->append_wide_decimal(out, t, source)
+    w.graph->close(done)
+}
+
+// Generate the digits backwards, shifting the whole value so octal digits cross word boundaries.
+fn (w: mut BodyLowering)->wide_radix(
+    out: ValueId,
+    t: checked::Type,
+    source: ValueId,
+    base: u8,
+    flags: ValueId,
+) {
+    let n: u32 = t.wide_words()
+    let shift: u32
+    let prefix: String
+    if base == 16 {
+        shift = 4
+        prefix = "0x"
+    } else if base == 8 {
+        shift = 3
+        prefix = "0o"
+    } else {
+        shift = 1
+        prefix = "0b"
+    }
+    let zero: ValueId = w.graph->constant(SIGNED32, 0)
+    let alt: ValueId = w->arithmetic(
+        SIGNED32,
+        Arithmetic.BitAnd,
+        [flags, w.graph->constant(SIGNED32, 2)],
+    )
+    let join: BlockId = w.graph->when(w.graph->compare(Comparison.Ne, alt, zero))
+    w->append_text(out, prefix)
+    w.graph->close(join)
+    let upper: ValueId = w->arithmetic(
+        SIGNED32,
+        Arithmetic.BitAnd,
+        [flags, w.graph->constant(SIGNED32, 1)],
+    )
+    let offset: ValueId = w.graph->emit(w.graph.word(), Op.Convert{ value: upper })
+    let digits: Run<u8> = w.payloads->add_data("0123456789abcdef0123456789ABCDEF")
+    let table: ValueId = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: digits })
+    let alphabet: ValueId = w->offset_item(table, offset, 16)
+    let size: u32 = (64 * n + shift - 1) / shift
+    let buffer: ValueId = w.graph->storage(size, 1)
+    let tmp: ValueId = w.graph->storage(n * 8, 8)
+    w.graph->copy_at(tmp, 0, source, 0, n * 8)
+    let limit: ValueId = w.graph->integer(u64(size))
+    let head: BlockId = w.graph->block([w.graph.word()])
+    w->jump_with(head, limit)
+    w.graph->begin(head)
+    let end = ValueId{ index: w.graph.basic(head).params.start }
+    let at: ValueId = w->arithmetic(w.graph.word(), Arithmetic.Sub, [end, w.graph->integer(1)])
+    let low: ValueId = w.graph->read_at(WIDE, tmp, 0)
+    let mask: ValueId = w.graph->constant(WIDE, u64(base - 1))
+    let digit: ValueId = w->arithmetic(WIDE, Arithmetic.BitAnd, [low, mask])
+    let index: ValueId = w.graph->emit(w.graph.word(), Op.Convert{ value: digit })
+    let src: ValueId = w->offset_item(alphabet, index, 1)
+    let dest: ValueId = w->offset_item(buffer, at, 1)
+    w.graph->write_at(dest, 0, w.graph->read_at(STATUS, src, 0))
+    let empty: ValueId = w.graph->constant(WIDE, 0)
+    let amount: ValueId = w.graph->constant(WIDE, u64(shift))
+    var remaining: ValueId = empty
+    var word: ValueId = low
+    for i in 0..<n {
+        var next: ValueId = empty
+        if i + 1 < n {
+            next = w.graph->read_at(WIDE, tmp, (i + 1) * 8)
+        }
+        let part: ValueId = w.graph->emit(
+            WIDE,
+            Op.Funnel{ pair: [word, next], amount: amount, right: true },
+        )
+        w.graph->write_at(tmp, i * 8, part)
+        remaining = w->arithmetic(WIDE, Arithmetic.BitOr, [remaining, part])
+        word = next
+    }
+    let done: BlockId = w.graph->when(w.graph->compare(Comparison.Ne, remaining, empty))
+    w->jump_with(head, at)
+    w.graph->begin(done)
+    let start: ValueId = w->offset_item(buffer, at, 1)
+    let count: ValueId = w->arithmetic(w.graph.word(), Arithmetic.Sub, [limit, at])
+    w->runtime_value(null, runtime("text_put"), [out, start, count])
+}

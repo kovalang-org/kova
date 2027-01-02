@@ -154,6 +154,11 @@ fn (p: mut Plan)->table_signature(
         let lane: ?Lane = table_c_lane(ty)
         match ty {
             c_table::Ctype.Record => {}
+            c_table::Ctype.Int => {
+                if lane == null && ty.value.bits != 128 {
+                    return null
+                }
+            }
             _ => {
                 if lane == null {
                     return null
@@ -168,6 +173,12 @@ fn (p: mut Plan)->table_signature(
     match result {
         c_table::Ctype.Void => {}
         c_table::Ctype.Record => record = true
+        c_table::Ctype.Int => {
+            record = result.value.bits == 128
+            if !record && out == null {
+                return null
+            }
+        }
         _ => {
             if out == null {
                 return null
@@ -191,6 +202,11 @@ fn (p: mut Plan)->c_signature_shape(m: checked::Module, sig: checked::FnType) ?F
         let lane: ?Lane = checked_c_lane(param)
         match param {
             checked::ForeignType.Record => {}
+            checked::ForeignType.Int => {
+                if lane == null && param.int.bits != 128 {
+                    return null
+                }
+            }
             _ => {
                 if lane == null {
                     return null
@@ -204,6 +220,12 @@ fn (p: mut Plan)->c_signature_shape(m: checked::Module, sig: checked::FnType) ?F
     match sig.result {
         checked::ForeignType.Void => {}
         checked::ForeignType.Record => record = true
+        checked::ForeignType.Int => {
+            record = sig.result.int.bits == 128
+            if !record && out == null {
+                return null
+            }
+        }
         _ => {
             if out == null {
                 return null
@@ -1632,6 +1654,13 @@ fn (p: Plan).walk_leaves(
         sig.leaves[usize(scalar.leaves.start)].offset = u32(offset)
         return true
     }
+    // One object: neither half may consume the last free register on its own.
+    if t.is_wide_int() {
+        for i in 0..<t.wide_words() {
+            add_leaf(mut sig, offset + u64(i) * 8, 8, abi::LeafKind.Unsigned)
+        }
+        return true
+    }
     let ty = checked::ValueType{ source: t, .. }
     if try p.c_pointer(m, ty) != null || try p.entry_lane(m, ty) == Lane.Ptr {
         add_leaf(mut sig, offset, p.word_bytes(), abi::LeafKind.Unsigned)
@@ -1742,6 +1771,9 @@ fn (p: Plan).walk_leaves(
 
 // What a value that `walk_leaves` admits holds, as `ForeignHeader.record_content` says it of C's.
 fn (p: Plan).content_of(m: checked::Module, t: checked::Type) abi::Content!PlanFault {
+    if t == checked::TYPE_U128 || t == checked::TYPE_I128 {
+        return abi::Content.One{ kind: abi::SoleKind.Int, bytes: 16 }
+    }
     let ty = checked::ValueType{ source: t, .. }
     var lane: ?Lane = scalar_lane(t, p.width)
     if lane == null && (try p.c_pointer(m, ty) != null || try p.entry_lane(m, ty) == Lane.Ptr) {
@@ -1827,6 +1859,7 @@ fn (p: Plan).leaves_of(
         size: u32(extent.size),
         alignment: u32(extent.align),
         record: true,
+        int128: source == checked::TYPE_U128 || source == checked::TYPE_I128,
         unaligned_record: unaligned,
         natural_alignment: natural,
         content: try p.content_of(m, source),

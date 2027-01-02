@@ -1,0 +1,230 @@
+//! Integer constant steps that need more than the scalar evaluator's two words. Operands and
+//! results use the checked literal representation: four extended two's complement words.
+
+import std::math
+import kova_compiler::ast
+import kova_compiler::checked
+
+fn wide_limit(t: checked::Type, minimum: bool) [4]u64 {
+    var low: [4]u64 = [4]u64.filled(0)
+    if t.is_signed_number() {
+        low[usize(t.wide_words()) - 1] = 1 << 63
+    }
+    if minimum {
+        return wide_extended(low, t)
+    }
+    return wide_inverted(low, t)
+}
+
+fn wide_negative(x: [4]u64, t: checked::Type) bool {
+    return t.is_signed_number() && (x[3] >> 63) != 0
+}
+
+fn wide_less(x: [4]u64, y: [4]u64, t: checked::Type) bool {
+    let negative: bool = wide_negative(x, t)
+    if negative != wide_negative(y, t) {
+        return negative
+    }
+    for i in (0..<4).reversed() {
+        if x[i] != y[i] {
+            return x[i] < y[i]
+        }
+    }
+    return false
+}
+
+fn wide_negated(x: [4]u64) [4]u64 {
+    return wide_sum([4]u64.filled(0), x, true)
+}
+
+fn wide_magnitude(x: [4]u64, t: checked::Type) [4]u64 {
+    if wide_negative(x, t) {
+        return wide_negated(x)
+    }
+    return x
+}
+
+fn wide_literal_bits(t: checked::Type, x: [4]u64, negative: bool) ?[4]u64 {
+    let limit: [4]u64 = wide_magnitude(wide_limit(t, negative), t)
+    if wide_less(limit, x, checked::TYPE_U256) {
+        return null
+    }
+    if negative {
+        return wide_negated(x)
+    }
+    return x
+}
+
+fn sign_extended(bits: checked::Int128) [4]u64 {
+    let fill: u64 = 0 -% (bits.high >> 63)
+    return [bits.low, bits.high, fill, fill]
+}
+
+fn wide_extended(x: [4]u64, t: checked::Type) [4]u64 {
+    if t == checked::TYPE_I128 {
+        return sign_extended(checked::Int128{ low: x[0], high: x[1] })
+    }
+    if t == checked::TYPE_U128 {
+        return [x[0], x[1], 0, 0]
+    }
+    return x
+}
+
+fn wide_sum(x: [4]u64, y: [4]u64, subtract: bool) [4]u64 {
+    var carry = u64(subtract)
+    let mask: u64 = 0 -% carry
+    var result: [4]u64 = [4]u64.filled(0)
+    for i in 0..<4 {
+        let sum: u64 = x[i] +% (y[i] ^ mask)
+        result[i] = sum +% carry
+        carry = u64(sum < x[i] || result[i] < sum)
+    }
+    return result
+}
+
+// The product, the previous digit and the carry together are at most 2^128 - 1.
+fn wide_times(x: [4]u64, y: [4]u64, t: checked::Type, wrap: bool) ?[4]u64 {
+    let a: [4]u64 = wide_magnitude(x, t)
+    let b: [4]u64 = wide_magnitude(y, t)
+    var digits: [8]u64 = [8]u64.filled(0)
+    for i in 0..<4 {
+        var carry: u64 = 0
+        for j in 0..<4 {
+            let p: math::Product = math::widening_mul(a[i], b[j])
+            let sum: u64 = p.low +% carry
+            let digit: u64 = digits[i + j] +% sum
+            carry = p.high + u64(sum < p.low) + u64(digit < sum)
+            digits[i + j] = digit
+        }
+        digits[i + 4] = carry
+    }
+    let low: [4]u64 = [digits[0], digits[1], digits[2], digits[3]]
+    let negative: bool = wide_negative(x, t) != wide_negative(y, t)
+    if wrap {
+        if negative {
+            return wide_extended(wide_negated(low), t)
+        }
+        return wide_extended(low, t)
+    }
+    for part in digits[4..] {
+        if part != 0 {
+            return null
+        }
+    }
+    return wide_literal_bits(t, low, negative)
+}
+
+fn shift_in(words: mut [4]u64, bit: u64) {
+    var carry: u64 = bit
+    for i in 0..<4 {
+        let next: u64 = words[i] >> 63
+        words[i] = (words[i] << 1) | carry
+        carry = next
+    }
+}
+
+// Each remainder before subtraction is bounded by the dividend prefix read so far.
+fn wide_divided(x: [4]u64, y: [4]u64, t: checked::Type, remainder: bool) ?[4]u64 {
+    let a: [4]u64 = wide_magnitude(x, t)
+    let b: [4]u64 = wide_magnitude(y, t)
+    var q: [4]u64 = [4]u64.filled(0)
+    var r: [4]u64 = [4]u64.filled(0)
+    if b == r {
+        return null
+    }
+    for i in (0..<usize(t.wide_words())).reversed() {
+        for j in (0..<64).reversed() {
+            shift_in(mut r, (a[i] >> u64(j)) & 1)
+            if !wide_less(r, b, checked::TYPE_U256) {
+                r = wide_sum(r, b, true)
+                q[i] |= u64(1) << u64(j)
+            }
+        }
+    }
+    if remainder {
+        return wide_literal_bits(t, r, wide_negative(x, t))
+    }
+    return wide_literal_bits(t, q, wide_negative(x, t) != wide_negative(y, t))
+}
+
+fn wide_step(t: checked::Type, op: ast::BinOp, x: [4]u64, y: [4]u64) ?[4]u64 {
+    var z: [4]u64 = [4]u64.filled(0)
+    match op {
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.AddWrap, ast::BinOp.SubWrap => {
+            let sub: bool = op == ast::BinOp.Sub || op == ast::BinOp.SubWrap
+            z = wide_extended(wide_sum(x, y, sub), t)
+            if op == ast::BinOp.Add || op == ast::BinOp.Sub {
+                if t.is_signed_number() {
+                    let sign: bool = wide_negative(x, t)
+                    if (sign != wide_negative(y, t)) == sub && sign != wide_negative(z, t) {
+                        return null
+                    }
+                } else if (sub && wide_less(x, y, t)) || (!sub && wide_less(z, x, t)) {
+                    return null
+                }
+            }
+        }
+        ast::BinOp.Mul, ast::BinOp.MulWrap => return wide_times(x, y, t, op == ast::BinOp.MulWrap)
+        ast::BinOp.Div, ast::BinOp.Rem => return wide_divided(x, y, t, op == ast::BinOp.Rem)
+        ast::BinOp.Shl, ast::BinOp.Shr => {
+            if !valid_wide_shift(t, y) {
+                return null
+            }
+            z = x
+            for _ in 0..<usize(y[0]) {
+                if op == ast::BinOp.Shl {
+                    shift_in(mut z, 0)
+                } else {
+                    var carry: u64 = u64(wide_negative(x, t))
+                    for i in (0..<4).reversed() {
+                        let next: u64 = z[i] & 1
+                        z[i] = (z[i] >> 1) | (carry << 63)
+                        carry = next
+                    }
+                }
+            }
+            return wide_extended(z, t)
+        }
+        ast::BinOp.BitAnd, ast::BinOp.BitOr, ast::BinOp.BitXor => {
+            for i in 0..<4 {
+                if op == ast::BinOp.BitAnd {
+                    z[i] = x[i] & y[i]
+                } else if op == ast::BinOp.BitOr {
+                    z[i] = x[i] | y[i]
+                } else {
+                    z[i] = x[i] ^ y[i]
+                }
+            }
+        }
+        _ => panic("expected integer arithmetic")
+    }
+    return z
+}
+
+fn wide_inverted(x: [4]u64, t: checked::Type) [4]u64 {
+    return wide_extended([~x[0], ~x[1], ~x[2], ~x[3]], t)
+}
+
+fn wide_compare(t: checked::Type, op: ast::BinOp, x: [4]u64, y: [4]u64) bool {
+    match op {
+        ast::BinOp.Eq => return x == y
+        ast::BinOp.Ne => return x != y
+        ast::BinOp.Lt => return wide_less(x, y, t)
+        ast::BinOp.Le => return !wide_less(y, x, t)
+        ast::BinOp.Gt => return wide_less(y, x, t)
+        ast::BinOp.Ge => return !wide_less(x, y, t)
+        _ => panic("expected an integer comparison")
+    }
+}
+
+fn wide_fault(t: checked::Type, op: ast::BinOp) String {
+    let name: String = checked::BUILTIN_NAMES[usize(t.word())]
+    if op == ast::BinOp.Shl || op == ast::BinOp.Shr {
+        return "a `${name}` is shifted by 0 to ${t.wide_words() * 64 - 1}"
+    }
+    return "the result of `${op.symbol()}` doesn't fit in `${name}`"
+}
+
+fn valid_wide_shift(t: checked::Type, y: [4]u64) bool {
+    return y[1] == 0 && y[2] == 0 && y[3] == 0 && y[0] < u64(t.wide_words()) * 64
+}

@@ -298,6 +298,9 @@ test "integer folds wrap at the type's width and leave what a check refuses" {
     testing::expect(literal_bits(int_arithmetic(byte, Arithmetic.Rotl, 0x81, 9)) == 3)
     testing::expect(literal_bits(int_arithmetic(byte, Arithmetic.Rotr, 0x81, 8)) == 0x81)
     testing::expect(literal_bits(int_arithmetic(WORD, Arithmetic.Rotr, 1, 1)) == (u64(1) << 63))
+    testing::expect(
+        literal_bits(int_arithmetic(WORD, Arithmetic.MulHigh, u64.MAX, u64.MAX)) == u64.MAX - 1,
+    )
     testing::expect(literal_bits(int_arithmetic(small, Arithmetic.Rotl, low, 1)) == 1)
     testing::expect(literal_bits(int_arithmetic(small, Arithmetic.Rotr, 1, minus_seven)) == low)
     let one: u64 = f64.to_bits(1.0)
@@ -2397,5 +2400,48 @@ test "a repeated check's result on another arm than the first one's is computed 
         let out: Simplified = try b->simplified()
         testing::expect(out.b.checks() == 1)
         testing::expect(out.b.maths(Arithmetic.Add) == 2)
+    }
+}
+
+test "a select between separately computed literals needs only their bits to agree" {
+    for n in [u64(0), u64(1)] {
+        var b = PassGraph.of([Lane.Bool, WORD], WORD)
+        let yes: ValueId = b->word(n)
+        let no: ValueId = b->math(Arithmetic.Mul, SECOND, b->word(0))
+        b->ret(b.g->emit(WORD, Op.Select{ cond: FIRST, yes: yes, no: no }))
+        let out: Simplified = try b->simplified()
+        let result: ?u64 = out.b.constant(out.b.returned(core::ENTRY))
+        testing::expect((result == 0) == (n == 0))
+        testing::expect((result == null) == (n != 0))
+    }
+}
+
+test "constant carry projections include the incoming bit at equality" {
+    for sub in [false, true] {
+        for bit in [false, true] {
+            for rhs in [u64(0), u64(1), u64.MAX - 1, u64.MAX] {
+                let lane: Lane
+                if bit {
+                    lane = Lane.Bool
+                } else {
+                    lane = core::WIDE
+                }
+                var b = PassGraph.of([], lane)
+                let x: ValueId = b->word(0)
+                let y: ValueId = b->word(rhs)
+                let one: ValueId = b->literal(Lane.Bool, 1)
+                let op = Op.Carry{ pair: [x, y], input: one, sub: sub, bit: bit }
+                b->ret(b.g->emit(lane, op))
+                let out: Simplified = try b->simplified()
+                let result: ?u64 = out.b.constant(out.b.returned(core::ENTRY))
+                if bit {
+                    testing::expect(result == u64(sub || rhs == u64.MAX))
+                } else if sub {
+                    testing::expect(result == ~rhs)
+                } else {
+                    testing::expect(result == rhs +% 1)
+                }
+            }
+        }
     }
 }

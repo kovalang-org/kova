@@ -1,0 +1,113 @@
+import std::json
+import std::serde
+import std::testing
+
+test "both integer and text read exactly, even past 64 bits" {
+    check(try json::serialize(u128(0)) == "\"0\"")
+    check(try json::serialize_indented(i256(-1), 2) == "\"-1\"")
+    check(try json::deserialize<u128>("\"-00\"") == 0)
+    check(try json::deserialize<i256>("\"-007\"") == -7)
+    check(try json::deserialize<u256>("-0") == 0)
+    check(try json::deserialize<u256>("\"007\"") == 7)
+    check(try json::deserialize<i128>("\"\\u002d0\\u0037\"") == -7)
+    check(try json::deserialize<u128>("${u128.MAX}") == u128.MAX)
+    check(try json::deserialize<u256>("${u256.MAX}") == u256.MAX)
+    check(try json::deserialize<u256>(try json::serialize(u256.MAX)) == u256.MAX)
+}
+
+struct Batch<T> implements
+    serde::Serialize if T: serde::Serialize,
+    serde::Deserialize if T: serde::Deserialize,
+{
+    values: List<?T> #key("values"),
+    totals: Map<String, u256> #key("totals"),
+    result: Outcome #key("result"),
+}
+
+#key("type")
+enum Outcome implements serde::Serialize, serde::Deserialize {
+    Paid #value("paid") {
+        amount: u128 #key("amount"),
+    },
+    Pending #value("pending"),
+}
+
+test "generated and generic methods preserve wide values" {
+    let b: Batch<u128> = try json::deserialize_strict<Batch<u128>>(
+        "{\"values\":[${u128.MAX},null],\"totals\":{\"a\":${u256.MAX}},\"result\":{\"type\":\"paid\",\"amount\":1}}",
+    )
+    check(
+        try json::serialize(b)
+        == "{\"values\":[\"${u128.MAX}\",null],\"totals\":{\"a\":\"${u256.MAX}\"},\"result\":{\"type\":\"paid\",\"amount\":\"1\"}}",
+    )
+}
+
+fn refused<T: serde::Deserialize>(text: String, fault: serde::Fault, offset: usize) {
+    let got: List<T>!serde::DocumentError = json::deserialize<List<T>>("[ ${text}]")
+    if got.error == null {
+        panic("accepted ${text}")
+    }
+    check(got.error.fault == fault)
+    check(got.error.path == "[0]")
+    check(got.error.offset == offset)
+}
+
+test "syntax and range errors keep the item path and byte" {
+    for text in ["0x1", "+1", "1 ", " 1", "", "1.0", "1e0"] {
+        refused<u128>("\"${text}\"", serde::Fault.ExpectedInteger, 2)
+        refused<i256>("\"${text}\"", serde::Fault.ExpectedInteger, 2)
+    }
+    // Check the entire decoded string for syntax, even after the first out-of-range digit.
+    refused<u256>("\"${u256.MAX}0\\u002e0\"", serde::Fault.ExpectedInteger, 2)
+    refused<u256>("1.0", serde::Fault.ExpectedInteger, 2)
+    refused<u256>("1e0", serde::Fault.ExpectedInteger, 2)
+    refused<u256>("01", serde::Fault.Syntax, 3)
+    refused<i128>("-01", serde::Fault.Syntax, 4)
+    refused<u128>("+1", serde::Fault.Syntax, 2)
+}
+
+fn check(ok: bool) {
+    testing::expect(ok)
+}
+
+test "all limits in lists and generic fields, with or without quotes" {
+    limits<u128>("0", "340282366920938463463374607431768211455")
+    beyond<u128>("-1")
+    beyond<u128>("340282366920938463463374607431768211456")
+    limits<u256>(
+        "0",
+        "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+    )
+    beyond<u256>("-1")
+    beyond<u256>("115792089237316195423570985008687907853269984665640564039457584007913129639936")
+    limits<i128>(
+        "-170141183460469231731687303715884105728",
+        "170141183460469231731687303715884105727",
+    )
+    beyond<i128>("-170141183460469231731687303715884105729")
+    beyond<i128>("170141183460469231731687303715884105728")
+    limits<i256>(
+        "-57896044618658097711785492504343953926634992332820282019728792003956564819968",
+        "57896044618658097711785492504343953926634992332820282019728792003956564819967",
+    )
+    beyond<i256>("-57896044618658097711785492504343953926634992332820282019728792003956564819969")
+    beyond<i256>("57896044618658097711785492504343953926634992332820282019728792003956564819968")
+}
+
+fn limits<T: serde::Serialize & serde::Deserialize>(lo: String, hi: String) {
+    let input = "[${lo},\"${hi}\",\"${lo}\",${hi}]"
+    let values: List<T>!serde::DocumentError = json::deserialize<List<T>>(own input)
+    if values.error != null {
+        panic("${values.error}")
+    }
+    let got: String!serde::SerializeError = json::serialize(values)
+    if got.error != null {
+        panic("${got.error}")
+    }
+    check(got == "[\"${lo}\",\"${hi}\",\"${lo}\",\"${hi}\"]")
+}
+
+fn beyond<T: serde::Deserialize>(text: String) {
+    refused<T>(text, serde::Fault.IntegerRange, 2)
+    refused<T>("\"${text}\"", serde::Fault.IntegerRange, 2)
+}

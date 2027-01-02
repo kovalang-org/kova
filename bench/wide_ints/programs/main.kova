@@ -1,0 +1,168 @@
+import std
+import std::stdout
+
+// Invoice totals in ten-thousandths of a cent, before customer-level rounding.
+struct Line {
+    cents: u64,
+    quantity: u16,
+    tax_bps: u16,
+    voided: bool,
+}
+
+fn (line: Line).charge() u128 {
+    let rate: u128 = 10000 + u128(line.tax_bps)
+    return u128(line.cents) * u128(line.quantity) * rate
+}
+
+fn invoices(seed: u64, rounds: usize) u128 {
+    var lines = List<Line>.new()
+    for i in 0..<1024 {
+        lines->push(
+            Line{
+                cents: seed + u64(i),
+                quantity: u16(i % 19 + 1),
+                tax_bps: u16(i % 7 * 100),
+                voided: i % 23 == 0,
+            },
+        )
+    }
+    var total: u128 = 0
+    for r in 0..<rounds {
+        lines[r % 1024].cents += 1
+        for line in lines {
+            if !line.voided {
+                total += line.charge()
+            }
+        }
+    }
+    return total
+}
+
+// Bitmap index: rows left by two intersected filters, excluding tombstones.
+struct Page {
+    region: u256,
+    active: u256,
+    deleted: u256,
+}
+
+fn (page: Page).visible() u256 {
+    return page.region & page.active & ~page.deleted
+}
+
+fn bitmap(seed: u64, rounds: usize) u256 {
+    var pages = List<Page>.new()
+    var x: u256 = u256(seed)
+    for _ in 0..<1024 {
+        x = x *% 6364136223846793005 +% 1
+        pages->push(Page{ region: x, active: x ^ (x << 13), deleted: x >> 9 })
+    }
+    var digest: u256 = 0
+    for r in 0..<rounds {
+        pages[r % 1024].deleted |= 1 << u256(r % 256)
+        for page in pages {
+            let mask: u256 = page.visible()
+            if mask != 0 {
+                digest +%= mask
+            }
+        }
+    }
+    return digest
+}
+
+// Token vesting at a fixed emission per block after the cliff.
+struct Grant {
+    cliff: u32,
+    rate: u64,
+    paid: u128,
+}
+
+fn (g: Grant).vested(height: u32) u128 {
+    if height < g.cliff {
+        return 0
+    }
+    let blocks: u128 = u128(height - g.cliff) + 1
+    return blocks * u128(g.rate)
+}
+
+fn vesting(seed: u64, rounds: usize) u128 {
+    var grants = List<Grant>.new()
+    for i in 0..<1024 {
+        grants->push(Grant{ cliff: u32(i), rate: seed + u64(i), paid: 0 })
+    }
+    var sent: u128 = 0
+    for r in 0..<rounds {
+        for g in mut grants {
+            let due: u128 = g.vested(u32(r))
+            if due > g.paid {
+                sent += due - g.paid
+                g.paid = due
+            }
+        }
+    }
+    return sent
+}
+
+// Execute a straight-line EVM fragment, retaining the top word between calls.
+fn execute(code: []u8, input: u256) u256 {
+    var stack = [16]u256.filled(0)
+    stack[0] = input
+    var top: usize = 0
+    var pc: usize = 0
+    for pc < code.len() {
+        let op: u8 = code[pc]
+        pc += 1
+        match op {
+            0x60 => {
+                top += 1
+                stack[top] = u256(code[pc])
+                pc += 1
+            }
+            0x80 => {
+                stack[top + 1] = stack[top]
+                top += 1
+            }
+            0x01, 0x02, 0x18 => {
+                let rhs: u256 = stack[top]
+                top -= 1
+                if op == 1 {
+                    stack[top] +%= rhs
+                } else if op == 2 {
+                    stack[top] *%= rhs
+                } else {
+                    stack[top] ^= rhs
+                }
+            }
+            _ => panic("bad opcode")
+        }
+    }
+    return stack[top]
+}
+
+fn evm(seed: u64, rounds: usize) u256 {
+    var code = List<u8>.new()
+    for i in 0..<128 {
+        let fragment: [8]u8 = [0x80, 0x60, 34, 0x02, 0x60, u8(i), 0x01, 0x18]
+        for b in fragment {
+            code->push(b)
+        }
+    }
+    var result: u256 = u256(seed)
+    for _ in 0..<rounds {
+        result = execute(code[0..], result)
+    }
+    return result
+}
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    let seed: u64 = u64.parse(args[2]) ?? 0
+    let rounds: usize = usize.parse(args[3]) ?? 0
+    let result: u256
+    match args[1] {
+        "invoices" => result = u256(invoices(seed, rounds))
+        "bitmap" => result = bitmap(seed, rounds)
+        "vesting" => result = u256(vesting(seed, rounds))
+        "evm" => result = evm(seed, rounds)
+        _ => panic("unknown program")
+    }
+    try stdout::print("${result}\n", io)
+}

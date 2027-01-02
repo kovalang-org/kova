@@ -1,0 +1,129 @@
+//! Wide integer dispatch tests the whole subject before entering any arm.
+
+import kova_compiler::ast
+import kova_compiler::checked
+
+fn (w: mut BodyLowering)->wide_endpoint(
+    b: checked::Bodies,
+    t: checked::Type,
+    keys: []checked::Text,
+    key: checked::Int128,
+) ?ValueId!LowerFault {
+    if key.high != 0 || key.low >= u64(keys.len()) {
+        return LowerFault.BadFacts
+    }
+    let text: checked::Text = keys[usize(key.low)]
+    if !t.valid_wide_literal(b.text(text)) {
+        return LowerFault.BadFacts
+    }
+    return w->wide_literal(t, b.integer_words(text)).address()
+}
+
+fn (w: mut BodyLowering)->wide_test(
+    b: checked::Bodies,
+    t: checked::Type,
+    op: ast::BinOp,
+    x: ?ValueId,
+    y: ?ValueId,
+) ValueId!LowerFault {
+    let result: Repr = try w->wide_binary(
+        b,
+        op,
+        t,
+        x,
+        y,
+        checked::Loc{ file: checked::EMPTY_TEXT, line: 0, col: 0, .. },
+    )
+    return try result.lane()
+}
+
+fn (w: mut BodyLowering)->match_wide(
+    b: checked::Bodies,
+    state: u32,
+    t: checked::Type,
+    subject: Repr,
+) !LowerFault {
+    let st: MatchState = w.matches[usize(state)]
+    let values: []checked::Values = b.values_run(st.values)
+    let arms: []u32 = b.word_run(st.arms)
+    let keys: []checked::Text = b.text_run(st.strings)
+    if values.len() != arms.len() || st.blocks.count == 0 {
+        return LowerFault.BadFacts
+    }
+    let first = u32(w.graph.block_rows().len())
+    for _ in 0..<st.blocks.count {
+        w.graph->block([])
+    }
+    w.matches[usize(state)].arms_from = BlockId{ index: first }
+    let x: ?ValueId = subject.address()
+    for i, span in values {
+        if arms[i] >= st.blocks.count {
+            return LowerFault.BadFacts
+        }
+        let lo: ?ValueId = try w->wide_endpoint(b, t, keys, span.min)
+        let no: BlockId = w.graph->block([])
+        let fits: ValueId
+        if span.min == span.max {
+            fits = try w->wide_test(b, t, ast::BinOp.Eq, x, lo)
+        } else {
+            let above: ValueId = try w->wide_test(b, t, ast::BinOp.Ge, x, lo)
+            let upper: BlockId = w.graph->block([])
+            w.graph->end(Term.Branch{ cond: above, yes: upper, no: no })
+            w.graph->begin(upper)
+            let hi: ?ValueId = try w->wide_endpoint(b, t, keys, span.max)
+            fits = try w->wide_test(b, t, ast::BinOp.Le, x, hi)
+        }
+        let yes = BlockId{ index: first + arms[i] }
+        w.graph->end(Term.Branch{ cond: fits, yes: yes, no: no })
+        w.graph->begin(no)
+    }
+    let other = BlockId{ index: first + st.default_arm() }
+    w.graph->end(Term.Jump{ to: other, args: Run<ValueId>{ .. } })
+}
+
+// A bound is read once, before either the second expression or the body can change its place.
+fn (w: mut BodyLowering)->wide_bound_copy(t: checked::Type, v: Repr) ValueId!LowerFault {
+    let address: ?ValueId = v.address()
+    if address == null {
+        return LowerFault.BadFacts
+    }
+    let bytes: u32 = t.wide_words() * 8
+    let home: ValueId = w.graph->storage(bytes, 16)
+    w.graph->copy_at(home, 0, address, 0, bytes)
+    return home
+}
+
+fn (w: mut BodyLowering)->wide_unit(t: checked::Type) ValueId!LowerFault {
+    let one: ?ValueId = w->wide_literal(t, [1, 0, 0, 0]).address()
+    if one == null {
+        return LowerFault.BadFacts
+    }
+    return one
+}
+
+// The range test guards the increment, including on continue at an inclusive limit.
+fn (w: mut BodyLowering)->wide_advance(
+    b: checked::Bodies,
+    t: checked::Type,
+    counter: ValueId,
+    one: ValueId,
+    reversed: bool,
+) ValueId!LowerFault {
+    var op: ast::BinOp = ast::BinOp.AddWrap
+    if reversed {
+        op = ast::BinOp.SubWrap
+    }
+    let result: Repr = try w->wide_binary(
+        b,
+        op,
+        t,
+        counter,
+        one,
+        checked::Loc{ file: checked::EMPTY_TEXT, line: 0, col: 0, .. },
+    )
+    let address: ?ValueId = result.address()
+    if address == null {
+        return LowerFault.BadFacts
+    }
+    return address
+}

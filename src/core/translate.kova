@@ -1466,7 +1466,7 @@ fn (w: mut BodyLowering)->resume(
         LowerFrame.OptionalConvert => {
             let fact: checked::ValueRow = try value_of(b, body, frame.occurrence)
             let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-            let opt: Repr = try w->optional_convert(m, plan, ty, try v.lane())
+            let opt: Repr = try w->optional_convert(m, body, plan, frame.occurrence, ty, v)
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, opt)
         }
         LowerFrame.Payload => {
@@ -1493,6 +1493,19 @@ fn (w: mut BodyLowering)->resume(
         }
         LowerFrame.OptionalJoin => return try w->optional_join(m, body, mut cursor, plan, frame, v)
         LowerFrame.VectorUnary => {
+            let dest: checked::ValueRow = try value_of(b, body, frame.occurrence)
+            if dest.source.is_wide_int() {
+                let made: Repr = try w->wide_unary(
+                    m,
+                    body,
+                    plan,
+                    frame.occurrence,
+                    dest.source,
+                    frame.op,
+                    v,
+                )
+                return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, made)
+            }
             let out: Repr = try w->vector_unary(b, body, frame.occurrence, frame.op, v.address())
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, out)
         }
@@ -1520,7 +1533,7 @@ fn (w: mut BodyLowering)->resume(
             let result: checked::ValueRow = try value_of(b, body, site)
             let ty = checked::ValueType{ source: result.source, mode: result.mode }
             let out: Repr = try w->vector_binary(
-                b,
+                m,
                 ty,
                 frame.op,
                 input.source,
@@ -1640,15 +1653,18 @@ fn (w: mut BodyLowering)->resume(
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, out)
         }
         LowerFrame.Unary => {
-            let out: ValueId = try w->unary(b, frame.op, try v.lane(), frame.lane)
-            return try w->finish_expression(
-                m,
-                body,
-                mut cursor,
-                frame.occurrence,
-                plan,
-                Repr.Lane{ value: out },
-            )
+            let out: Repr
+            match v {
+                Repr.Lane => {
+                    let value: ValueId = try w->unary(b, frame.op, v.value, frame.lane)
+                    out = Repr.Lane{ value: value }
+                }
+                Repr.Place, Repr.Object => {
+                    out = try w->wide_convert(m, body, plan, frame.occurrence, frame.op, v)
+                }
+                _ => return Form.Aggregate.unsupported()
+            }
+            return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, out)
         }
         LowerFrame.KeyHash => {
             let input: KeyInput = try key_input(m, body, frame.input, v)
@@ -2404,45 +2420,48 @@ fn (w: mut BodyLowering)->expression(
         }
         _ => {}
     }
-    if fact.source.is_lanes() {
-        match node.kind {
-            checked::ExprKind.Binary => {
-                w.frames->push(
-                    LowerFrame.VectorBinary{
-                        occurrence: at,
-                        op: node.kind.op,
-                        right: node.kind.rhs,
-                        loc: node.kind.loc,
-                        left: null,
-                    },
-                )
-                w->evaluate(node.kind.lhs, false)
-                return null
-            }
-            checked::ExprKind.Neg => {
-                w.frames->push(
-                    LowerFrame.VectorUnary{ occurrence: at, op: Unary.Neg{ loc: node.kind.loc } },
-                )
-                w->evaluate(node.kind.operand, false)
-                return null
-            }
-            checked::ExprKind.BitNot => {
-                w.frames->push(LowerFrame.VectorUnary{ occurrence: at, op: Unary.BitNot })
-                w->evaluate(node.kind.operand, false)
-                return null
-            }
-            checked::ExprKind.Convert => {
-                let op = Unary.Convert{ loc: node.kind.loc }
-                w.frames->push(LowerFrame.VectorUnary{ occurrence: at, op: op })
-                w->evaluate(node.kind.operand, false)
-                return null
-            }
-            _ => {}
-        }
-    }
     let lane: Lane
     match layout {
         Layout.Lane => lane = layout.lane
+        Layout.Object => {
+            match node.kind {
+                checked::ExprKind.WideInt => {
+                    let wide: Repr = w->wide_literal(fact.source, b.integer_words(node.kind.words))
+                    return try w->finish_expression(m, body, mut cursor, at, plan, wide)
+                }
+                checked::ExprKind.Binary => {
+                    w->split_binary(at, node.kind.op, node.kind.lhs, node.kind.rhs, node.kind.loc)
+                    return null
+                }
+                checked::ExprKind.Neg => {
+                    w.frames->push(
+                        LowerFrame.VectorUnary{
+                            occurrence: at,
+                            op: Unary.Neg{ loc: node.kind.loc },
+                        },
+                    )
+                    w->evaluate(node.kind.operand, false)
+                    return null
+                }
+                checked::ExprKind.BitNot => {
+                    w.frames->push(LowerFrame.VectorUnary{ occurrence: at, op: Unary.BitNot })
+                    w->evaluate(node.kind.operand, false)
+                    return null
+                }
+                checked::ExprKind.WrapConvert => {
+                    w.frames->push(LowerFrame.VectorUnary{ occurrence: at, op: Unary.Wrap })
+                    w->evaluate(node.kind.operand, false)
+                    return null
+                }
+                checked::ExprKind.Convert => {
+                    let op = Unary.Convert{ loc: node.kind.loc }
+                    w.frames->push(LowerFrame.VectorUnary{ occurrence: at, op: op })
+                    w->evaluate(node.kind.operand, false)
+                    return null
+                }
+                _ => return Form.Layout.unsupported()
+            }
+        }
         null, _ => return Form.Layout.unsupported()
     }
     let value: ValueId
@@ -2476,53 +2495,71 @@ fn (w: mut BodyLowering)->expression(
                     body,
                     checked::OccId{ index: cursor.next },
                 )
-                if child.source == checked::STRING {
-                    w->text_compare_turn(b, plan, at, kind, node.kind.lhs, node.kind.rhs)
-                    return null
-                }
-                let op: ast::BinOp = node.kind.op
-                let equal: bool = kind == Comparison.Eq || kind == Comparison.Ne
-                let order: ?u32!PlanFault = w.types.plan.written_order(
-                    m,
-                    op,
-                    checked::ValueType{ source: child.source, mode: child.mode },
-                )
-                if order.error != null {
-                    return LowerFault.BadPlan
-                }
-                if order != null || (equal && scalar_lane(child.source, w.graph.width) == null) {
-                    var turn = KeyTurn{
-                        at: at,
-                        operand: checked::OccId{ index: cursor.next },
-                        op: op,
-                        order: order,
-                        right: node.kind.rhs,
-                        loc: node.kind.loc,
-                        ..
-                    }
-                    if equal && plan.narrow_result_place {
-                        let row: ?checked::Boundary = boundary_at(b.fact_rows(), body.facts, at, 0)
-                        if (
-                            row != null
-                            && row.role == checked::BoundaryRole.NullTest
-                            && try w->wide_tag_place(m, body, plan, row.input)
-                        ) {
-                            w.frames->push(LowerFrame.TagCompare{ turn: turn, tag: row.input })
-                            w->evaluate(node.kind.lhs, turn.operand == row.input)
-                            return null
-                        }
-                    }
-                    if equal {
-                        let ty = checked::ValueType{ source: child.source, mode: child.mode }
-                        turn.arm_test = w.types.plan.enum_test(
-                            m,
-                            payload_of(ty).source,
+                // Only comparisons have a scalar result but possibly non-scalar operands.
+                if scalar_lane(child.source, w.graph.width) == null {
+                    if child.source.is_wide_int() {
+                        w->split_binary(
+                            at,
+                            node.kind.op,
                             node.kind.lhs,
                             node.kind.rhs,
+                            node.kind.loc,
                         )
+                        return null
                     }
-                    try w->key_operand(m, body, plan, turn, node.kind.lhs)
-                    return null
+                    if child.source == checked::STRING {
+                        w->text_compare_turn(b, plan, at, kind, node.kind.lhs, node.kind.rhs)
+                        return null
+                    }
+                    let op: ast::BinOp = node.kind.op
+                    let equal: bool = kind == Comparison.Eq || kind == Comparison.Ne
+                    let order: ?u32!PlanFault = w.types.plan.written_order(
+                        m,
+                        op,
+                        checked::ValueType{ source: child.source, mode: child.mode },
+                    )
+                    if order.error != null {
+                        return LowerFault.BadPlan
+                    }
+                    if order != null || equal {
+                        var turn = KeyTurn{
+                            at: at,
+                            operand: checked::OccId{ index: cursor.next },
+                            op: op,
+                            order: order,
+                            right: node.kind.rhs,
+                            loc: node.kind.loc,
+                            ..
+                        }
+                        if equal && plan.narrow_result_place {
+                            let row: ?checked::Boundary = boundary_at(
+                                b.fact_rows(),
+                                body.facts,
+                                at,
+                                0,
+                            )
+                            if (
+                                row != null
+                                && row.role == checked::BoundaryRole.NullTest
+                                && try w->wide_tag_place(m, body, plan, row.input)
+                            ) {
+                                w.frames->push(LowerFrame.TagCompare{ turn: turn, tag: row.input })
+                                w->evaluate(node.kind.lhs, turn.operand == row.input)
+                                return null
+                            }
+                        }
+                        if equal {
+                            let ty = checked::ValueType{ source: child.source, mode: child.mode }
+                            turn.arm_test = w.types.plan.enum_test(
+                                m,
+                                payload_of(ty).source,
+                                node.kind.lhs,
+                                node.kind.rhs,
+                            )
+                        }
+                        try w->key_operand(m, body, plan, turn, node.kind.lhs)
+                        return null
+                    }
                 }
             }
             w.frames->push(
@@ -2871,4 +2908,17 @@ fn (w: mut BodyLowering)->choose_lane(
     w->jump_with(done, no)
     w.graph->begin(done)
     return ValueId{ index: w.graph.basic(done).params.start }
+}
+
+fn (w: mut BodyLowering)->split_binary(
+    at: checked::OccId,
+    op: ast::BinOp,
+    lhs: checked::ExprId,
+    rhs: checked::ExprId,
+    loc: checked::Loc,
+) {
+    w.frames->push(
+        LowerFrame.VectorBinary{ occurrence: at, op: op, right: rhs, loc: loc, left: null },
+    )
+    w->evaluate(lhs, false)
 }

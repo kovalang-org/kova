@@ -359,7 +359,7 @@ def symbols(path, option):
 def header_functions(text):
     declarations = [line.partition(b'/*')[0].rstrip() for line in text.splitlines()]
     return sorted(re.split(rb'[ *]', line.partition(b'(')[0].rstrip())[-1] for line in declarations
-                  if line.endswith(b');') and not line.startswith(b'//'))
+                  if line.endswith(b');') and not line.startswith((b'//', b'_Static_assert(', b'static_assert(')))
 
 
 def host(case, cwd, flag):

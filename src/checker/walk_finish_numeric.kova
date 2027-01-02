@@ -82,32 +82,7 @@ fn (s: mut Walk)->float_conversion(
         if n == null {
             return t
         }
-        if n.hi != 0 {
-            // Preserve one rounding, including for a wide integer.
-            let digits: String = n.text()
-            if t == checked::TYPE_F32 {
-                let rounded: ?f32 = f32.parse(digits)
-                if rounded != null {
-                    return s->float_result(t, f64(rounded))
-                }
-            } else {
-                let rounded: ?f64 = f64.parse(digits)
-                if rounded != null {
-                    return s->float_result(t, rounded)
-                }
-            }
-            return s->stop_for(Stop.NumericEvaluation)
-        }
-        let magnitude: f64
-        if t == checked::TYPE_F32 {
-            magnitude = f64(f32(n.lo))
-        } else {
-            magnitude = f64(n.lo)
-        }
-        if n.negative {
-            return s->float_result(t, -magnitude)
-        }
-        return s->float_result(t, magnitude)
+        return s->float_result(t, n.rounded_float(t))
     }
     if s.float_operand(operand, false) {
         return t
@@ -234,6 +209,9 @@ fn (s: Walk).runtime_operand(id: checked::ExprId) bool {
     match row.kind {
         checked::ExprKind.Local,
         checked::ExprKind.Parse,
+        checked::ExprKind.PointerCall,
+        checked::ExprKind.BitsConvert,
+        checked::ExprKind.CheckedConvert,
         checked::ExprKind.PtrRead,
         checked::ExprKind.ForeignCall,
         checked::ExprKind.Field,
@@ -241,22 +219,31 @@ fn (s: Walk).runtime_operand(id: checked::ExprId) bool {
         checked::ExprKind.Try,
         checked::ExprKind.StrLen,
         checked::ExprKind.Call => return true
-        checked::ExprKind.Binary, checked::ExprKind.Convert => {
+        checked::ExprKind.Binary,
+        checked::ExprKind.Convert,
+        checked::ExprKind.WrapConvert,
+        checked::ExprKind.BitNot => {
             if row.type.is_float() {
                 return s.floats.get(id.index) == null
             }
-            return row.type.is_int() && s.integers.get(id.index) == null
+            if row.type.is_wide_int() {
+                return s.wide_input(id) == null
+            }
+            if row.type.is_int() {
+                return s.integers.get(id.index) == null
+            }
+            return row.type.named_index() != null && s.runtime_number(id)
         }
         checked::ExprKind.Default => return s.runtime_operand(row.kind.optional)
         checked::ExprKind.Payload => return s.runtime_operand(row.kind.operand)
         checked::ExprKind.Neg => {
+            if row.type.is_wide_int() {
+                return s.wide_input(id) == null
+            }
             if row.type.is_int() {
                 return s.integers.get(id.index) == null
             }
             return s.runtime_operand(row.kind.operand)
-        }
-        checked::ExprKind.WrapConvert, checked::ExprKind.BitNot => {
-            return row.type.is_int() && s.integers.get(id.index) == null
         }
         _ => return false
     }
@@ -269,6 +256,15 @@ fn (s: Walk).known_test(id: checked::ExprId) ?bool {
     match k {
         checked::ExprKind.Bool => return k.value
         checked::ExprKind.Binary => {
+            let t: checked::Type = s.out.expr(k.lhs).type
+            if t.is_wide_int() && k.op.is_comparison() {
+                let left: ?[4]u64 = s.wide_input(k.lhs)
+                let right: ?[4]u64 = s.wide_input(k.rhs)
+                if left == null || right == null {
+                    return null
+                }
+                return wide_compare(t, k.op, left, right)
+            }
             let x: ?Exact = s.integer_operand(k.lhs)
             let y: ?Exact = s.integer_operand(k.rhs)
             if x == null || y == null {
@@ -379,29 +375,8 @@ fn (s: mut Walk)->range_failure(
     value: Exact,
     wrapping: ?ast::BinOp,
 ) {
-    var lo: Exact = value
-    var hi: Exact = value
-    for n in operands {
-        if n < lo {
-            lo = n
-        }
-        if hi < n {
-            hi = n
-        }
-    }
-    let wider: ?checked::Type = wider_type(t, lo, hi, s.width)
     let name: String = tables::SPELLINGS[usize(t.word())]
-    var fix = "correct the value: no integer type holds it and its operands"
-    if wider != null {
-        fix = "correct the value, or use a type that holds it, such as `${tables::SPELLINGS[usize(wider.word())]}`"
-    }
-    let bound: ?String = size_bound(t, value)
-    if bound != null {
-        fix = "write `${bound}`, which fits on every target, or ${fix}"
-    }
-    if wrapping != null {
-        fix->append("; if wrapping is intended, use `${wrapping.symbol()}`")
-    }
+    let fix: String = range_fix(t, s.width, value, operands, wrapping)
     s.reports->add(
         src,
         at,
@@ -423,6 +398,13 @@ fn (s: mut Walk)->integer_binary(
     lhs: ?checked::ExprId,
     rhs: checked::ExprId,
 ) checked::Type {
+    if lhs == null && t.is_wide_int() {
+        let words: ?[4]u64 = s.wide_input(rhs)
+        if words != null {
+            s->bad_wide_amount(src, a, at, t, op, words, "=")
+        }
+        return t
+    }
     let r: ?WalkInteger = s.integer_input(rhs)
     if r == null && s.literal_fixes.len() == 0 {
         return t
@@ -571,7 +553,7 @@ fn named_step(a: ast::Arena, e: ast::ExprRef) bool {
     for {
         let k: ast::ExprKind = a.expr(next).kind
         match k {
-            ast::ExprKind.Int, ast::ExprKind.Binary => return false
+            ast::ExprKind.Int, ast::ExprKind.LargeInt, ast::ExprKind.Binary => return false
             ast::ExprKind.Paren => next = k.value
             ast::ExprKind.Unary => next = k.operand
             _ => return true

@@ -1,0 +1,191 @@
+//! Conversion of known wide operands. Go through the magnitude only for a range check; wrapping
+//! preserves the extended bits of the source.
+
+import std::math
+import kova_compiler::ast
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::target
+
+fn (n: Exact).wide_from_exact(t: checked::Type, wrap: bool) ?[4]u64 {
+    let words: [4]u64 = [n.lo, n.hi, 0, 0]
+    if !wrap {
+        return wide_literal_bits(t, words, n.negative)
+    }
+    if n.negative {
+        return wide_extended(wide_negated(words), t)
+    }
+    return wide_extended(words, t)
+}
+
+fn wide_to_exact(
+    words: [4]u64,
+    from: checked::Type,
+    t: checked::Type,
+    width: target::Width,
+    wrap: bool,
+) ?Exact {
+    if wrap {
+        return Exact.of_u64(words[0]).wrapped_to(t, width)
+    }
+    let magnitude: [4]u64 = wide_magnitude(words, from)
+    if magnitude[1] != 0 || magnitude[2] != 0 || magnitude[3] != 0 {
+        return null
+    }
+    let n = Exact.literal(magnitude[0], wide_negative(words, from))
+    if !n.fits(t, width) {
+        return null
+    }
+    return n
+}
+
+fn wide_from_float(value: f64, t: checked::Type) ?[4]u64 {
+    let bits: u64 = f64.to_bits(value)
+    let biased: u64 = (bits >> 52) & 2047
+    if biased < 1023 {
+        return [4]u64.filled(0)
+    }
+    if biased >= 1023 + u64(t.wide_words()) * 64 {
+        return null
+    }
+    let significand: u64 = (bits & 0xFFFFFFFFFFFFF) | (1 << 52)
+    if biased <= 1075 {
+        return wide_literal_bits(t, [significand >> (1075 - biased), 0, 0, 0], value < 0)
+    }
+    let magnitude: ?[4]u64 = wide_step(
+        checked::TYPE_U256,
+        ast::BinOp.Shl,
+        [significand, 0, 0, 0],
+        [biased - 1075, 0, 0, 0],
+    )
+    if magnitude == null {
+        return null
+    }
+    return wide_literal_bits(t, magnitude, value < 0)
+}
+
+// Reduce to two words with a sticky bit before the same single rounding as a scalar.
+fn wide_to_float(words: [4]u64, from: checked::Type, t: checked::Type) f64 {
+    let x: [4]u64 = wide_magnitude(words, from)
+    var top: usize = 3
+    for top > 1 && x[top] == 0 {
+        top -= 1
+    }
+    var lo: u64 = x[top - 1]
+    for part in x[..<(top - 1)] {
+        lo |= u64(part != 0)
+    }
+    let n = Exact.signed(x[top], lo, wide_negative(words, from))
+    let scale: f64 = f64.from_bits((1023 + 64 * u64(top - 1)) << 52)
+    let result: f64 = n.rounded_float(t) * scale
+    if t == checked::TYPE_F32 && math::abs(result) > f64(f32.MAX) {
+        if n.negative {
+            return -f64.INF
+        }
+        return f64.INF
+    }
+    return result
+}
+
+fn (value: RulesFolded).converted_wide(
+    from: checked::Type,
+    t: checked::Type,
+    width: target::Width,
+    wrap: bool,
+) ?RulesFolded {
+    let bits: ?[4]u64
+    match value {
+        RulesFolded.Int => bits = value.value.wide_from_exact(t, wrap)
+        RulesFolded.Bool => bits = [u64(value.value), 0, 0, 0]
+        RulesFolded.Float => bits = wide_from_float(value.value, t)
+        RulesFolded.WideInt => {
+            if t.is_int() {
+                let n: ?Exact = wide_to_exact(value.words, from, t, width, wrap)
+                if n == null {
+                    return null
+                }
+                return RulesFolded.Int{ value: n }
+            }
+            if t.is_float() {
+                return RulesFolded.Float{ value: wide_to_float(value.words, from, t) }
+            }
+            if wrap {
+                bits = wide_extended(value.words, t)
+            } else {
+                bits = wide_literal_bits(
+                    t,
+                    wide_magnitude(value.words, from),
+                    wide_negative(value.words, from),
+                )
+            }
+        }
+        _ => return null
+    }
+    if bits == null {
+        return null
+    }
+    return RulesFolded.WideInt{ words: bits }
+}
+
+fn (s: mut Walk)->wide_conversion(
+    src: diag::Source,
+    a: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    operand: checked::ExprId,
+    wrap: bool,
+) checked::Type {
+    let from: checked::Type = s.out.expr(operand).type
+    let value: RulesFolded
+    if from.is_wide_int() {
+        let words: ?[4]u64 = s.wide_input(operand)
+        if words == null {
+            return t
+        }
+        value = RulesFolded.WideInt{ words: words }
+    } else if from.is_int() {
+        let n: ?Exact = s.integer_operand(operand)
+        if n == null {
+            return t
+        }
+        value = RulesFolded.Int{ value: n }
+    } else if from.is_float() {
+        let f: ?f64 = s.float_number(operand)
+        if f == null {
+            return t
+        }
+        value = RulesFolded.Float{ value: f }
+    } else {
+        let known: ?bool = s.known_test(operand)
+        if known == null {
+            return t
+        }
+        value = RulesFolded.Bool{ value: known }
+    }
+    let result: ?RulesFolded = value.converted_wide(from, t, s.width, wrap)
+    if result != null {
+        match result {
+            RulesFolded.WideInt => {
+                s->wide_result(result.words)
+                return t
+            }
+            RulesFolded.Int => return s->integer_result(t, result.value)
+            RulesFolded.Float => {
+                if math::is_finite(result.value) {
+                    return s->float_result(t, result.value)
+                }
+                return s->float_failure(src, a.expr(e), t, result.value)
+            }
+            _ => panic("expected a number")
+        }
+    }
+    let name: String = checked::BUILTIN_NAMES[usize(t.word())]
+    s.reports->add(
+        src,
+        a.expr(e).start,
+        "constant-range",
+        "`${source_of(src, a, e)}` doesn't fit in `${name}`",
+        "correct the value, or use a type that holds it",
+    )
+    return s->missing_value(t)
+}

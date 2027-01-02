@@ -84,6 +84,7 @@ pub const CType = union(enum) {
         /// The C integer type itself, without a typedef. Equal widths don't imply equal ranks.
         pub fn spelling(i: Int) []const u8 {
             if (i.char) return "char";
+            if (i.bits == 128) return if (i.signed) "__int128" else "unsigned __int128";
             return switch (i.rank) {
                 .byte => if (i.signed) "signed char" else "unsigned char",
                 .short => if (i.signed) "short" else "unsigned short",
@@ -263,6 +264,7 @@ pub fn numberText(ct: CType) ?[]const u8 {
             16 => if (i.signed) "int16_t" else "uint16_t",
             32 => if (i.signed) "int32_t" else "uint32_t",
             64 => if (i.signed) "int64_t" else "uint64_t",
+            128 => if (i.signed) "__int128" else "unsigned __int128",
             else => null,
         },
         .float => |bits| if (bits == 32) "float" else if (bits == 64) "double" else null,

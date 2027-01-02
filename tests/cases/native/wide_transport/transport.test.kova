@@ -1,0 +1,94 @@
+import std
+import std::ptr
+import std::testing
+
+struct Row {
+    tag: u8,
+    small: u128,
+    big: u256,
+}
+
+struct Crate {
+    tag: u8,
+    rows: [2]Row,
+}
+
+fn aligned<T>(p: Ptr<T>) {
+    let copy: Ptr<u8> = ptr::cast(p)
+    let bits: Ptr<usize> = ptr::cast(ptr::of(copy))
+    testing::expect(ptr::read(bits) % 16 == 0)
+}
+
+test "wide integers are aligned on the stack and heap, alone and in nested arrays" {
+    let small: u128 = 1 << 97
+    let big: u256 = 1 << 239
+    aligned(ptr::of(small))
+    aligned(ptr::of(big))
+    let pair: [_]u256 = [big, big]
+    aligned(ptr::of(pair[1]))
+    let row = Row{ tag: 1, small: small, big: big }
+    let box = Crate{ tag: 2, rows: [row, row] }
+    aligned(ptr::of(box.rows[0].small))
+    aligned(ptr::of(box.rows[1].big))
+    var boxes = List<Crate>.filled(3, box)
+    var values = List<u256>.filled(3, big)
+    for i in 0..<3 {
+        aligned(ptr::of(mut boxes[i].rows[0].big))
+        aligned(ptr::of(mut boxes[i].rows[1].small))
+        aligned(ptr::of(mut values[i]))
+        testing::expect(boxes[i].rows[1].big == big && boxes[i].rows[0].small == small)
+    }
+}
+
+struct Missing implements std::Error {
+    value: u256,
+}
+
+fn join(top: u128, bottom: u128) u256 {
+    return (u256(top) << 128) | u256(bottom)
+}
+
+fn optional(n: u256, present: bool) ?u256 {
+    if present {
+        return n
+    }
+    return null
+}
+
+fn require(n: ?u256, fallback: u256) u256!Missing {
+    if n == null {
+        return Missing{ value: fallback }
+    }
+    return n
+}
+
+test "wide arguments survive private calls, optional and error returns" {
+    let top: u128 = (1 << 127) + 11
+    let bottom: u128 = (1 << 91) + 17
+    let n: u256 = join(top, bottom)
+    let got: u256!Missing = require(optional(n, true), 0)
+    if got.error != null {
+        panic("expected success")
+    }
+    testing::expect(u128(got >> 128) == top && u128.wrap(got) == bottom)
+    let bad: u256!Missing = require(optional(n, false), n)
+    testing::expect(bad.error != null && bad.error.value == n)
+}
+
+fn page(i: usize, row: Row, extra: u256) Row {
+    var rows = [65]Row.filled(row)
+    aligned(ptr::of(mut rows[i].big))
+    rows[i].big +%= extra
+    rows[i].small -%= u128.wrap(rows[i].big)
+    return rows[i]
+}
+
+test "a wide record crosses a task call with a frame larger than 4 KiB" (io: std::Io) {
+    let row = Row{ tag: 7, small: 0, big: (1 << 192) - 1 }
+    let result: Row
+    taskgroup (io) {
+        result = spawn page(64, row, 2)
+    }
+    testing::expect(result.big == (1 << 192) + 1)
+    testing::expect(result.small == u128.MAX && result.tag == 7)
+}
