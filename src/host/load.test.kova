@@ -5,7 +5,7 @@ import kova_compiler::target
 
 test "the release budget counts only other work on the allowed cores" {
     let start = Load{ wall: 1, cores: 6, .. }
-    var now = Load{ wall: 201, process: 600, busy: 1000, cores: 6, quota: 10 }
+    var now = Load{ wall: 201, process: 600, busy: 1000, core_busy: 1000, cores: 6, quota: 10 }
     testing::expect(start.available(now, 10) == 4)
     now.quota = 5
     testing::expect(start.available(now, 10) == 3)
@@ -14,6 +14,53 @@ test "the release budget counts only other work on the allowed cores" {
     testing::expect(start.available(now, 10) == 5)
     now.process = 0
     testing::expect(start.available(now, 10) == 1)
+}
+
+test "busy siblings take one core between them" {
+    let start = Load{ wall: 1, cores: 8, quota: 8, .. }
+    // The caller and five neighbours on a core each, and a sixth with both threads of a core.
+    var now = Load{
+        wall: 200001,
+        process: 200000,
+        busy: 1600000,
+        core_busy: 1400000,
+        cores: 8,
+        quota: 8,
+    }
+    testing::expect(start.available(now, 8) == 2)
+    now.core_busy = 1600000
+    testing::expect(start.available(now, 8) == 1)
+}
+
+test "a little other work takes no worker from a quiet machine" {
+    let start = Load{ wall: 1, cores: 2, quota: 2, .. }
+    var now = Load{
+        wall: 200001,
+        process: 100000,
+        busy: 190000,
+        core_busy: 190000,
+        cores: 2,
+        quota: 2,
+    }
+    testing::expect(start.available(now, 4) == 2)
+    now.busy = 210000
+    now.core_busy = 210000
+    testing::expect(start.available(now, 4) == 1)
+    now.busy = 100001
+    now.core_busy = 100001
+    testing::expect(start.available(now, 4) == 2)
+}
+
+test "a wide build gives way on a full machine although its threads share cores" {
+    // Every CPU is busy. The fair share shrinks with the width until only the caller is left.
+    let start = Load{ wall: 1, cores: 8, quota: 8, .. }
+    var now = Load{ wall: 200001, busy: 3200000, core_busy: 1600000, cores: 8, quota: 8, .. }
+    now.process = 800000
+    testing::expect(start.available(now, 4) == 2)
+    now.process = 400000
+    testing::expect(start.available(now, 4) == 1)
+    now.process = 200000
+    testing::expect(start.available(now, 4) == 1)
 }
 
 test "a smaller affinity mask or quota caps the caller and its helpers" {
@@ -29,14 +76,41 @@ test "a smaller affinity mask or quota caps the caller and its helpers" {
     testing::expect(start.available(now, 8) == 1)
     start.cores = 4
     now.busy = 400
+    now.core_busy = 400
     let reduced: usize = start.available(now, 4)
     testing::expect(reduced == 2)
-    let idle = Load{ wall: 1400, busy: 400, cores: 4, quota: 4, .. }
-    testing::expect(now.available(idle, reduced) == reduced)
+    let idle = Load{ wall: 1400, busy: 400, core_busy: 400, cores: 4, quota: 4, .. }
+    testing::expect(now.available(idle, 4) == 4)
+}
+
+test "a serial start and a drop both recover within the phase cap" {
+    var now = Load{ wall: 1, cores: 8, quota: 8, .. }
+    var b = Budget{ recent: now, limit: 4, .. }
+    now.wall += 200000
+    now.busy += 1600000
+    now.core_busy += 1600000
+    b->update(now)
+    testing::expect(b.workers == 1 && !b->resume())
+    now.wall += 500000
+    b->update(now)
+    testing::expect(b.workers == 1 && !b->resume())
+    now.wall += 200000
+    b->update(now)
+    testing::expect(!b->admits(0) && !b->admits(1))
+    testing::expect(b->resume() && b.workers == 4)
+    now.wall += 200000
+    now.quota = 1
+    b->update(now)
+    testing::expect(b.workers == 1 && !b->resume())
+    b->cap(2)
+    now.wall += 200000
+    now.quota = 8
+    b->update(now)
+    testing::expect(b->resume() && b.workers == 2)
 }
 
 test "unreadable samples and clocks or counters going backwards give one worker" {
-    let start = Load{ wall: 100, process: 50, busy: 200, cores: 4, quota: 4 }
+    let start = Load{ wall: 100, process: 50, busy: 200, cores: 4, quota: 4, .. }
     var now: Load = start
     testing::expect(start.available(now, 4) == 1)
     now.wall = 99
@@ -74,8 +148,8 @@ test "a macOS sample rejects a changed CPU count or a wrapped CPU counter" {
         testing::expect(b.workers == 1)
         return
     }
-    testing::expect(b.counters.len() > 3)
-    b.counters[3] = 0xffffffffffffffff
+    testing::expect(b.counters.len() > 4)
+    b.counters[4] = 0xffffffffffffffff
     testing::expect(sample(mut b.counters[0..]).cores == 0)
     var changed = List<u64>.filled(b.counters.len() + 1, 0)
     testing::expect(sample(mut changed[0..]).cores == 0)
@@ -87,10 +161,13 @@ test "only a fresh sample with no spare core warrants starting tests together on
     now.wall += 20000
     now.process = 20000
     now.busy = 60000
+    now.core_busy = 60000
     testing::expect(!start.busy_host(now))
     now.busy = 80000
+    now.core_busy = 80000
     testing::expect(start.busy_host(now))
     now.busy = 20000
+    now.core_busy = 20000
     now.quota = 1
     testing::expect(start.busy_host(now))
     now.wall = start.wall + 1000
@@ -112,7 +189,7 @@ fn workers_at_nice(exe: String, nice: String) usize {
     }
     let busy: u64 = u64.parse(String.over(result.stdout)) ?? 0
     let start = Load{ wall: 1, cores: 3, quota: 3, .. }
-    let now = Load{ wall: 100001, process: 100000, busy: busy, cores: 3, quota: 3 }
+    let now = Load{ wall: 100001, process: 100000, busy: busy, core_busy: busy, cores: 3, quota: 3 }
     return start.available(now, 3)
 }
 

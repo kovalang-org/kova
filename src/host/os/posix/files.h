@@ -1,5 +1,15 @@
 // ---- files ----
 
+int32_t kovac_host_output_mode(int32_t file, int32_t dir) {
+    struct stat st;
+    if (fstat(file, &st) || faccessat(dir, ".", W_OK | X_OK, 0)) return -errno;
+#ifdef KOVA_HOST_QUARANTINE
+    // Even an unchanged signed file can now require approval to launch.
+    if (fgetxattr(file, KOVA_HOST_QUARANTINE, NULL, 0, 0, 0) >= 0 || errno != ENOATTR) return -EPERM;
+#endif
+    return st.st_mode & 07777;
+}
+
 static atomic_flag kovac_host_batch_active = ATOMIC_FLAG_INIT;
 
 int32_t kovac_host_batch_enter(const uint8_t *path, size_t path_len) {
@@ -218,6 +228,13 @@ static int local_stat(const char *path, struct stat *st) {
     else if (S_ISLNK(st->st_mode) || !local_file(fd)) err = ENOTSUP;
     close(fd);
     return err;
+}
+
+bool kovac_host_root_owned(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0 || st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)) ||
+        !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return false;
+    return access(path, W_OK) != 0 && (errno == EACCES || errno == EPERM || errno == EROFS);
 }
 
 int32_t kovac_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t *out, size_t out_len) {

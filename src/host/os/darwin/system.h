@@ -11,6 +11,9 @@
 #include <sys/proc_info.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/xattr.h>
+
+#define KOVA_HOST_QUARANTINE "com.apple.quarantine"
 
 #define KOVA_HOST_FD_DIR "/dev/fd"
 #define KOVA_HOST_LOOK O_EVTONLY

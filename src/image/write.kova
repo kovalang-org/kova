@@ -2,6 +2,7 @@
 //! caller-owned output is changed on refusal. Only a `RequestWriter` gives parts out before the
 //! end: its owner drops them on refusal.
 
+import std::crypto
 import kova_compiler::host
 
 struct Writer {
@@ -10,6 +11,27 @@ struct Writer {
     limit: usize = MAX_PACKET,
     // Bytes its owner took away already.
     taken: usize = 0,
+}
+
+pub struct PassDigest {
+    pub key: [32]u8,
+    pub size: u32,
+}
+
+// The wire is self-delimiting. Include the field offsets too: a literal must never stand in for a
+// site, even one whose text happens to match the blanked bytes. The launch still uses the real
+// wire.
+pub fn pass_digest(p: Packet<Image>, index: u32) PassDigest!WireError {
+    let f: Fragment = p.rows.fragments()[usize(index)]
+    var out = Writer{ .. }
+    try p.rows.validate_fragment(f, p.data.len())
+    try out->rows(p.data, p.rows.sections(f), p.rows.symbols(f), p.rows.fixups(f), f.lines)
+    var wire: List<u8> = try (own out).finish()
+    let size = u32(wire.len())
+    if f.lines != null {
+        wire->append(p.bytes(f.lines))
+    }
+    return PassDigest{ key: crypto::sha256(wire), size: size }
 }
 
 pub fn encode_fragment(p: Packet<Image>, fragment: u32) List<u8>!WireError {
@@ -35,7 +57,7 @@ pub fn encode_fragment_rows(
     fixups: []Fixup,
 ) List<u8>!WireError {
     var out = Writer{ .. }
-    try out->rows(data, sections, symbols, fixups)
+    try out->rows(data, sections, symbols, fixups, null)
     return try (own out).finish()
 }
 
@@ -239,7 +261,7 @@ fn (out: mut Writer)->name(data: []u8, name: Name) !WireError {
 
 fn (out: mut Writer)->fragment(data: []u8, image: Image, f: Fragment) !WireError {
     try image.validate_fragment(f, data.len())
-    try out->rows(data, image.sections(f), image.symbols(f), image.fixups(f))
+    try out->rows(data, image.sections(f), image.symbols(f), image.fixups(f), null)
 }
 
 fn (out: mut Writer)->rows(
@@ -247,12 +269,20 @@ fn (out: mut Writer)->rows(
     sections: []Section,
     symbols: []Symbol,
     fixups: []Fixup,
+    lines: ?Span,
 ) !WireError {
     try out->records(sections.len(), SECTION_ROW)
     try out->records(symbols.len(), SYMBOL_ROW)
     try out->records(fixups.len(), FIXUP_ROW)
-    for s in sections {
+    for i, s in sections {
         try out->section_row(data, s)
+        if i == 1 && lines != null && lines.len != 0 {
+            let end = u32(out.bytes.len())
+            let bytes = Span{ start: end - s.bytes.len, len: s.bytes.len }
+            out.bytes->append(lines.view(data))
+            try rewrite_lines(mut out.bytes, bytes, Span{ start: end, len: lines.len }, 1, null)
+            out.bytes->keep_first(usize(end))
+        }
     }
     for s in symbols {
         try out->symbol_row(data, s)

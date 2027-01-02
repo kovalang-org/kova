@@ -424,8 +424,9 @@ struct ObjectPlan {
     cwd: String = "",
     out: String = "",
     input: ?ObjectInput = null,
-    lookup: ?TextLookup = null,
+    lookup: ?TextJob = null,
     text: ?TextMiss = null,
+    hit: ?String = null,
     record: ?String = null,
     trace: ?host::IncludeTrace = null,
     inputs: List<String> = List<String>.new(),
@@ -519,8 +520,11 @@ fn (batch: mut Objects)->run_window(
     let parallel_text: bool = (
         batch.by_text
         && batch.cache != null
-        && sources.len() > 1
-        && (sources[0].generated || host::running_target() == target::MACOS_ARM64)
+        && sources.len() != 0
+        && (
+            host::running_target() == target::MACOS_ARM64
+            || (sources.len() > 1 && sources[0].generated)
+        )
         && batch.independent_commands()
     )
     if parallel_text {
@@ -545,17 +549,26 @@ fn (batch: mut Objects)->run_window(
         }
         plans->push(own plan)
     }
-    // Only preprocessing is independent. Keep lookups and any publication in source order.
+    // The driver's plan has no source input. Overlap it with the preprocessors, but still share one
+    // observation per command and keep lookups and publication in source order.
     if workers > 1 {
+        var inputs = List<?TextInputs>.filled(plans.len(), null)
         taskgroup (io, limit: workers) {
-            for plan in mut plans {
-                if plan.lookup != null {
-                    spawn plan->preprocess(io)
+            for i, seen in mut inputs {
+                let probe: ?TextJob = plans[i].lookup
+                if probe != null {
+                    spawn probe.preprocess(mut seen, io)
+                }
+            }
+            if host::running_target() == target::MACOS_ARM64 && plans.len() != 0 {
+                let first_job: ?TextJob = plans[0].lookup
+                if first_job != null {
+                    if batch.tools->observe(first_job, false, io) == null {}
                 }
             }
         }
         for i, plan in mut plans {
-            batch->text_object(sources[i], mut plan, io)
+            batch->text_object(sources[i], mut plan, mem::replace(mut inputs[i], null), io)
         }
     } else if !parallel_text && misses > 1 && batch.independent_commands() {
         let cpu = io.cpu()
@@ -646,22 +659,17 @@ fn (batch: mut Objects)->prepare(
     if batch.by_text {
         var plan = ObjectPlan{ words: own words, env: own env, cwd: own cwd, out: own out, .. }
         if plan.env != null && batch.cache != null && source.path.ends_with(".c") {
-            // A text hit has no lookup trace for a finished program receipt.
-            batch.evidence.enabled = false
-            plan.lookup = TextLookup{
-                job: TextJob{
-                    words: plan.words.clone(),
-                    env: plan.env.clone(),
-                    cwd: plan.cwd.clone(),
-                    out: plan.out.clone(),
-                    sdk_version: batch.sdk_version.clone(),
-                    stop: compiler_stop(early),
-                },
-                ..
+            plan.lookup = TextJob{
+                words: plan.words.clone(),
+                env: plan.env.clone(),
+                cwd: plan.cwd.clone(),
+                out: plan.out.clone(),
+                sdk_version: batch.sdk_version.clone(),
+                stop: compiler_stop(early),
             }
             if !parallel {
-                plan->preprocess(io)
-                batch->text_object(source, mut plan, io)
+                let seen: ?TextInputs = plan.lookup.inputs(io)
+                batch->text_object(source, mut plan, own seen, io)
             }
         }
         return plan
@@ -782,6 +790,9 @@ fn (batch: mut Objects)->finish_object(
         plan->finish_text(batch.dir, source, io)
         var after = TextTools{ .. }
         plan->check_tool(mut after, io)
+    }
+    if batch.by_text && batch.evidence.enabled {
+        batch.evidence->apple_object(plan, source, io)
     }
     if plan.record != null && batch.cache != null {
         let name: String = object_token(io)

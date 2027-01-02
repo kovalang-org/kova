@@ -15,6 +15,8 @@
 int32_t kovac_host_launch_status(void);
 // Bit i: signal i of `kovac_host_set_launch_signal`'s three was ignored as the process started.
 uint8_t kovac_host_launch_mask(void);
+// Creation mask captured before the runtime starts, or -1 where not captured.
+int32_t kovac_host_creation_mask(void);
 // The inherited descriptors that stay open across exec, ascending.
 size_t kovac_host_launch_fd_count(void);
 int32_t kovac_host_launch_fd(size_t i);
@@ -206,8 +208,8 @@ int32_t kovac_host_file_size_set(uint64_t soft, uint64_t hard);
 // SIGXFSZ ignored, or at its default; whether it was ignored before.
 bool kovac_host_ignore_xfsz(bool ignored);
 
-// Linux: permission bits of the output, -errno if its directory isn't writable or on error.
 bool kovac_host_clone_range(int32_t dest, int32_t source, uint64_t start, uint64_t size);
+// POSIX: permission bits of the output, -errno if its directory isn't writable or on error.
 int32_t kovac_host_output_mode(int32_t file, int32_t dir);
 // Linux: a close-on-exec memory file: its descriptor, -errno (-ENOSYS elsewhere).
 int32_t kovac_host_memory_file(const char *name);
@@ -254,6 +256,8 @@ int32_t kovac_host_set_file_mode(int32_t fd, uint32_t mode);
 // The boot this is, in `id`'s 37 bytes: a UUID's 36 characters and a NUL. In `times`, the wall clock and the
 // time since the boot, in nanoseconds. False where the system can't tell.
 bool kovac_host_boot(uint8_t *id, size_t len, int64_t *times, size_t count);
+// A regular file or directory owned by root, neither group- nor world- nor caller-writable.
+bool kovac_host_root_owned(const char *path);
 // stat(2) of `path` through links, or fstat(2) of `fd` where it is 0 or more, into `out`'s seven
 // fields: the kind (0 block device, 1 character device, 2 directory, 3 pipe, 4 link, 5 file,
 // 6 socket, 7 whiteout, 10 other), the inode, the size, the modification time's seconds and

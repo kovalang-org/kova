@@ -8,7 +8,7 @@ must end alike: exit code, output, rewritten sources, verdicts, products byte fo
 function. Reuse must also be real: a command that starts over, or a mode that reuses too little, fails.
 
 modes:
-  receipts      Linux builds after an edit under cmd/ and with a dependency, at the usual reuse threshold
+  receipts      executable reuse on Linux and macOS, including edited C inputs
   packages      small roots sharing large path and Git dependencies and a cache, at the usual reuse threshold
   directed      fixed build regressions for edits to dependencies and generated code
   written       the edits below, most of them made to one program that has every kind of generated code, and the small
@@ -3113,6 +3113,88 @@ def library_receipt(kova, root):
     hit()
 
 
+def apple_receipts(kova, root):
+    """A hit leaves the signed file alone; a miss reproduces a clean build, warnings included."""
+    app = root / 'app'
+    product = app / 'kova-out/dev/app'
+    early, late = root / 'early', root / 'late'
+    for directory in (early, late):
+        directory.mkdir(parents=True)
+    env = dict(receipt_env(root), CPATH=f'{early}:{late}')
+    main = ('import c\n\n#c(never_blocks)\nfn main() u8 {\n    let unused: u8 = 4\n'
+            '    return c::answer()\n}\n')
+    manifest = holes.TOML.format('app')
+    header = late / 'value.h'
+    header.write_text('#define VALUE 1\n')
+    source = '#include <value.h>\nunsigned char answer(void) { return VALUE; }\n'
+    put(app, {'kova.toml': manifest + '\n[c]\nsources = ["answer.c"]\n', 'src/main.kova': main,
+              'c.h': 'unsigned char answer(void);\n', 'answer.c': source})
+
+    def build(*flags):
+        result = bounded([kova, 'build', *flags, '.'], cwd=app, env=env)
+        assert not result[0] and 'warning[unused-local]' in result[2], result
+        return result, product.read_bytes()
+
+    def pair():
+        before = product.stat().st_ino if product.exists() else None
+        result = build()
+        current = product.stat().st_ino
+        assert current != before, 'stale receipt'
+        assert build() == result and product.stat().st_ino == current, 'no receipt or lost warning'
+        assert build('--no-cache') == result, 'receipt differs from clean build'
+        return result[1]
+
+    original = pair()
+    stamp = header.stat()
+    header.write_text('#define VALUE 2\n')
+    os.utime(header, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    changed = pair()
+    assert changed != original
+    (early / header.name).write_text('#define VALUE 3\n')
+    assert pair() != changed
+    env['ANOTHER_INPUT'] = 'different'
+    pair()
+    wrapper = root / 'cc'
+    wrapper.write_text('#!/bin/sh\nexec /usr/bin/cc "$@"\n')
+    wrapper.chmod(0o755)
+    env['CC'] = str(wrapper)
+    build()
+    inode = product.stat().st_ino
+    build()
+    assert product.stat().st_ino != inode, 'trusted a user-owned compiler'
+    env['CC'] = '/usr/bin/cc'
+    pair()
+    developer = subprocess.check_output(['/usr/bin/xcode-select', '-p'], text=True).strip()
+    env['DEVELOPER_DIR'] = developer
+    pair()
+    # Switch the selection without changing the environment or the machine's xcode-select.
+    if developer.endswith('/Contents/Developer'):
+        selected = root / 'Developer'
+        selected.symlink_to(developer)
+        env['DEVELOPER_DIR'] = str(selected)
+        pair()
+        selected.unlink()
+        selected.symlink_to(root / 'missing')
+        assert bounded([kova, 'build', '.'], cwd=app, env=env)[0], 'stale developer selection'
+        env['DEVELOPER_DIR'] = developer
+    env['SDKROOT'] = subprocess.check_output(['/usr/bin/xcrun', '--show-sdk-path'], text=True).strip()
+    expected = pair()
+    product.unlink()
+    assert pair() == expected
+    product.write_bytes(expected[:-1] + bytes([expected[-1] ^ 1]))
+    assert pair() == expected
+    subprocess.run(['xattr', '-w', 'com.apple.quarantine', '0081;00000000;Test;', product], check=True)
+    assert pair() == expected
+    (app / 'kova.toml').write_text(manifest)
+    (app / 'c.h').write_text(source.replace('unsigned char', 'static inline unsigned char'))
+    before = pair()
+    (early / header.name).write_text('#define VALUE 4\n')
+    assert pair() != before
+    (app / 'c.h').unlink()
+    (app / 'src/main.kova').write_text('fn main() u8 {\n    let unused: u8 = 4\n    return 1\n}\n')
+    pair()
+
+
 def receipts(lanes):
     """Keep the cache, executable and working directory across the edit. Only observe the build."""
     def compare(target):
@@ -3482,10 +3564,10 @@ def main(argv=None):
     parser.add_argument('--names', type=int, default=0, metavar='N', help='compare what the names mean too, in N files of each edited program, one at a time (the mode names: 2)')
     parser.add_argument('-v', '--verbose', action='store_true')
     args = parser.parse_args(argv)
-    if sys.platform != 'linux':
+    if sys.platform not in ('linux', 'darwin'):
         modes = [mode for mode in args.modes if mode.partition('=')[0] != 'receipts']
         if modes != args.modes:
-            print('receipts: not run: only Linux reuses the executable')
+            print('receipts: not run: needs Linux or macOS')
         if not modes:
             return 1
         args.modes = modes
@@ -3524,6 +3606,9 @@ def main(argv=None):
                 with tempfile.TemporaryDirectory(dir=lanes.work) as folder:
                     root = Path(folder)
                     compiler = lanes.kova
+                    if sys.platform == 'darwin':
+                        apple_receipts(compiler, root)
+                        continue
                     if SHELL_HOST:
                         import verify_switch
                         compiler = verify_switch.private_release(compiler, compiler.with_name('kova-runtime'), root / 'release')

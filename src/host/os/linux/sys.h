@@ -87,12 +87,6 @@ bool kovac_host_clone_range(int32_t dest, int32_t source, uint64_t start, uint64
     return size && ioctl(dest, FICLONERANGE, &range) == 0;
 }
 
-int32_t kovac_host_output_mode(int32_t file, int32_t dir) {
-    struct stat st;
-    if (fstat(file, &st) || faccessat(dir, ".", W_OK | X_OK, 0)) return -errno;
-    return st.st_mode & 07777;
-}
-
 int32_t kovac_host_memory_file(const char *name) {
     const int fd = memfd_create(name, MFD_CLOEXEC);
     return fd < 0 ? -errno : fd;

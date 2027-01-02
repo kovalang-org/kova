@@ -26,6 +26,12 @@ static bool kovac_host_helper(const char *command) {
            strcmp(command, NATIVE_HELPER) == 0 || strcmp(command, "--internal-parent-guard") == 0;
 }
 
+static int32_t creation_mask = -1;
+
+int32_t kovac_host_creation_mask(void) {
+    return creation_mask;
+}
+
 int32_t kovac_host_launch_status(void) {
     return kovac_host_launch.status;
 }

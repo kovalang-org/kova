@@ -2,11 +2,14 @@
 //! doesn't average away a neighbour that just started.
 import c
 import std
+import std::math
 
 struct Load {
     wall: u64 = 0,
     process: u64 = 0,
     busy: u64 = 0,
+    // The busier sibling of each physical core.
+    core_busy: u64 = 0,
     cores: u64 = 0,
     quota: u64 = 0,
 }
@@ -24,6 +27,7 @@ fn sample(data: mut []u64) Load {
         wall: monotonic_ns() / 1000,
         process: process / 1000,
         busy: data[2],
+        core_busy: data[3],
         cores: data[0],
         quota: data[1],
     }
@@ -38,6 +42,7 @@ fn (before: Load).comparable(now: Load) bool {
         && now.cores == before.cores
         && now.wall > before.wall
         && now.busy >= before.busy
+        && now.core_busy >= before.core_busy
         && now.process >= before.process
     )
 }
@@ -67,30 +72,41 @@ fn (before: Load).available(now: Load, limit: usize) usize {
         return 1
     }
     let elapsed: u64 = now.wall - before.wall
-    let busy: u64 = now.busy - before.busy
-    let process: u64 = now.process - before.process
-    var others: u64 = 0
+    let cores: u64 = math::min(now.cores, now.quota)
+    if limit <= 1 {
+        return 1
+    }
     // A long body or serial setup can outlast two sample periods. Start a fresh interval without
     // granting new workers or retiring the existing ones for the entire phase. A tighter quota
     // still applies immediately.
-    if elapsed <= STALE_US && busy > process {
-        let other: u64 = busy - process
-        others = other / elapsed
-        if other % elapsed * 2 >= elapsed {
-            others += 1
+    var others: u64 = 0
+    if elapsed <= STALE_US {
+        let process: u64 = now.process - before.process
+        let busy: u64 = now.busy - before.busy
+        let core_busy: u64 = now.core_busy - before.core_busy
+        if busy > process {
+            // As if each busy CPU were a core, to the nearest one.
+            let apart: u64 = busy - process
+            others = apart / elapsed
+            if apart % elapsed * 2 >= elapsed {
+                others += 1
+            }
+            // Siblings that are both busy share a core. Our own threads took at most a core each,
+            // which alone would credit us with a whole one where we share it, and a wide build
+            // would never give way. But two of their threads take at least one core.
+            var together: u64 = apart / 2
+            if core_busy > process && core_busy - process > together {
+                together = core_busy - process
+            }
+            if together != 0 {
+                others = math::min(others, (together - 1) / elapsed + 1)
+            }
         }
     }
-    var cores: u64 = now.cores
-    if now.quota < cores {
-        cores = now.quota
-    }
-    if cores <= others || limit <= 1 {
+    if cores <= others {
         return 1
     }
-    if cores - others < u64(limit) {
-        return usize(cores - others)
-    }
-    return limit
+    return usize(math::min(cores - others, u64(limit)))
 }
 
 pub struct Budget {
@@ -98,6 +114,8 @@ pub struct Budget {
     older: Load = Load{ .. },
     recent: Load = Load{ .. },
     pub workers: usize = 1,
+    limit: usize = 1,
+    growing: bool = false,
 }
 
 #c(never_blocks)
@@ -154,6 +172,8 @@ pub fn (b: mut Budget)->refresh() {
 
 pub fn (b: mut Budget)->start(limit: usize) {
     b.workers = 1
+    b.limit = limit
+    b.growing = false
     if b.recent.cores == 0 || limit <= 1 {
         return
     }
@@ -180,21 +200,44 @@ pub fn (b: mut Budget)->start_tools(limit: usize) {
     }
 }
 
-pub fn (b: mut Budget)->lower() {
-    if b.recent.cores == 0 || b.workers == 1 {
-        return
+pub fn (b: mut Budget)->cap(limit: usize) {
+    b.limit = math::min(b.limit, limit)
+    b.workers = math::max(1, math::min(b.workers, b.limit))
+}
+
+fn (b: mut Budget)->update(now: Load) {
+    var limit: usize = b.limit
+    if now.wall > b.recent.wall + STALE_US {
+        limit = b.workers
     }
-    let wall: u64 = monotonic_ns() / 1000
-    if wall < b.recent.wall {
-        b.workers = 1
-    } else if wall - b.recent.wall >= 200000 {
-        let now: Load = sample(mut b.counters[0..])
-        b.workers = b.recent.available(now, b.workers)
-        b.older = b.recent
-        b.recent = now
+    let next: usize = b.recent.available(now, limit)
+    b.growing = next > b.workers
+    b.workers = next
+    b.older = b.recent
+    b.recent = now
+}
+
+// On a drop only the surplus ranks leave. On a rise finish outstanding batches and join before
+// starting a wider group: no idle helpers, no overlapping workspaces.
+pub fn (b: mut Budget)->admits(rank: usize) bool {
+    if !b.growing && b.recent.cores != 0 && b.limit > 1 {
+        let wall: u64 = monotonic_ns() / 1000
+        if wall < b.recent.wall {
+            b.workers = 1
+        } else if wall - b.recent.wall >= 200000 {
+            let now: Load = sample(mut b.counters[0..])
+            b->update(now)
+        }
     }
+    return !b.growing && rank < b.workers
+}
+
+pub fn (b: mut Budget)->resume() bool {
+    let grew: bool = b.growing
+    b.growing = false
+    return grew
 }
 
 pub fn Budget.fixed(workers: usize) Budget {
-    return Budget{ workers: workers, .. }
+    return Budget{ workers: workers, limit: workers, .. }
 }

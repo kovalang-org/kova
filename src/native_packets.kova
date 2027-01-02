@@ -140,60 +140,84 @@ fn (b: mut NativeBackend)->finish_release(
             roots->push(i)
         }
     }
-    var work = List<usize>.new()
+    let count: usize = spent.built.len()
+    for spent.built.len() != 0 {
+        let job: ?QueuedBody = spent.built->pop()
+        bodies.jobs[spent.built.len()] = own job
+    }
+    var first: usize = 0
+    var fragment: usize = 0
     if packets {
         if settings.packet_order != PacketOrder.Auto {
             // Exercise the merge even on a small test fixture.
             budget = host::Budget.fixed(2)
         } else {
-            budget->start(spent.built.len() / WRITTEN_BODIES)
+            budget->start(count / WRITTEN_BODIES)
+            // Write directly until helpers can join. Predict only the remaining imports.
+            for budget.workers == 1 {
+                if first == roots.len() {
+                    if !bodies->next_imports(out.out, mut fragment, mut roots) {
+                        return
+                    }
+                    first = 0
+                }
+                if first % 8 == 0 && !budget->admits(0) {
+                    budget->resume()
+                    break
+                }
+                try b->emit_body(roots[first], mut bodies, mut out)
+                first += 1
+            }
         }
         if budget.workers > 1 {
-            work = bodies.predict(spent.built, roots, out.out, settings.packet_order)
+            let work: List<usize> = bodies.predict(roots[first..], out.out, settings.packet_order)
             var worth: usize = work.len()
             if settings.packet_order == PacketOrder.Auto {
                 worth /= WRITTEN_BODIES
             }
-            if worth < budget.workers {
-                budget.workers = worth
+            budget->cap(worth)
+            if budget.workers > 1 {
+                b.prepare_packets(mut bodies, work, own budget, settings, out.direct_code, cpu)
             }
         }
     }
-    for spent.built.len() != 0 {
-        let job: ?QueuedBody = spent.built->pop()
-        bodies.jobs[spent.built.len()] = own job
-    }
-    if budget.workers > 1 {
-        b.prepare_packets(mut bodies, work, own budget, settings, out.direct_code, cpu)
-    }
-    for i in roots {
+    for i in roots[first..] {
         try b->emit_body(i, mut bodies, mut out)
     }
-    try b->emit_reached(0, mut bodies, mut out)
+    try b->emit_reached(fragment, mut bodies, mut out)
+}
+
+fn (bodies: ReleaseBodies).pending(i: usize) ReleaseJob in bodies {
+    let body: ?QueuedBody = bodies.jobs[i]
+    if body == null {
+        panic("release body already written")
+    }
+    return body.job
 }
 
 // Include imports from code already written (startup, recipes and witnesses). Cleanup steps don't
 // have graphs yet; a body only they need is made on demand.
 fn (bodies: ReleaseBodies).predict(
-    jobs: []QueuedBody,
-    roots: List<usize>,
+    roots: []usize,
     packet: image::Packet<image::Image>,
     order: PacketOrder,
 ) List<usize> {
     var index = Map<opt::Code, usize>.new()
-    for i, body in jobs {
-        index->put(body.job.target(), i)
+    for i, body in bodies.jobs {
+        if body != null {
+            index->put(body.job.target(), i)
+        }
     }
-    var work: List<usize> = roots.clone()
+    var work = List<usize>.from(roots)
     for i in roots {
-        index->remove(jobs[i].job.target())
+        index->remove(bodies.pending(i).target())
     }
     for f in packet.rows.fragments() {
         for symbol in packet.rows.symbols(f) {
             match symbol.linkage {
                 image::Linkage.Imported => {
                     let i: ?usize = bodies.held.get(release_name(packet, symbol.linkage.name))
-                    if i != null && index->remove(jobs[i].job.target()) != null {
+                    if i != null && index->remove(bodies.pending(i).target()) != null {
                         work->push(i)
                     }
                 }
@@ -203,7 +227,7 @@ fn (bodies: ReleaseBodies).predict(
     }
     var at: usize = 0
     for at < work.len() && index.len() != 0 {
-        let job: ReleaseJob = jobs[work[at]].job
+        let job: ReleaseJob = bodies.pending(work[at])
         at += 1
         for inst in job.graph.inst_rows() {
             let op: core::Op = inst.op
@@ -251,7 +275,7 @@ fn (b: NativeBackend).prepare_packets(
     direct_code: bool,
     cpu: std::Cpu,
 ) {
-    let workers: usize = budget.workers
+    var workers: usize = budget.workers
     let queue = std::Mutex<PacketQueue>.new(
         PacketQueue{
             budget: own budget,
@@ -260,11 +284,24 @@ fn (b: NativeBackend).prepare_packets(
             ..
         },
     )
-    taskgroup (cpu) {
-        for rank in 1..<workers {
-            spawn make_packets(
+    for {
+        taskgroup (cpu) {
+            for rank in 1..<workers {
+                spawn make_packets(
+                    queue,
+                    rank,
+                    work,
+                    bodies.layouts,
+                    b.inputs,
+                    b.bindings,
+                    b.layout,
+                    settings,
+                    direct_code,
+                )
+            }
+            make_packets(
                 queue,
-                rank,
+                0,
                 work,
                 bodies.layouts,
                 b.inputs,
@@ -274,17 +311,12 @@ fn (b: NativeBackend).prepare_packets(
                 direct_code,
             )
         }
-        make_packets(
-            queue,
-            0,
-            work,
-            bodies.layouts,
-            b.inputs,
-            b.bindings,
-            b.layout,
-            settings,
-            direct_code,
-        )
+        lock mut queue {
+            if !queue.budget->resume() {
+                break
+            }
+            workers = queue.budget.workers
+        }
     }
     lock mut queue {
         mem::swap(mut bodies.jobs, mut queue.jobs)
@@ -317,9 +349,8 @@ fn make_packets(
     for {
         let first: usize
         lock mut queue {
-            queue.budget->lower()
             first = queue.next
-            if rank >= queue.budget.workers || first == work.len() {
+            if first == work.len() || !queue.budget->admits(rank) {
                 return
             }
             for queue.next < work.len() && batch.len() < 8 {

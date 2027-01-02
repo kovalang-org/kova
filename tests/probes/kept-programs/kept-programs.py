@@ -1035,7 +1035,7 @@ def release_program():
 
 
 def edited_side():
-    """The first body edit after a whole build needs just the system link."""
+    """The first body edit after a whole build needs at most the system link."""
     tracer = shutil.which('strace')
     if not tracer or sys.platform != 'linux':
         return
@@ -1058,7 +1058,6 @@ def edited_side():
         assert ran.returncode == 0, ran
         commands = [line for line in trace.read_text().splitlines() if 'execve(' in line]
         assert not any(re.search(r'"-(?:c|E|r)"', line) for line in commands), commands
-        assert any('"-o"' in line for line in commands), commands
         clean = run(app, 'build', '--no-cache', '--out-dir=clean', env=on)
         assert ran.stderr == clean[1], (ran, clean)
         assert (app / 'kova-out/dev/big').read_bytes() == (app / 'clean/big').read_bytes()
@@ -1370,11 +1369,23 @@ def one_or_several():
         run(at, 'check', '--no-cache')  # formats what this wrote
     hashes = work / 'hashes'
 
+    # macOS won't cache passes through a symlink. Pin the concrete runtime of a development
+    # install just as the target runner does, even when running this probe directly.
+    runtime = Path(kova).resolve().with_name('kova-runtime')
+    pins = {}
+    if sys.platform == 'darwin' and runtime.is_symlink():
+        root = Path(__file__).resolve().parents[3]
+        sys.path.insert(0, str(root / 'tools/gate'))
+        import verify_switch
+        pins = verify_switch.runtime(root, runtime.resolve(strict=True).parents[1])
+
     def made(at, command, workers, edits):
         """Of each command in turn: what it says, how much it links, how many functions `workers` made, its image, what
         it leaves in the package and what it keeps."""
         out, before = [], {path: (at / path).read_text() for edit in edits for path in edit}
         env = ON | {'KOVA_INTERNAL_CODE_WORKERS': str(workers), 'KOVA_INTERNAL_REUSE_REPORT': '1', 'KOVA_INTERNAL_RESULT_HASHES': str(hashes)}
+        if command == ('test',):
+            env.update(pins)
         hashed = command[-1] in FLAGS
         if not hashed:  # the kept file has the image; with these lines the tests run again, whatever passed
             del env['KOVA_INTERNAL_RESULT_HASHES']

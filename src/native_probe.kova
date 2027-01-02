@@ -269,6 +269,7 @@ fn (w: mut NativePipeline)->write_image(
     }
     w.native->begin_image(settings)
     w.native.bindings.pic = plan.system_link
+    w.native.bindings.pass_lines = tests && !plan.release
     w.native.bindings.hosted = (
         plan.building_pack == std_assets::PackForm.Hosted || (settings.llvm && w.hosted)
     )
@@ -751,13 +752,17 @@ fn (w: mut NativePipeline)->probe_entries(
         && !cells::plans_backwards()
     )
     // At one worker, keep the direct development path: no queue or packet copies.
-    if parallel && !out.release && settings.packet_order == PacketOrder.Auto {
+    let adaptive: bool = parallel && !out.release && settings.packet_order == PacketOrder.Auto
+    if adaptive {
         out.budget->start(worker_limit(false, usize(count) / LOWERED_BODIES))
         parallel = out.budget.workers > 1
     }
     var work = LowerQueue{ budget: host::Budget.fixed(1), .. }
     var rows = List<u32>.new()
     for nth in 0..<count {
+        if adaptive && !parallel && nth % 8 == 0 && !out.budget->admits(0) {
+            parallel = out.budget->resume()
+        }
         let row: u32 = cells::turn(nth, count)
         let reader: cells::Reader = cells::Reader.begin()
         let job: core::PlanEntry = w.plan.entry(row)
@@ -965,12 +970,7 @@ fn (q: mut LowerQueue)->publish(row: u32, body: own LoweredBody) {
 
 // The caller (rank zero) always drains the queue, including after a drop to one.
 fn (q: mut LowerQueue)->claim(rank: usize, count: usize) ?usize {
-    if q.budget.workers == 1 {
-        q.budget->refresh()
-    } else {
-        q.budget->lower()
-    }
-    if rank >= q.budget.workers || q.next == count {
+    if q.next == count || !q.budget->admits(rank) {
         return null
     }
     let first: usize = q.next
@@ -1000,15 +1000,12 @@ fn (w: mut NativePipeline)->lower_entries(
     } else {
         // Packed definitions can leave too few actual jobs. Publish these directly too.
         let worth: usize = work.rows.len() / LOWERED_BODIES
-        if worth < out.budget.workers {
-            out.budget.workers = worth
-        }
+        out.budget->cap(worth)
         if worth < 2 {
             work.rows->clear()
-            out.budget.workers = 1
         }
     }
-    let workers: usize = out.budget.workers
+    var workers: usize = out.budget.workers
     work.budget = mem::replace(mut out.budget, host::Budget.fixed(1))
     let entries: List<usize> = mem::replace(mut work.rows, List<usize>.new())
     if settings.probe_workers != null {
@@ -1017,28 +1014,30 @@ fn (w: mut NativePipeline)->lower_entries(
     }
     work.jobs = List<?LoweredBody>.filled(usize(w.plan.entry_count()), null)
     let queue = std::Mutex<LowerQueue>.new(own work)
-    var helpers = List<NativePipeline>.new()
-    // Lowering swaps the plan into its type workspace and can append local foreign shapes.
-    // Development also emits on these threads, so needs the bindings and the same target-specific
-    // emitter setup as the caller.
-    for _ in 1..<workers {
-        var other = NativePipeline.new(w.plan.width)
-        other.plan = w.plan.clone()
-        if !out.release {
-            other.native->begin_image(settings)
-            other.native.bindings = w.native.bindings.clone()
-        }
-        other.native.inputs = w.native.inputs.clone()
-        other.lower->explicit_addresses(settings.plan.explicit_addresses)
-        helpers->push(own other)
-    }
     cells::reads_unknown()
-    taskgroup (cpu) {
-        for let other = helpers->pop() {
-            let rank: usize = helpers.len() + 1
-            spawn (own other).help_lower(queue, rank, entries, m, settings, targets, out)
+    for {
+        taskgroup (cpu) {
+            // Lowering can append local foreign shapes to the plan. Development also emits here, so
+            // each helper needs its own bindings and the caller's target settings.
+            for rank in 1..<workers {
+                var other = NativePipeline.new(w.plan.width)
+                other.plan = w.plan.clone()
+                if !out.release {
+                    other.native->begin_image(settings)
+                    other.native.bindings = w.native.bindings.clone()
+                }
+                other.native.inputs = w.native.inputs.clone()
+                other.lower->explicit_addresses(settings.plan.explicit_addresses)
+                spawn (own other).help_lower(queue, rank, entries, m, settings, targets, out)
+            }
+            w->lower_batch(queue, 0, entries, m, settings, targets, out)
         }
-        w->lower_batch(queue, 0, entries, m, settings, targets, out)
+        lock mut queue {
+            if !queue.budget->resume() {
+                break
+            }
+            workers = queue.budget.workers
+        }
     }
     if cpu.cancelled() || cpu.timed_out() {
         return NativeFault.Refused{ row: STARTUP, reason: "function lowering stopped" }

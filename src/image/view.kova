@@ -112,6 +112,7 @@ fn stored_storage(head: u32) Storage {
 // name counts, so check the current limit even on a cache hit.
 pub struct NameCache {
     pub keep_lines: bool = false,
+    pub movable: bool = false,
     pub limit: usize = usize.MAX,
     // Only the index needs a slot for every saved name. A small edit copies very few.
     pub by_id: List<u32> = List<u32>.new(),
@@ -286,6 +287,7 @@ pub fn read_stored(
         let lines: Span = try r->take(data, n)
         if cache.keep_lines {
             f.lines = try p->append_bytes(lines.view(data))
+            f.movable = cache.movable
         }
     }
     p.rows.fragments_->push(f)
@@ -304,40 +306,51 @@ pub fn reserve_stored(p: mut Packet<Image>, room: [4]usize) {
 // No other bytes change, including any literal spelling of a site.
 pub fn move_lines(p: mut Packet<Image>, before: u32, today: u32) !WireError {
     let f: Fragment = p.rows.fragments_[p.rows.fragments_.len() - 1]
-    if f.lines == null || f.sections.len < 2 {
+    if !f.movable || f.lines == null || f.sections.len < 2 {
         return WireError.BadWire
     }
     let section: Section = p.rows.sections(f)[1]
     if section.permissions != Permissions.ReadOnly {
         return WireError.BadWire
     }
-    let fields = usize(f.lines.start)
-    let start = usize(section.bytes.start)
-    let limit: usize = start + usize(section.bytes.len)
+    try rewrite_lines(mut p.data, section.bytes, f.lines, before, today)
+}
+
+// The pass key blanks the same digits in a private copy, keeping their width.
+fn rewrite_lines(data: mut []u8, bytes: Span, lines: Span, before: u32, today: ?u32) !WireError {
+    let fields = usize(lines.start)
+    let start = usize(bytes.start)
+    let limit: usize = start + usize(bytes.len)
     var end: usize = start
-    for i in 0..<(usize(f.lines.len) / 4) {
+    for i in 0..<(usize(lines.len) / 4) {
         let at: usize = fields + i * 4
-        let first: usize = start + usize(u32.from_little_endian(p.data[at..<(at + 4)]))
-        if first <= end || first >= limit || p.data[first - 1] != ':' {
+        let first: usize = start + usize(u32.from_little_endian(data[at..<(at + 4)]))
+        if first <= end || first >= limit || data[first - 1] != ':' {
             return WireError.BadWire
         }
         end = first
         var line: u64 = 0
-        for end < limit && p.data[end] >= '0' && p.data[end] <= '9' {
-            line = line * 10 + u64(p.data[end] - '0')
+        for end < limit && data[end] >= '0' && data[end] <= '9' {
+            line = line * 10 + u64(data[end] - '0')
             if line > u64(u32.MAX) {
                 return WireError.BadWire
             }
             end += 1
         }
-        if end == limit || p.data[end] != ':' || line < u64(before) {
+        if end == limit || data[end] != ':' || line < u64(before) {
             return WireError.BadWire
+        }
+        if today == null {
+            for pos in first..<end {
+                data[pos] = '0'
+            }
+            continue
         }
         var value: u64 = line - u64(before) + u64(today)
         var pos: usize = end
         for value != 0 && pos > first {
             pos -= 1
-            p.data[pos] = '0' + u8(value % 10)
+            data[pos] = '0' + u8(value % 10)
             value /= 10
         }
         if pos != first || value != 0 {

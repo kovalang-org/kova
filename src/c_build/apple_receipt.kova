@@ -1,0 +1,542 @@
+//! An Apple link has no syscall trace. Recreate each preprocessor job, including checks which
+//! produced no linked object. For the link, ld itself reports both inputs and failed lookups.
+import std
+import std::crypto
+import std::fs
+import std::mem
+import std::path
+import kova_compiler::host
+import kova_compiler::package
+import kova_compiler::store
+import kova_compiler::target
+
+pub fn apple_flags(release: bool, io: std::Io) ?Flags {
+    let env: List<String> = host::environment()
+    let words: List<String>!std::IoError = host::c_command(env, release, false, false, io)
+    if (
+        host::running_target() != target::MACOS_ARM64
+        || words.error != null
+        || !cacheable_environment(env)
+        || compile_start(words) != words.len()
+        || words.contains("-fuse-ld=lld")
+        || host::env_value(env, "TOOLCHAINS") != null
+        || host::find_program(env, "xcrun", io) != "/usr/bin/xcrun"
+    ) {
+        return null
+    }
+    let driver: ?String = host::find_program(env, words[0], io)
+    if driver == null || !driver.starts_with("/usr/bin/") || !trusted_driver(driver, io) {
+        return null
+    }
+    var cc: List<String> = own words
+    cc[0] = own driver
+    return Flags{ cc: own cc, machine: native_flags(target::MACOS_ARM64), release: release, .. }
+}
+
+// A package primary has no saved text. A generated primary uses either a private include link or
+// (for the name probe) an absolute #include. Never take command options from a receipt.
+fn (e: mut Evidence)->apple_job(name: String, root: String, text: String, key: []u8) {
+    for word in [name, root, text] {
+        e.apple->append(u32.to_little_endian(u32(word.len())))
+        e.apple->append(word)
+    }
+    e.apple->append(crypto::sha256(key))
+    if e.apple.len() > store::MAX_PAYLOAD {
+        e.enabled = false
+    }
+}
+
+fn (e: mut Evidence)->apple_object(plan: ObjectPlan, source: SourceJob, io: std::Io) {
+    let key: String = plan.hit ?? (plan.record ?? "")
+    if key == "" || source.in_std || source.shown != null || source.flags.len() != 0 {
+        e.enabled = false
+        return
+    }
+    if !source.generated {
+        e->apple_job(source.path, plan.cwd, "", key)
+        return
+    }
+    let file = "${plan.cwd}/${source.path}"
+    let text: String!std::IoError = package::read_file(file, io)
+    let root: ?String!std::IoError = fs::readlink("${file}.include", io)
+    if text.error != null || root.error != null || root == null || text == "" {
+        e.enabled = false
+        return
+    }
+    e->apple_job(source.path, root, text, key)
+}
+
+fn (e: mut Evidence)->apple_link(
+    argv: []String,
+    flags: Flags,
+    env: List<String>,
+    scratch: String,
+    io: std::Io,
+) host::RunResult!SystemLinkError {
+    let tools: ?store::Key = flags.apple_tools(io)
+    let before: Map<String, FileDigest> = link_candidates(argv, env)
+    let report = "${scratch}/link.deps"
+    var words: List<String> = argv.clone()
+    words->append(["-Xlinker", "-dependency_info", "-Xlinker", report.clone()])
+    // The actual driver must agree with the plan and tools observed before the link.
+    let log = "${scratch}/link.options"
+    var entries: List<String> = env.clone()
+    entries->append(["CC_PRINT_OPTIONS=1", "CC_PRINT_OPTIONS_FILE=${log}"])
+    let options = host::RunOptions{ env: own entries, .. }
+    let ran: host::RunResult!host::RunError = host::run_tool(words, options, io)
+    if ran.error != null || ran.term != host::Term.Exited{ code: 0 } {
+        e.enabled = false
+        let plain: host::RunResult!host::RunError = host::run_tool(
+            argv,
+            host::RunOptions{ env: env.clone(), .. },
+            io,
+        )
+        if plain.error != null {
+            return SystemLinkError.Tool{ why: plain.error }
+        }
+        return plain
+    }
+    e.enabled = false
+    let deps: String!std::IoError = package::read_file(report, io)
+    let plan: String!std::IoError = package::read_file(log, io)
+    if (
+        tools == null
+        || deps.error != null
+        || plan.error != null
+        || !plan.starts_with("[Logging clang options]\n")
+        || flags.link_identity(quoted_words(plan), io) != tools
+    ) {
+        return ran
+    }
+    let inputs: ?String = link_lookups(deps, argv, scratch)
+    if inputs == null {
+        return ran
+    }
+    let key: ?store::Key = apple_inputs(tools, inputs, before, io)
+    if key != null {
+        e.bytes->append([2, u8(flags.release)])
+        e.bytes->append(key)
+        e.bytes->append(u32.to_little_endian(u32(inputs.len())))
+        e.bytes->append(inputs)
+        e.bytes->append(mem::replace(mut e.apple, List<u8>.new()))
+        e.enabled = e.bytes.len() <= store::MAX_PAYLOAD
+    }
+    return ran
+}
+
+// ld's dependency_info is a version, input and not-found records, then the output. Only the private
+// objects we supplied can be omitted: their producers are proved separately.
+fn link_lookups(deps: String, argv: []String, scratch: String) ?String {
+    if deps.len() == 0 {
+        return null
+    }
+    let header: ?std::Cut = deps[1..].cut("\0")
+    if !deps.starts_with("\0@(#)PROGRAM:ld ") || header == null {
+        return null
+    }
+    var out = ""
+    var system = false
+    var misses = false
+    for row in header.after.split("\0") {
+        if row == "" {
+            return null
+        }
+        let file: String = row[1..]
+        if row[0] == 0x40 {
+            if file == "${scratch}/program" && system && misses && deps.ends_with("${row}\0") {
+                return out
+            }
+            return null
+        }
+        if (row[0] != 0x10 && row[0] != 0x11) || !path::is_absolute(file) {
+            return null
+        }
+        if is_within(scratch, file) {
+            if row[0] != 0x10 || !argv.contains(file) || !file.ends_with(".o") {
+                return null
+            }
+        } else {
+            if row[0] == 0x11 {
+                misses = true
+            } else if file.ends_with("/libSystem.tbd") || file.ends_with("/libSystem.dylib") {
+                system = true
+            }
+            out->append("${row}\0")
+        }
+    }
+    return null
+}
+
+fn (flags: Flags).apple_tools(io: std::Io) ?store::Key {
+    var words: List<String> = flags.link_words()
+    words->append([
+        "-###",
+        "-o",
+        "program",
+        "-Wl,-dead_strip",
+        "/usr/bin/clang",
+        "-Wl,-dependency_info,report",
+    ])
+    let options = host::RunOptions{ env: host::tool_env(host::environment()), .. }
+    let run: host::RunResult!host::RunError = host::run_tool(words, options, io)
+    if run.error != null || run.term != host::Term.Exited{ code: 0 } {
+        return null
+    }
+    let plan = String.over(run.stderr)
+    if !plan.starts_with("Apple clang version ") || plan.contains("Configuration file:") {
+        return null
+    }
+    return flags.link_identity(quoted_words(plan), io)
+}
+
+fn (flags: Flags).link_identity(args: []String, io: std::Io) ?store::Key {
+    // system_words supplies the block from -dead_strip through the dependency report. Its objects
+    // and libraries have separate evidence. Bind every word the driver added around it.
+    let start: ?usize = args.index_of("-dead_strip")
+    let end: ?usize = args.index_of("-dependency_info")
+    let out: ?usize = args.index_of("-o")
+    if (
+        start == null
+        || end == null
+        || out == null
+        || out + 1 >= start
+        || start >= end
+        || end + 1 >= args.len()
+    ) {
+        return null
+    }
+    let at: ?usize = args.index_of("-syslibroot")
+    if at == null || at + 1 >= args.len() || !args[0].ends_with("/ld") {
+        return null
+    }
+    let tools: String = path::dirname(args[0])
+    let sdk: String = args[at + 1]
+    if (
+        !path::is_absolute(sdk)
+        || !host::executable(args[0])
+        || !host::executable("${tools}/clang")
+        || (
+            tools != "/Library/Developer/CommandLineTools/usr/bin"
+            && !(
+                tools.starts_with("/Applications/")
+                && tools.ends_with(
+                    "/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin",
+                )
+            )
+        )
+    ) {
+        return null
+    }
+    var key = store::KeyBuilder.new([32]u8.filled(0), "Apple link", "1")
+    for i, arg in args {
+        if i != out + 1 && (i < start || i > end + 1) {
+            key->add(arg)
+        }
+    }
+    let developer: String = (
+        tools
+        .trim_suffix("/usr/bin")
+        .trim_suffix("/Toolchains/XcodeDefault.xctoolchain")
+    )
+    let binaries: [_]String = [
+        flags.cc[0].clone(),
+        "${tools}/clang",
+        args[0].clone(),
+        "${tools}/../lib/libLTO.dylib",
+        "${tools}/../lib/libtapi.dylib",
+        "${tools}/../lib/libcodedirectory.dylib",
+        "${tools}/../lib/libswiftDemangle.dylib",
+        "/usr/bin/codesign",
+        "/usr/bin/xcrun",
+        "${developer}/usr/lib/libxcrun.dylib",
+    ]
+    var checked = Set<String>.new()
+    for binary in binaries {
+        if !tool_identity(binary, mut key, mut checked, io) {
+            return null
+        }
+    }
+    let settings: store::Key!DigestError = file_digest("${sdk}/SDKSettings.json", null)
+    if settings.error != null {
+        return null
+    }
+    key->add(settings)
+    // A missing search directory can be skipped wholesale, with no failed file probes.
+    for arg in args {
+        if arg.starts_with("-L") || arg.starts_with("-F") {
+            if !path::is_absolute(arg[2..]) {
+                return null
+            }
+            for dir in [arg[2..], "${sdk}${arg[2..]}"] {
+                let st: Stamp!StatError = stat_path(dir)
+                if st.error == StatError.Missing {
+                    key->add("")
+                } else if st.error != null || st.kind != KIND_DIRECTORY {
+                    return null
+                } else {
+                    key->add(u64.to_little_endian(st.inode))
+                }
+            }
+        }
+    }
+    return key.finish()
+}
+
+// /Applications itself may be admin-writable. Replacing a whole bundle by rename changes the tools'
+// identities; changing a file in place must require root, starting at the bundle itself.
+fn tool_identity(
+    file: String,
+    key: mut store::KeyBuilder,
+    checked: mut Set<String>,
+    io: std::Io,
+) bool {
+    let real: ?String!std::IoError = fs::realpath(file, io)
+    if real.error != null || real == null || real != path::clean(file) {
+        return false
+    }
+    let stamp: ?host::FileStamp = host::local_stamp(real)
+    if stamp == null || !stamp.regular() {
+        return false
+    }
+    key->add(real)
+    for word in stamp.producer_words() {
+        key->add(i64.to_little_endian(word))
+    }
+    return root_controlled(real, mut checked)
+}
+
+fn root_controlled(file: String, checked: mut Set<String>) bool {
+    for entry in path::ancestors(file) {
+        if checked.contains(entry) {
+            return true
+        }
+        if !host::root_owned(entry) {
+            return false
+        }
+        checked->add(entry.clone())
+        if (
+            entry == "/usr/bin"
+            || entry == "/Library/Developer/CommandLineTools"
+            || (path::dirname(entry) == "/Applications" && entry.ends_with(".app"))
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+// ld reports names, not the bytes it read. A library replaced before we open the report must not
+// certify the old executable. Read explicit inputs on both sides of the link. Other reads must be
+// inside a root-controlled installation, never an unobserved local dependency.
+fn link_candidates(argv: []String, env: []String) Map<String, FileDigest> {
+    var dirs = List<String>.new()
+    for word in argv {
+        if word.starts_with("-L/") {
+            dirs->push(word[2..].clone())
+        }
+    }
+    for dir in (host::env_value(env, "LIBRARY_PATH") ?? "").split(":") {
+        if path::is_absolute(dir) {
+            dirs->push(dir.clone())
+        }
+    }
+    var before = Map<String, FileDigest>.new()
+    for word in argv {
+        if path::is_absolute(word) && word.ends_with(".a") {
+            capture_library(word, mut before)
+        } else if library_word(word) {
+            for dir in dirs {
+                for ending in [".a", ".dylib", ".tbd", ".so"] {
+                    capture_library("${dir}/lib${word[2..]}${ending}", mut before)
+                }
+            }
+        }
+    }
+    return before
+}
+
+fn capture_library(file: String, before: mut Map<String, FileDigest>) {
+    let stamp: Stamp!StatError = stat_path(file)
+    if stamp.error == null && stamp.kind == KIND_FILE {
+        var seen = Digests{ .. }
+        let digest: store::Key!DigestError = seen->read(file, stamp, InputHash.Object)
+        if digest.error == null {
+            before->put(file.clone(), FileDigest{ stamp: stamp, object: digest, header: null })
+        }
+    }
+}
+
+fn apple_inputs(
+    tools: ?store::Key,
+    inputs: String,
+    before: ?Map<String, FileDigest>,
+    io: std::Io,
+) ?store::Key {
+    if tools == null {
+        return null
+    }
+    var checked = Set<String>.new()
+    var seen = Digests{ .. }
+    var key = store::KeyBuilder.new(tools, "Apple link inputs", "1")
+    for row in inputs.split("\0") {
+        if row == "" {
+            continue
+        }
+        let file: String = row[1..]
+        key->add(row)
+        if row[0] == 0x11 {
+            if stat_path(file).error != StatError.Missing {
+                return null
+            }
+        } else {
+            var old: ?FileDigest = null
+            var expected: ?Stamp = null
+            if before != null {
+                old = before.get(file)
+                if old != null {
+                    expected = old.stamp
+                } else {
+                    let real: ?String!std::IoError = fs::realpath(file, io)
+                    if real.error != null || real == null || !root_controlled(real, mut checked) {
+                        return null
+                    }
+                }
+            }
+            let digest: store::Key!DigestError = seen->read(file, expected, InputHash.Object)
+            if row[0] != 0x10 || digest.error != null || (old != null && old.object != digest) {
+                return null
+            }
+            key->add(digest)
+        }
+    }
+    return key.finish()
+}
+
+struct Replay {
+    name: String,
+    root: String,
+    text: String,
+    expected: store::Key,
+    ok: bool = false,
+}
+
+fn (c: mut Cursor)->word(bytes: []u8) String {
+    let len = usize(c->dword(bytes))
+    return String.over(c->take(bytes, len)).clone()
+}
+
+fn apple_valid(bytes: []u8, home: String, io: std::Io) bool {
+    var c = Cursor{ .. }
+    let release: bool = c->flag(bytes)
+    let expected: []u8 = c->take(bytes, 32)
+    let inputs: String = c->word(bytes)
+    let flags: ?Flags = apple_flags(release, io)
+    if c.bad || flags == null || inputs == "" {
+        return false
+    }
+    var jobs = List<Replay>.new()
+    for c.at < bytes.len() {
+        let name: String = c->word(bytes)
+        let root: String = c->word(bytes)
+        let text: String = c->word(bytes)
+        let digest: []u8 = c->take(bytes, 32)
+        if (
+            c.bad
+            || jobs.len() >= MAX_INPUTS
+            || !name.ends_with(".c")
+            || name.contains("\0")
+            || name.starts_with("-")
+            || name.starts_with("@")
+            || path::is_absolute(name)
+            || (text != "" && name.contains("/"))
+            || (text == "" && root != home)
+        ) {
+            return false
+        }
+        var key = [32]u8.filled(0)
+        key[..] = digest
+        jobs->push(Replay{ name: own name, root: own root, text: own text, expected: key, .. })
+    }
+    let env: List<String> = host::tool_env(host::environment())
+    let key: ?store::Key
+    let cpu = io.cpu()
+    taskgroup (io, limit: host::tool_workers(cpu)) {
+        for job in mut jobs {
+            spawn job->check(flags, env, io)
+        }
+        key = apple_inputs(flags.apple_tools(io), inputs, null, io)
+    }
+    if key == null || key != expected {
+        return false
+    }
+    for job in jobs {
+        if !job.ok {
+            return false
+        }
+    }
+    return true
+}
+
+fn (job: mut Replay)->check(flags: Flags, env: []String, io: std::Io) {
+    let scratch: host::Temp!std::IoError = host::Temp.make(env, "kova-input", io)
+    if scratch.error == null {
+        job.ok = job.matches(flags, text_env(env), scratch.path, io)
+        (own scratch).finish(io)
+    }
+}
+
+fn (job: Replay).matches(flags: Flags, env: own List<String>, dir: String, io: std::Io) bool {
+    let generated: bool = job.text != ""
+    var flavor = Flavor.Package
+    var root: String = job.root.clone()
+    if generated {
+        root = dir.clone()
+        flavor = Flavor.Side
+        let file = "${dir}/${job.name}"
+        if write_side_file(file, job.text, io).error != null {
+            return false
+        }
+        if job.root == "" {
+            var argv: List<String> = flags.object_words(flavor)
+            argv->append(["-w", "-E", "-dD", job.name.clone()])
+            let opts = host::RunOptions{ cwd: dir.clone(), env: own env, .. }
+            let ran: host::RunResult!host::RunError = host::run_tool(argv, opts, io)
+            return (
+                ran.error == null
+                && ran.term == host::Term.Exited{ code: 0 }
+                && crypto::sha256(ran.stdout) == job.expected
+            )
+        }
+        if fs::symlink(job.root, "${file}.include", io).error != null {
+            return false
+        }
+    }
+    let source = SourceJob{ dir: own root, path: job.name.clone(), generated: generated, .. }
+    let cwd: String!std::IoError = source.working_dir(dir, io)
+    if cwd.error != null {
+        return false
+    }
+    let probe = TextJob{
+        words: source.words(flags.object_words(flavor)),
+        env: own env,
+        cwd: own cwd,
+        out: "${dir}/input.o",
+        ..
+    }
+    let seen: ?TextInputs = probe.inputs(io)
+    let tool: ?store::Key = probe.identity(io)
+    if seen == null || tool == null || probe.precompiled() {
+        return false
+    }
+    if !generated {
+        for file in seen.files {
+            let absolute: String = source.input_path(probe.cwd, file.name)
+            let rel: ?[]u8 = local_name(probe.cwd, absolute)
+            if rel != null && link_in(probe.cwd, String.over(rel), io) != null {
+                return false
+            }
+        }
+    }
+    let record: ?String = object_key(probe.env, probe.words, seen.digest(tool), generated, io)
+    return record != null && crypto::sha256(record) == job.expected
+}
