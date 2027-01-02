@@ -57,6 +57,14 @@ Backported from upstream `dev2`: [deadline comparison](https://github.com/micros
 
 `patches/arena-reuse.patch`. An arena groups frees under one deadline, by default 100 ms after its first free. Reusing all pending blocks cancels the work but leaves that deadline behind. Give the next group a fresh delay in that case only: otherwise even bursts 25 ms apart lose their pages every 100 ms. The timer is still per arena, not per block. Reusing only some blocks does not postpone older work. Arm the timers after making the blocks available and clear the shared timer before scanning, so a concurrent free can schedule another scan.
 
+## Where large blocks stop being reused
+
+On 64-bit builds, a block over 16 MiB gets its own segment. It can still be reused through the arena. Just above 60 MiB, `page.c` rounds an ordinary allocation up to 64 MiB, and `segment.c` adds metadata, so it needs three 32 MiB arena blocks.
+
+For more than two blocks, `bitmap.c` starts by checking the high end of a bitmap word. In a 1 GiB arena the high 32 bits are marked unavailable. A fresh arena of that size therefore fails the search too, and the heap maps the block separately and unmaps it on free. After eight arenas, `arena.c` doubles the reservation and a full word becomes available.
+
+Starting at 2 GiB avoids those misses but changes what a sleeping program keeps. After one 64 MiB allocation, fill and free, a Linux program held 64 MiB more anonymous memory even after the 100 ms arena delay. The heap checks the deadline only when it runs again. Check both a short loop and a single allocation followed by sleep when changing the search or reservation size.
+
 ## On a bump
 
 Unpack the new release over `src/`, `include/` and `LICENSE` and commit it, `git apply` each patch from the repo root, `huge-pages-as-free.patch`, `cheap-start.patch`, `windows.patch`, `arena-purge.patch`, `kept-purge.patch` and then `arena-reuse.patch` last (fix the hunks whose context moved; on v2.5.4 one `heap.c` hunk of the first needs its single added call placed by hand), regenerate each patch file (`git diff` of the files it touches; the second touches only `src/prim/unix/prim.c`), run `tools/heap_names.py` (`test.py fast` checks the header), then run the `c-system-heap` and `static-heap-kept` native probes and the scoreboard rows. `static-heap-kept` builds this tree with `MI_DEBUG=3` and tests delayed purge, churn, cross-thread frees, thread exit and lazy startup. If upstream takes a change (offer it to `dev2`), drop its patch.
