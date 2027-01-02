@@ -65,8 +65,12 @@ GO = '1.26.12'
 # programs with C take it (preflight.py needs_emscripten).
 EMSCRIPTEN = ('0c579737e35d4ae5609d3984dbda51ac113f7dff',
               '7f9040402eddaa48a673ba1d4268a83b3271222fe6534d7d579f8607e715ebd0')
-# The node that runs those programs: the runner's own, 22, can't suspend C that waits (`WebAssembly.Suspending`).
-NODE = ('24.14.0', '41cd79bb7877c81605a9e68ec4c91547774f46a40c67a17e34d7179ef11729df')
+# The node that runs a page's programs: the runner's own, 22, can't suspend C that waits (`WebAssembly.Suspending`).
+NODE = '24.14.0'
+NODES = {  # its name for each Linux runner's platform, and its archive's SHA-256
+    'linux-x86_64': ('linux-x64', '41cd79bb7877c81605a9e68ec4c91547774f46a40c67a17e34d7179ef11729df'),
+    'linux-arm64': ('linux-arm64', 'e7adfca03d9173276114a6f2219df1a7d25e1bfd6bbd771d3f839118a2053094'),
+}
 # Each runner's platform (target_cases.py's host_target): Zig's and Go's names for it, and their archives' SHA-256.
 PLATFORMS = {
     'linux-x86_64': ('x86_64-linux', '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a',
@@ -213,8 +217,10 @@ def setup(directory, *, archive=False):
     probes = only in ('native-probes', 'facts-probes') or not only and (not shard or shard == 'probes')
     if host_target() == 'linux-x86_64' and (probes or only == 'android-x86_64'):
         select_ndk()
-    if host_target() == 'linux-x86_64' and needs_emscripten(only, shard):
-        install_emscripten(directory)
+    if host_target() in NODES and needs_emscripten(only, shard):
+        node = install_node(directory)
+        if host_target() == 'linux-x86_64':
+            install_emscripten(directory, node)
     if only in ('runtime-conformance', 'android-x86_64') or not shard_needs_go(shard):
         return 0
     return install_go(directory)
@@ -239,20 +245,24 @@ def install_go(directory):
     return 0
 
 
-def install_emscripten(directory):
+def install_node(directory):
+    platform, sha256 = NODES[host_target()]
+    node = directory / 'node'
+    if not fetch(f'https://nodejs.org/dist/v{NODE}/node-v{NODE}-{platform}.tar.xz', sha256, node):
+        raise SystemExit(f'workflow.py: node {NODE} did not download')
+    output('GITHUB_PATH', str(node / 'bin'))
+    return node
+
+
+def install_emscripten(directory, node):
     release, sha256 = EMSCRIPTEN
     home = directory / 'emscripten'
     if not fetch('https://storage.googleapis.com/webassembly/emscripten-releases-builds/linux/'
                  f'{release}/wasm-binaries.tar.xz', sha256, home):
         raise SystemExit('workflow.py: Emscripten did not download')
-    version, sha256 = NODE
-    node = directory / 'node'
-    if not fetch(f'https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.xz', sha256, node):
-        raise SystemExit(f'workflow.py: node {version} did not download')
     (home / 'emscripten/.emscripten').write_text(
         f'LLVM_ROOT = {str(home / "bin")!r}\nBINARYEN_ROOT = {str(home)!r}\nNODE_JS = {str(node / "bin/node")!r}\n')
     output('GITHUB_PATH', str(home / 'emscripten'))
-    output('GITHUB_PATH', str(node / 'bin'))
 
 
 def zig(directory):
