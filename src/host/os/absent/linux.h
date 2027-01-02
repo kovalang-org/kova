@@ -14,12 +14,6 @@ bool kovac_host_clone_range(int32_t dest, int32_t source, uint64_t start, uint64
     return false;
 }
 
-int32_t kovac_host_output_mode(int32_t file, int32_t dir) {
-    (void)file;
-    (void)dir;
-    return -ENOSYS;
-}
-
 int32_t kovac_host_memory_file(const char *name) {
     (void)name;
     return -ENOSYS;

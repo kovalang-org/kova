@@ -87,7 +87,7 @@ class ReuseLanesTest(unittest.TestCase):
             return printed.getvalue() if lanes.failed else ''
 
     def test_receipts_alone_cannot_pass_on_a_host_without_them(self):
-        with patch.object(sys, 'platform', 'darwin'), contextlib.redirect_stdout(io.StringIO()) as printed:
+        with patch.object(sys, 'platform', 'win32'), contextlib.redirect_stdout(io.StringIO()) as printed:
             self.assertNotEqual(reuse.main(['kova', 'receipts', '--seed=1']), 0)
         self.assertNotIn('reuse: passed', printed.getvalue())
 

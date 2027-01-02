@@ -60,6 +60,9 @@ static void kovac_host_keep_inherited(int32_t fd, void *ctx) {
 // nothing: they restore a launch state of their own.
 static void kovac_host_take_launch(const char *command) {
     if (kovac_host_helper(command)) return;
+    // Before there are worker threads. getumask is not available on every supported system.
+    creation_mask = umask(0777);
+    umask((mode_t)creation_mask);
     uint8_t mask = 0;
     for (int i = 0; i < 3; i++) {
         struct sigaction action;

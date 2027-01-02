@@ -316,6 +316,12 @@ int32_t kovac_host_open_read(const uint8_t *path, size_t path_len) {
     return kovac_host_fd(NT_SUCCESS(s) ? h : NULL, err);
 }
 
+int32_t kovac_host_output_mode(int32_t file, int32_t dir) {
+    (void)file;
+    (void)dir;
+    return -ENOSYS;
+}
+
 // Windows has no number for a boot, and needs none: the wall clock less the time since is another after each. That
 // time leaves sleep out, so a sleep makes a new one too. The two clocks move together, at the system's tick: read until
 // both are of one tick, their difference stays as it is until someone sets the clock.
@@ -346,6 +352,11 @@ static bool kovac_host_local(HANDLE h) {
            (device.Characteristics & FILE_REMOTE_DEVICE) == 0 &&
            GetVolumeInformationByHandleW(h, NULL, 0, NULL, NULL, NULL, name, sizeof name / sizeof *name) &&
            (wcscmp(name, L"NTFS") == 0 || wcscmp(name, L"ReFS") == 0);
+}
+
+bool kovac_host_root_owned(const char *path) {
+    (void)path;
+    return false;
 }
 
 int32_t kovac_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t *out, size_t out_len) {

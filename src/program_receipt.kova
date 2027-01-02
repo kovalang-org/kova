@@ -15,6 +15,7 @@ import kova_compiler::package
 import kova_compiler::reuse
 import kova_compiler::std_assets
 import kova_compiler::store
+import kova_compiler::target
 
 struct ProgramReceipt {
     head: store::Key,
@@ -44,7 +45,7 @@ fn assignment_name(entry: String) String in entry {
 // Tool children inherit the environment. Bind even assignments we don't interpret, but never
 // suppress a report, audit or requested side effect.
 fn program_invocation(args: []String, io: std::Io) ?store::Key {
-    if !host::runs_on_linux() {
+    if !host::runs_on_linux() && host::running_target() != target::MACOS_ARM64 {
         return null
     }
     // The command line is already valid. Only allow flags that still publish the selected products
@@ -97,20 +98,11 @@ fn program_invocation(args: []String, io: std::Io) ?store::Key {
     if cwd.error != null || producer == null {
         return null
     }
-    // Read the creation mask without changing it for other threads.
-    let status: String!std::IoError = package::read_file("/proc/self/status", io)
-    if status.error != null {
+    let mask: i32 = host::creation_mask()
+    if mask < 0 {
         return null
     }
-    let mask: ?std::Cut = status.cut("\nUmask:\t")
-    if mask == null {
-        return null
-    }
-    let line: ?std::Cut = mask.after.cut("\n")
-    if line == null {
-        return null
-    }
-    key->add(line.before)
+    key->add(i32.to_little_endian(mask))
     key->add(cwd)
     key->add(host::self_path())
     key->add(producer.digest)
@@ -200,10 +192,16 @@ fn program_head(
         ])
     }
     for backend in [host::IoBackend.Auto, host::IoBackend.Threads] {
+        if backend == host::IoBackend.Auto && machine.target == target::MACOS_ARM64 {
+            continue
+        }
         for file in machine.static_inputs(mode, backend, false) {
             files->push("${bin}/${file}")
         }
         files->push("${bin}/${host::runtime_index(machine.target, mode, backend)}")
+    }
+    if machine.target == target::MACOS_ARM64 {
+        files->push("${path::dirname(prefix_file)}/std.inputs")
     }
     return runtime_key(key, "", files)
 }
@@ -256,6 +254,9 @@ fn ProgramReceipt.capture(
     sources: []diag::Source,
     io: std::Io,
 ) ?ProgramReceipt!std::IoError {
+    if library && host::running_target() == target::MACOS_ARM64 {
+        return null
+    }
     if input.layout != null && !input.layout.clean() {
         return null
     }
@@ -303,6 +304,10 @@ fn (r: mut ProgramReceipt)->save(
     r.manifest->push(u8(r.reference.len()))
     let reference: []u8 = r.reference
     r.manifest->append(reference)
+    // Pending C jobs without a proven link cannot vouch for the product.
+    if evidence.apple.len() != 0 {
+        return
+    }
     if evidence.bytes.len() != 0 {
         let k: ?store::Key = foreign_key(evidence.profile, release, library, io)
         if k == null || k != r.tools {
@@ -322,6 +327,12 @@ fn (r: mut ProgramReceipt)->save(
 fn foreign_key(profile: ?store::Key, release: bool, library: bool, io: std::Io) ?store::Key {
     if profile == null {
         return null
+    }
+    if host::running_target() == target::MACOS_ARM64 {
+        if library || c_build::apple_flags(release, io) == null {
+            return null
+        }
+        return profile
     }
     var key = store::KeyBuilder.new(profile, "program tools", "3")
     let env: List<String> = host::environment()
@@ -505,14 +516,14 @@ struct ProgramDigest {
 
 const PRODUCT_SIZE: usize = 36
 
-fn (outputs: BuildOutputs).product_digests(staged: ?ProgramDigest) ?List<u8> {
+fn (outputs: BuildOutputs).product_digests(staged: ?ProgramDigest, io: std::Io) ?List<u8> {
     // Only the native executable patcher supplies a digest instead of a full read.
     if staged != null && outputs.members.len() != 1 {
         return null
     }
     var saved = List<u8>.new()
     for member in outputs.members {
-        let product: ?ProgramDigest = program_digest(member.staged, outputs.dest, staged, null)
+        let product: ?ProgramDigest = program_digest(member.staged, outputs.dest, staged, null, io)
         if product == null {
             return null
         }
@@ -610,11 +621,48 @@ fn block_digest(
     return hash.digest()
 }
 
+// Hash large signed images in parallel, using the same leaves as block_digest.
+struct ProductBlock {
+    offset: usize,
+    digest: ?store::Key = null,
+}
+
+fn (block: mut ProductBlock)->read(file: host::PinnedFile) {
+    var buf = [PRODUCT_BLOCK]u8.filled(0)
+    let len: usize = math::min(PRODUCT_BLOCK, usize(file.initial.size()) - block.offset)
+    if read_block(file, block.offset, mut buf[..<len]) {
+        block.digest = crypto::sha256(buf[..<len])
+    }
+}
+
+fn parallel_digest(file: host::PinnedFile, io: std::Io) ?store::Key {
+    var blocks = List<ProductBlock>.new()
+    var at: usize = 0
+    for at < usize(file.initial.size()) {
+        blocks->push(ProductBlock{ offset: at, .. })
+        at += PRODUCT_BLOCK
+    }
+    taskgroup (io) {
+        for block in mut blocks {
+            spawn block->read(file)
+        }
+    }
+    var hash = crypto::Sha256.new()
+    for block in blocks {
+        if block.digest == null {
+            return null
+        }
+        hash->update(block.digest)
+    }
+    return hash.digest()
+}
+
 fn program_digest(
     path: String,
     dest: host::WrittenDir,
     staged: ?ProgramDigest,
     image: ?reuse::Pair,
+    io: std::Io,
 ) ?ProgramDigest {
     let file: host::PinnedFile!host::SystemError = host::PinnedFile.open(path)
     if (
@@ -632,6 +680,8 @@ fn program_digest(
     let digest: ?store::Key
     if staged != null && u64(staged.size) == file.initial.size() {
         digest = staged.digest
+    } else if host::running_target() == target::MACOS_ARM64 && file.initial.size() > (512 << 10) {
+        digest = parallel_digest(file, io)
     } else if image != null {
         digest = image_digest(file, image)
     } else {
@@ -685,7 +735,7 @@ fn verified_output(
             return null
         }
         let image: ?reuse::Pair = reuse::Pair.open(reference, io)
-        let product: ?ProgramDigest = program_digest(file, dest, null, image)
+        let product: ?ProgramDigest = program_digest(file, dest, null, image, io)
         if (
             product == null
             || product.size != size
