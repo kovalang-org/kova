@@ -336,7 +336,7 @@ class Fast(unittest.TestCase):
             self.assertNotIn('reuse', steps(Diff((path,)))[0])
             with patch.object(t, 'reuse_lanes', return_value=['a lane']):
                 planned = steps(Diff((path,)))[0]
-            self.assertEqual(planned['reuse'].argv[-3:], ['receipts', 'directed', '--commands=build'])
+            self.assertEqual(planned['reuse'].argv[-4:], ['receipts', 'directed', 'arriving-tests', '--commands=check,build'])
             with patch.object(t, 'reuse_lanes', return_value=['a lane']):
                 broad = steps(Diff((path,)), only='reuse')[0]['reuse']
             self.assertEqual(broad.argv[-len(t.REUSE_QUICK):], list(t.REUSE_QUICK))

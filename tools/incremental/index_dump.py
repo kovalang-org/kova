@@ -14,8 +14,8 @@ PARTS = ['program', 'files', 'modules', 'module_imports', 'decls', 'names', 'typ
          'file_uses', 'members', 'file_imports', 'headers', 'held', 'paths']
 KINDS = ['function', 'struct', 'enum', 'interface', 'alias', 'constant', 'test', '?']
 FLAGS = {3: 'public', 4: 'export', 5: 'on-value', 6: 'operator', 7: 'stays', 8: 'marked', 9: 'calls-c', 10: 'said',
-         11: 'main', 12: 'fixed', 13: 'live', 14: 'wire', 15: 'pointed', 16: 'thread-bound', 17: 'starts', 18: 'is-called',
-         19: 'is-taken', 20: 'is-taken-outside-tests', 21: 'is-reached', 22: 'may-be-reached'}
+         11: 'main', 12: 'fixed', 13: 'live', 14: 'wire', 15: 'pointed', 16: 'thread-bound'}
+COMPUTE_SHIFT = 17
 NONE = 0xffffffff
 USE_FLAGS = 'cvrd'  # called, value taken, reached, read-only half
 FILE = 'QIIIIII32s'
@@ -46,9 +46,11 @@ def without_flag(decls, name):
     return b''.join(struct.pack('<' + DECLARATION, *row[:7], row[7] & ~(1 << bit), *row[8:]) for row in rows(DECLARATION, decls))
 
 
-def bits(value, names):
-    named = names.items() if isinstance(names, dict) else enumerate(names)
-    return ' '.join(name for bit, name in named if value >> bit & 1)
+def flags_of(value):
+    names = [name for bit, name in FLAGS.items() if value >> bit & 1]
+    if parameter := value >> COMPUTE_SHIFT:
+        names.append(f'compute={parameter}')
+    return ' '.join(names)
 
 
 def used_row(use):
@@ -75,7 +77,7 @@ def dump(p):
             name, head, body, start, brace, end, owner, said, first, held_at, _ = decls[k]
             uses = ' '.join(f'{used_row(u)}:' + ''.join(c for n, c in enumerate(USE_FLAGS) if u >> n & 1)
                             for u in flat['uses'][first:decls[k + 1][8]])
-            yield (f'  {k} {KINDS[said & 7]} [{bits(said, FLAGS)}] {start}-{brace}-{end} name {name:016x} '
+            yield (f'  {k} {KINDS[said & 7]} [{flags_of(said)}] {start}-{brace}-{end} name {name:016x} '
                    f'head {head:016x} body {body:016x} owner {"-" if owner == NONE else owner} uses {uses}').rstrip()
             values = flat['held'][held_at:decls[k + 1][9]]
             if values:

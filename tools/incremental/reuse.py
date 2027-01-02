@@ -26,6 +26,7 @@ modes:
   commits=N     the last N commits that changed the compiler, all from the store of the commit before them
                 (or commits=BASE..LAST)
   cases         every test case, twice from one store
+  arriving-tests  two test files arriving with uses of functions as values
   arriving      every test case, after the same case with one of its files empty: a message in a new file, a head's too, is no
                 reason to check everything
   varied=N      N of the test cases, as they are and with each declaration in a file of its own: twelve small edits of
@@ -3304,6 +3305,14 @@ def arriving(kova, only, work, **_):
             yield program
 
 
+def arriving_tests(kova, only, work, **_):
+    # Compare again using the index written after the file arrived, when even its users can be absent.
+    for name in ('function_values: src/capabilities.test.kova arrives', 'serde_json: src/builtin_calls.test.kova arrives'):
+        if only in (None, name, name.partition(':')[0]):
+            program, = arriving(kova, name, work)
+            yield program
+
+
 def some(named, seed, n):
     """`n` of the (name, …) pairs, each picked by its own name: one more in the list hardly ever changes which."""
     return sorted(named, key=lambda pair: hashlib.sha256(f'{seed} {pair[0]}'.encode()).digest())[:n]
@@ -3544,7 +3553,8 @@ def shared(kova, seed, n, only, **_):
 MODES = {'methods': (methods, 4, 0), 'directed': (directed, None, 0), 'written': (written, None, 1 / 2), 'programs': (programs, 4, 1 / 3), 'wire': (wire, 3, 0), 'moved': (moved, 2, None), 'deep': (deep, 12, None),
          'random': (random_edits, 60, 1 / 5),
          'planted': (planted_edits, 60, 0), 'aimed': (aimed_edits, 60, None),  # none builds
-         'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0), 'arriving': (arriving, None, None), 'varied': (varied, 60, None),
+         'commits': (commits, 5, 1 / 2), 'cases': (cases, None, 0), 'arriving': (arriving, None, None),
+         'arriving-tests': (arriving_tests, None, None), 'varied': (varied, 60, None),
          'pairs': (pairs, 60, None), 'built': (built_pairs, 60, None), 'named': (named, 30, None), 'names': (names, None, None), 'code': (code, 20, 1 / 5), 'shared': (shared, 20, None)}
 
 # Standalone comparisons outside the matrix of commands and stores.
