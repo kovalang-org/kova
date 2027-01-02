@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <psapi.h>
 
 // The C headers' own, over the calls the UCRT exports.
 __declspec(dllimport) int _crt_atexit(void (*)(void));
@@ -78,9 +79,21 @@ static DWORD WINAPI worker(void *arg) {
     return 0;
 }
 
+// What counts against the machine's limit for this process, touched or not.
+static size_t committed(void) {
+    PROCESS_MEMORY_COUNTERS now;
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), &now, sizeof now) ? now.PagefileUsage : SIZE_MAX;
+}
+
 static void check_heap(void) {
     CHECK(kova___mi_process_is_initialized); // by the first callback, before any code of the program
-    kova__mi_free(kova__mi_malloc(1));
+    size_t before = committed();
+    uint8_t *first = kova__mi_malloc(1 << 20);
+    CHECK(first != NULL);
+    if (first != NULL) memset(first, 42, 1 << 20);
+    size_t after = committed();
+    CHECK(after > before && after - before <= 4 << 20); // not the whole 32 MiB segment
+    kova__mi_free(first);
     CHECK(kova___mi_current_thread_count() == 1);
     for (int round = 0; round < 3; round++) {
         HANDLE threads[THREADS];
