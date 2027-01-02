@@ -113,7 +113,13 @@ fn (w: mut BodyLowering)->wide_binary(
         if fits && !half {
             w->group_product(mut words, a_facts, b_facts, home, facts)
         }
-        let product: [9]ValueId = w->wide_product(count, words, guard, half || (guard && signed))
+        let product: [9]ValueId = w->wide_product(
+            count,
+            words,
+            guard,
+            half || (guard && signed),
+            [a_facts, b_facts],
+        )
         if guard {
             w->require_zero(b, product[8], loc, "integer overflow")
         }
@@ -318,6 +324,7 @@ fn (w: mut BodyLowering)->wide_convert(
     }
     let extent: Extent = layout.extent(w.graph.width)
     let home: ValueId = w.graph->storage(extent.size, extent.alignment)
+    var nonnegative = false
     let join: ?BlockId
     if op == null {
         w->zero_bytes(home, extent)
@@ -337,6 +344,7 @@ fn (w: mut BodyLowering)->wide_convert(
             match op {
                 Unary.Convert => {
                     w->require_zero(m.bodies, excess, op.loc, "conversion out of range")
+                    nonnegative = !from.is_signed_number() && to.is_signed_number()
                 }
                 _ => {}
             }
@@ -344,12 +352,17 @@ fn (w: mut BodyLowering)->wide_convert(
     }
     if op != null && to.is_wide_int() && from.is_integer() {
         let width: u32 = from.integer_bits(w.graph.width)
-        if width < n * 64 {
+        if width <= n * 64 {
             var before: WideFacts = unsigned_facts(width, width)
             if addr != null {
                 before = w.wide_facts(addr, width)
             }
-            w.wide->put(u64(home.index), before.extended(width, n * 64, from.is_signed_number()))
+            var bounds: WideFacts = before.extended(width, n * 64, from.is_signed_number())
+            // After a checked unsigned-to-signed cast, the sign bit is known clear.
+            if nonnegative && bounds.unsigned_bits == n * 64 {
+                bounds.unsigned_bits -= 1
+            }
+            w.wide->put(u64(home.index), bounds)
         }
     }
     var bytes: u32 = n * 8
@@ -513,33 +526,53 @@ fn (w: mut BodyLowering)->fail_if(
     w.graph->begin(success)
 }
 
-// Words 0..<(2*n) hold an exact signed product; slot 8 flags checked overflow. An unsigned product
-// needs just the low n columns and, if checked, one overflow word per row. Any omitted product
-// overflows by itself if both factors are nonzero. A checked signed product needs all columns: its
-// sign corrections can cancel high words.
+// Slot 8 flags checked overflow. An unsigned product needs just the low n columns and, if checked,
+// one overflow word per row. Any omitted product overflows by itself if both factors are nonzero.
+// Signed products keep enough columns for the exact result, including its sign.
 fn (w: mut BodyLowering)->wide_product(
     n: u32,
     words: [4][2]ValueId,
     check_overflow: bool,
     signed: bool,
+    bounds: [2]WideFacts,
 ) [9]ValueId {
+    var lengths: [_]usize = [usize(n), usize(n)]
+    var signed_top: bool = signed
+    var end: usize = 2 * usize(n)
+    if check_overflow && signed && n == 2 {
+        // A word times a signed pair fits three words, even for an unsigned word.
+        for j in 0..<2 {
+            if bounds[j].signed_bits <= 64 || bounds[j].unsigned_bits <= 64 {
+                lengths[j] = 1
+                signed_top = bounds[j].signed_bits <= 64
+                end = 3
+                break
+            }
+        }
+        if bounds[0].signed_bits + bounds[1].signed_bits <= 192 {
+            end = 3
+        }
+    }
     let zero: ValueId = w.graph->constant(WIDE, 0)
     var out = [9]ValueId.filled(zero)
     var overflow: ValueId = zero
     var omitted: ValueId = zero
-    for i in 0..<usize(n) {
-        var width: usize = usize(n)
+    for i in 0..<lengths[0] {
+        var width: usize = lengths[1]
         if !signed {
             width -= i
         }
-        let count: usize = width + usize(check_overflow || signed)
+        var count: usize = width + usize(check_overflow || signed)
+        if i + count > end {
+            count = end - i
+        }
         var low = [5]ValueId.filled(zero)
         var high = [5]ValueId.filled(zero)
         for j in 0..<width {
             let pair: [2]ValueId = [words[i][0], words[j][1]]
             if j + 1 < count {
                 var kind = Arithmetic.MulHigh
-                if signed && i + 1 == width && j + 1 == width {
+                if signed_top && i + 1 == lengths[0] && j + 1 == width {
                     kind = Arithmetic.MulHighSigned
                 }
                 high[j + 1] = w->arithmetic(WIDE, kind, pair)
@@ -584,20 +617,23 @@ fn (w: mut BodyLowering)->wide_product(
     }
     // A single word per input only occurs for an exact widening: no overflow test there.
     if signed && n > 1 {
-        // With R = 2^(64n), (x - sx*R)(y - sy*R) differs from xy in the upper half by -sx*y - sy*x
-        // modulo R. The signed high product already accounts for both top-word corrections.
-        let start = usize(n)
+        // For a negative m-word operand, subtract the other operand shifted by m words. A signed
+        // top product has already accounted for the other operand's last word.
         for j in 0..<2 {
+            let start: usize = lengths[j]
+            if bounds[j].unsigned_bits < n * 64 || lengths[1 - j] == usize(signed_top) {
+                continue
+            }
             let mask: ValueId = w->sign_fill(words[start - 1][j], 1 << 63)
             var correction = [4]ValueId.filled(zero)
-            for i in 0..<(start - 1) {
+            for i in 0..<(lengths[1 - j] - usize(signed_top)) {
                 correction[i] = w->arithmetic(WIDE, Arithmetic.BitAnd, [words[i][1 - j], mask])
             }
             var borrow: ?ValueId = null
-            for i in 0..<start {
-                let pair: [2]ValueId = [out[start + i], correction[i]]
-                out[start + i] = w->carry(pair, borrow, true, CarryPart.Word)
-                if i + 1 < start {
+            for i in start..<end {
+                let pair: [2]ValueId = [out[i], correction[i - start]]
+                out[i] = w->carry(pair, borrow, true, CarryPart.Word)
+                if i + 1 < end {
                     borrow = w->carry(pair, borrow, true, CarryPart.Carry)
                 }
             }
@@ -605,8 +641,8 @@ fn (w: mut BodyLowering)->wide_product(
         if !check_overflow {
             return out
         }
-        let fill: ValueId = w->sign_fill(out[start - 1], 1 << 63)
-        for i in start..<(2 * start) {
+        let fill: ValueId = w->sign_fill(out[usize(n) - 1], 1 << 63)
+        for i in usize(n)..<end {
             let diff: ValueId = w->arithmetic(WIDE, Arithmetic.BitXor, [out[i], fill])
             overflow = w->arithmetic(WIDE, Arithmetic.BitOr, [overflow, diff])
         }

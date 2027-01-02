@@ -80,6 +80,15 @@ fn remainder<T: std::Integer>(x: T, y: T) T {{var z: T = x; z %= y; return z}}''
                         # other bits, including carries and borrows into the sign word.
                         f'a + ((b & {t}.MAX) | (~a & {t}.MIN))',
                         f'a - ((b & {t}.MAX) | (a & {t}.MIN))'])
+        if bits == 128:
+            # A signed or unsigned word times a pair. Keep the dynamic factor below
+            # 2**64 or 2**63 respectively so even the largest product fits.
+            for small, width in [('i64', 64), ('u64', 63)]:
+                word = f'i128({small}.wrap(a))'
+                pair = f'(b % (i128(1) << {width}))'
+                results.extend([f'{word} * {pair}', f'{pair} * {word}'])
+            # Two signed 96-bit bounds, neither a word.
+            results.append("(a >> 32) * ((b % (i128(1) << 63)) >> 32)")
     results.extend(extra)
     size = len(results) * n + 80
     writes = '\n'.join(f'put(mut out[0..], i * {size} + {j*n}, {op})' for j, op in enumerate(results))
@@ -171,9 +180,16 @@ def signed_stream(bits, a, b, denom):
     left, right = common[:2]
     sign = 1 << (bits - 1)
     magnitude = right % sign
-    return (*common, x*y, 73*y, a*(b & 1), a,
+    values = (*common, x*y, 73*y, a*(b & 1), a,
               left + (magnitude - sign if left >= 0 else magnitude),
               left - (magnitude - sign if left < 0 else magnitude))
+    if bits == 128:
+        for word, width in [(x, 64), (a & WORD, 63)]:
+            product = word * (abs(right) % (1 << width)) * (-1 if right < 0 else 1)
+            values += (product, product)
+        reduced = (abs(right) % (1 << 63)) * (-1 if right < 0 else 1)
+        values += ((left >> 32) * (reduced >> 32),)
+    return values
 
 
 def check(kova, bits, count, work, signed=False, trees=0):
