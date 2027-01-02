@@ -270,6 +270,92 @@ def lane(kova, only, has_c, beside=False):
     return faults, done
 
 
+def moved_lines(kova):
+    """Run each edit from scratch too, including the tests that kept a pass."""
+    faults = []
+    with tempfile.TemporaryDirectory(prefix='test-lines.') as work:
+        root, cache = Path(work), Path(work) / 'cache'
+        (root / 'src').mkdir()
+        (root / 'kova.toml').write_text('name = "lines"\nversion = "0.1.0"\n')
+        site = root / 'src/site.kova'
+        suite = root / 'src/site.test.kova'
+        tests_text = '''import std::testing
+
+test "square" {
+    testing::expect(marked("site.kova:92:123") && square(4) == 16)
+}
+
+test "expected" panics "bad" {
+    bad()
+}
+
+test "line" {
+    show()
+}
+
+test "failure" {
+    bad()
+}
+'''
+        # Vector cleanup copies a graph without its single source origin.
+        square = '''fn marked(bytes: []u8) bool {
+    return (u8x16.load(bytes[..<16]) == u8x16.filled('a')).any() && bytes[11] == '2'
+}
+
+fn square(x: i32) i32 {
+    return x * x
+}
+'''
+        rest = 'fn bad() {\n    panic("bad")\n}\n\nfn show() {\n    debug_print("here")\n}\n'
+        comment = '// ' + 'x' * 88 + '\n'  # One line even after comment wrapping.
+        extra = {'KOVA_INTERNAL_INDEX_DIR': str(root / 'index')}
+
+        def check(label, text, verdict, body=tests_text, panic='pass'):
+            suite.write_text(body)
+            site.write_text(text)
+            warm = tests(kova, root, cache, extra)
+            clean = tests(kova, root, cache, extra, '--no-cache')
+            faults.extend(judge(label, clean, warm))
+            expected = {'square': verdict, 'expected': panic, 'line': 'pass', 'failure': 'FAIL'}
+            if warm[1] != expected:
+                faults.append(f'{label}: expected {expected}\n{warm[2]}')
+
+        check('initial', comment * 89 + square + '\n' + rest, 'pass')
+        check('comment', comment * 90 + square + '\n' + rest, 'cached')
+        # The same two digits as the vector check's line, but in a string the test reads.
+        check('literal', comment * 90 + square + '\n' + rest, 'FAIL', tests_text.replace('92', '93'), 'cached')
+        check('blank', comment * 90 + '\n' + square + '\n' + rest, 'cached')
+        check('move', comment * 80 + rest + '\n' + square, 'cached')
+        check('line 99', comment * 93 + square + '\n' + rest, 'cached')
+        check('line 100', comment * 94 + square + '\n' + rest, 'pass')
+        check('edit and move', comment * 15 + square.replace('x * x', 'x + x') + '\n' + rest, 'FAIL')
+
+        # A written test can read its own panic site by catching a child's stderr.
+        site.unlink()
+        child = '''import std
+import std::env
+import std::process
+import std::testing
+
+test "capture" (io: std::Io) {
+    if env::get("CHILD_TRACE", io) == "yes" {
+        panic("trace")
+    }
+    var child = process::Command.new(try process::executable(io), ["0"])
+    child.env->put("CHILD_TRACE", "yes")
+    let out: process::Output = try child.run(process::Stdin.Empty, io)
+    testing::expect(out.stderr.contains("site.test.kova:8:"))
+}
+'''
+        for label, text, verdict in [('child', child, 'pass'), ('moved child', comment + child, 'FAIL')]:
+            suite.write_text(text)
+            warm = tests(kova, root, cache, extra)
+            faults += judge(label, tests(kova, root, cache, extra, '--no-cache'), warm)
+            if warm[1] != {'capture': verdict}:
+                faults.append(f'{label}: expected {verdict}\n{warm[2]}')
+    return faults
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('kova', type=Path)
@@ -297,7 +383,7 @@ def main(argv=None):
             if without or edits and len(LINKED) < 2:
                 faults.append(f'{name}{without} of {len(LINKED)} runs linked none')
     if not args.only:
-        faults += selections(args.kova.resolve()) + WRONG
+        faults += selections(args.kova.resolve()) + moved_lines(args.kova.resolve()) + WRONG
     for fault in faults:
         print(f'test-passes: {fault}')
     print(f'test-passes: {done} edits')

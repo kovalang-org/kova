@@ -1,8 +1,8 @@
-//! Cache passes, not builds. A key describes the launch and the exact image the helper sees.
+//! Cache passes, not builds. A key describes the launch and the reachable code a passing test can
+//! observe.
 
 import std
 import std::ascii
-import std::crypto
 import std::env
 import std::math
 import std::path
@@ -387,6 +387,7 @@ fn TestCache.open(
         shard,
         build,
         name,
+        tests,
         code,
         graph,
         raw,
@@ -405,6 +406,7 @@ fn TestCache.pin(
     shard: u64,
     build: store::Key,
     name: ?String,
+    tests: []checked::Test,
     code: image::Packet<image::Image>,
     graph: hosted::TestGraph,
     // By fragment, whether it does something with a raw pointer.
@@ -437,7 +439,7 @@ fn TestCache.pin(
         dirs = own checked_dirs
     }
     var libraries = List<TestLibrary>.new()
-    let links: ?reach::Links = links_of(
+    var links: ?reach::Links = links_of(
         code,
         graph,
         raw,
@@ -449,7 +451,27 @@ fn TestCache.pin(
     if links == null {
         return null
     }
-    var base = store::KeyBuilder.new(build, "test pass", "6")
+    // Only an expected panic can pass through the panic reporter. Keep the original data of every
+    // reachable site for that root, without making ordinary callers of shared code pay.
+    var shipper: ?hosted::Shipper = null
+    for i, row in tests {
+        if row.panics == null {
+            continue
+        }
+        if shipper == null {
+            shipper = hosted::Shipper.new(graph)
+        }
+        let entry = image::Ref{ fragment: u32(i), symbol: 0 }
+        var exact = store::KeyBuilder.new(links.digests[i], "panic sites", "1")
+        for j in shipper->image_of(graph, entry) {
+            let f: image::Fragment = code.rows.fragments()[usize(j)]
+            if f.lines != null && f.lines.len != 0 {
+                exact->add(code.bytes(code.rows.sections(f)[1].bytes))
+            }
+        }
+        links.digests[i] = exact.finish()
+    }
+    var base = store::KeyBuilder.new(build, "test pass", "7")
     for limit in limits {
         base->add(u64.to_little_endian(limit))
     }
@@ -539,7 +561,13 @@ struct ProcessorAnswer {
 }
 
 // What a pass rests on, by fragment. A test that leads to foreign C, to a runtime function that
-// shows something of the host, or to a raw pointer keeps none.
+// shows something of the host, or to a raw pointer keeps none. Only the emitter's movable site
+// fields are blanked. PC tables, caller and pointer sites feed fault/panic diagnostics; error and
+// group traces are printed on escaping errors. Neither std nor a builtin returns them. Task sites
+// also feed the real I/O watchdog. Real I/O, foreign C, raw access and written tests (including
+// own-executable children) get no pass. Simulated streams don't capture runtime diagnostics.
+// Coverage, checked heap, sanitizers and release run fresh. debug_print embeds ordinary text (not
+// movable) and visible debug output prevents saving.
 fn links_of(
     code: image::Packet<image::Image>,
     graph: hosted::TestGraph,
@@ -556,11 +584,11 @@ fn links_of(
         if digest != null {
             links.digests->push(digest)
         } else {
-            let bytes: List<u8>!image::WireError = image::encode_fragment(code, u32(i))
-            if bytes.error != null {
+            let pass: image::PassDigest!image::WireError = image::pass_digest(code, u32(i))
+            if pass.error != null {
                 return null
             }
-            links.digests->push(crypto::sha256(bytes))
+            links.digests->push(pass.key)
         }
         var refused: bool = foreign || raw[i]
         for symbol in graph.runtime_of(i) {
