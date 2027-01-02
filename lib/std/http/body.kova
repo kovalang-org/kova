@@ -616,8 +616,14 @@ fn (borrowed: mut Borrowed)->read_fresh(buf: mut []u8, io: std::Io) ?[]u8!std::I
 fn (borrowed: mut Borrowed)->gather(goal: ReadGoal, io: std::Io) String!std::IoError {
     try borrowed.ready(io)
     let count: usize = borrowed.saved.count()
-    if !goal.prefix && (count > goal.limit || borrowed.length_left() > u64(goal.limit - count)) {
+    let length: u64 = borrowed.length_left()
+    if !goal.prefix && (count > goal.limit || length > u64(goal.limit - count)) {
         return borrowed->refuse(413)
+    }
+    // Only a whole read checked the length against its limit. Leave room for String's NUL.
+    var total: usize = 0
+    if !goal.prefix && length != 0 && length < u64(usize.MAX - count) {
+        total = count + usize(length)
     }
     var buf = List<u8>.filled(goal.room(count, 4096), 0)
     // Keep the saved prefix in place and append only fresh bytes.
@@ -632,6 +638,12 @@ fn (borrowed: mut Borrowed)->gather(goal: ReadGoal, io: std::Io) String!std::IoE
         }
         if piece.len() > goal.limit - borrowed.saved.count() {
             return borrowed->refuse(413)
+        }
+        // Wait for 1/32 of the body so a large promise alone buys no space.
+        if total != 0 && borrowed.saved.count() + piece.len() > (total - 1) / 32 {
+            borrowed.saved->compact()
+            borrowed.saved.bytes->reserve(total + 1 - borrowed.saved.count())
+            total = 0
         }
         borrowed.saved.bytes->append_copies(piece)
     }
