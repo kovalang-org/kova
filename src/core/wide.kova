@@ -75,7 +75,7 @@ fn (w: mut BodyLowering)->wide_binary(
     w.wide->put(u64(home.index), facts)
     let kind: ?Arithmetic = arithmetic(op)
     if op == ast::BinOp.Shl || op == ast::BinOp.Shr {
-        try w->wide_shift(b, op, input, home, x, y, loc)
+        try w->wide_shift(b, op, input, home, x, y, a_facts.small == 1, loc)
         return held_object(home, checked::Mode.Value)
     }
     if kind == null {
@@ -420,6 +420,7 @@ fn (w: mut BodyLowering)->wide_shift(
     home: ValueId,
     x: ValueId,
     y: ValueId,
+    one: bool,
     loc: checked::Loc,
 ) !LowerFault {
     let zero: ValueId = w.graph->constant(WIDE, 0)
@@ -434,6 +435,10 @@ fn (w: mut BodyLowering)->wide_shift(
     let bad: ValueId = w.graph->constant(WIDE, u64.MAX)
     let amount: ValueId = w.graph->emit(WIDE, Op.Select{ cond: fits, yes: low, no: bad })
     w->check(b, Predicate.UnsignedLimit{ value: amount, bound: u64(n) * 64 - 1 }, loc)
+    if one && op == ast::BinOp.Shl {
+        w->single_bit(home, n, low, zero)
+        return
+    }
     // Work from the far end, so each word can overwrite its input after its neighbour reads it.
     var words = [5]ValueId.filled(zero)
     let right: bool = op == ast::BinOp.Shr
@@ -455,6 +460,22 @@ fn (w: mut BodyLowering)->wide_shift(
             index = n - 1 - i
         }
         w.graph->write_at(home, index * 8, words[usize(i)])
+    }
+}
+
+// A zero-filled funnel uses just the low six bits. The rest name the only nonzero word.
+fn (w: mut BodyLowering)->single_bit(home: ValueId, n: u32, low: ValueId, zero: ValueId) {
+    let one: ValueId = w.graph->constant(WIDE, 1)
+    let bit: ValueId = w.graph->emit(
+        WIDE,
+        Op.Funnel{ pair: [one, zero], amount: low, right: false },
+    )
+    let index: ValueId = w->word_shift(low, 6, true)
+    for i in 0..<n {
+        let word: ValueId = w.graph->constant(WIDE, u64(i))
+        let here: ValueId = w.graph->compare(Comparison.Eq, index, word)
+        let value: ValueId = w->word_select(here, bit, zero)
+        w.graph->write_at(home, i * 8, value)
     }
 }
 
