@@ -987,8 +987,15 @@ fn (s: Simplify).fold(g: Graph, ix: Index, op: Op, ty: Lane, i: usize) ?Fold {
             return Fold.Rewrite{ op: Op.Iconst{ bits: masked } }
         }
         Op.Funnel => {
-            let amount: ?u64 = s.literal(g, ix, op.amount)
+            let count: ?Op = s.def_op(g, ix, s.value(op.amount))
+            let amount: ?u64 = constant_bits(count)
             if amount == null {
+                let by: ?ValueId = s.unmasked(g, ix, count, 63)
+                if by != null {
+                    return Fold.Rewrite{
+                        op: Op.Funnel{ pair: op.pair, amount: by, right: op.right },
+                    }
+                }
                 return null
             }
             let bits: u64 = amount & 63
@@ -1398,6 +1405,23 @@ struct WordBits {
     mask: u64,
 }
 
+// An outer mask, or an operation that only reads those bits, makes an inner mask redundant if it
+// preserves all the required bits.
+fn (s: Simplify).unmasked(g: Graph, ix: Index, op: ?Op, read: u64) ?ValueId {
+    match op {
+        Op.Arithmetic => {
+            if op.kind == Arithmetic.BitAnd {
+                let mask: ?u64 = s.literal(g, ix, op.pair[1])
+                if mask != null && (mask & read) == read {
+                    return s.value(op.pair[0])
+                }
+            }
+        }
+        null, _ => {}
+    }
+    return null
+}
+
 // A word put together again from its own parts, or a mask that clears nothing.
 fn (s: Simplify).whole_word(
     g: Graph,
@@ -1409,10 +1433,24 @@ fn (s: Simplify).whole_word(
 ) ?Fold {
     if kind == Arithmetic.BitAnd {
         let kept: ?u64 = s.literal(g, ix, pair[1])
-        if kept == null || (s.maybe_set(g, p, ix, pair[0], PART_STEPS) & ~kept) != 0 {
+        if kept == null {
             return null
         }
-        return Fold.Value{ value: pair[0] }
+        if (s.maybe_set(g, p, ix, pair[0], PART_STEPS) & ~kept) == 0 {
+            return Fold.Value{ value: pair[0] }
+        }
+        let input: ?ValueId = s.unmasked(g, ix, s.def_op(g, ix, s.value(pair[0])), kept)
+        if input == null {
+            return null
+        }
+        return Fold.Rewrite{
+            op: Op.Arithmetic{
+                kind: kind,
+                pair: [input, pair[1]],
+                checked_at: null,
+                overflow_at: null,
+            },
+        }
     }
     let a: WordBits = s.word_bits(g, p, ix, pair[0], ty)
     if a.turn != 0 || g.lane(a.word) != ty || a.mask == ty.mask() {

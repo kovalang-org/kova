@@ -1962,6 +1962,53 @@ fn (s: Selector).copy_inline(m: mut Func, dest: ValueId, src: ValueId, bytes: u3
     }
 }
 
+// Zero minus the logical sign bit makes a padding word. The same word also fills a right funnel on
+// the signed high word, making that an arithmetic shift.
+fn (s: Selector).padding_source(g: core::Graph, mask: ValueId) ?ValueId {
+    let op: ?core::Op = s.def(g, mask)
+    match op {
+        core::Op.Arithmetic => {
+            if (
+                op.kind != core::Arithmetic.Sub
+                || op.overflow_at != null
+                || !s.is_zero(g, op.pair[0])
+            ) {
+                return null
+            }
+            let high: ?core::Op = s.def(g, op.pair[1])
+            match high {
+                core::Op.Funnel => {
+                    if (
+                        high.right
+                        && s.is_zero(g, high.pair[1])
+                        && s.integer_literal(g, high.amount) == 63
+                    ) {
+                        return high.pair[0]
+                    }
+                }
+                null, _ => {}
+            }
+        }
+        null, _ => {}
+    }
+    return null
+}
+
+fn (s: Selector).select_padding(m: mut Func, g: core::Graph, k: usize) bool {
+    let bit: ValueId = g.inst_rows()[k].result ?? NO_RESULT
+    let mask: ?ValueId = g.inst_rows()[k + 1].result
+    if !s.facts || mask == null || s.sole(bit) != u32(k + 1) {
+        return false
+    }
+    let word: ?ValueId = s.padding_source(g, mask)
+    if word == null {
+        return false
+    }
+    let op = Op.ShiftImm{ kind: Shift.ArithmeticRight, count: 63 }
+    s.add1(mut m, op, in_reg(word), in_reg(mask), 0)
+    return true
+}
+
 fn (s: Selector).select_funnel(
     m: mut Func,
     g: core::Graph,
@@ -1979,7 +2026,11 @@ fn (s: Selector).select_funnel(
         kind = Shift.Right
         back = Shift.Left
     }
-    let plain: bool = s.is_zero(g, pair[1])
+    var plain: bool = s.is_zero(g, pair[1])
+    if right && !plain && s.padding_source(g, pair[1]) == pair[0] {
+        plain = true
+        kind = Shift.ArithmeticRight
+    }
     if k == null {
         let by: Operand = s.use_of(Form.Shift, 1, amount)
         if plain {
