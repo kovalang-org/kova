@@ -8,6 +8,22 @@ import kova_compiler::cells
 import kova_compiler::checked
 import kova_compiler::image
 
+// The functions that the language or `std` calls for a type.
+pub const UNNAMED: [12]String = [
+    "cleanup",
+    "clone",
+    "hash",
+    "format",
+    "serialize",
+    "deserialize",
+    "write_key",
+    "read_key",
+    "read",
+    "write",
+    "next",
+    "message",
+]
+
 // What a check can learn of a type without the name of a member of it. A later check compares each
 // of them, so one that is new here is compared from then on. Most are asked by their name
 // (`Question.Fact`). `Kind` and `Interfaces` are what a row says without its members
@@ -267,7 +283,7 @@ fn (s: TypeStore).fact(i: u32, kind: TypeFact, size: u64, n: mut Natures) u64 {
         TypeFact.ForeignOwner => return yes_or_no(s.c_owner(i))
         TypeFact.ViewDepth => return u64(s.view_depth(t))
         TypeFact.ValueFunction => return yes_or_no(s.value_function(i) != null)
-        TypeFact.Interfaces => return s.interfaces_hash(s.row(i))
+        TypeFact.Interfaces => return s.interfaces_hash(i)
         TypeFact.ChannelEnds => return s.ends_within(i, mut n.met[IN_ENDS])
         TypeFact.Guards => return s.guards_seen(t, mut n.met[IN_GUARDS])
         TypeFact.Clock => return yes_or_no(s.is_within(i, IN_CLOCK, mut n))
@@ -379,7 +395,7 @@ fn (s: TypeStore).said_of(i: u32, in_library: bool, text: u64) u64 {
     if in_library {
         return all
     }
-    all = image::wyhash(all ^ s.interfaces_hash(r), "")
+    all = image::wyhash(all ^ s.interfaces_hash(i), "")
     var bits: u64 = u64(u32(r.drops)) | (u64(u32(r.exported)) << 1)
     bits |= u64(u32(s.value_function(r.decl(i)) != null)) << 2
     bits |= u64(u32(r.is_enum())) << 3
@@ -542,7 +558,9 @@ fn (s: mut RowSaid)->maybe(v: ?ObjectRef) ?ObjectRef {
 }
 
 // In any order: a declaration's line may name them in another.
-fn (s: TypeStore).interfaces_hash(r: TypeRow) u64 {
+fn (s: TypeStore).interfaces_hash(i: u32) u64 {
+    let r: TypeRow = s.row(i)
+    let decl: u32 = r.decl(i)
     var all: u64 = u64(r.std_ifaces) + 1
     if r.own_eq {
         all += 1 << 8
@@ -550,19 +568,39 @@ fn (s: TypeStore).interfaces_hash(r: TypeRow) u64 {
     if r.own_hash {
         all += 1 << 9
     }
+    // A body need not name the method it uses. Record misses too: a written method can replace a
+    // generated one or disappear while its implements clause stays the same.
+    let methods: ?cells::Index<u32> = s.signatures.methods.by_owner.get(u64(decl))
+    if methods != null {
+        for bit, name in UNNAMED {
+            if methods.get(name) != null {
+                all |= 1 << (10 + u64(bit))
+            }
+        }
+    }
     all = image::wyhash(all, "")
     for c in r.conditions {
         all = all +% s.target_said(c.bound, s.target_said(c.on, u64(c.parameter) + 1))
     }
     for k in r.implemented {
-        all = all +% s.row_said(k, 0)
+        all = all +% s.interface_said(k, 0)
     }
     return all
 }
 
+// A conversion or constraint can ask for any interface reached from the one named. As in `reaches`,
+// an interface's implemented list already includes every ancestor.
+fn (s: TypeStore).interface_said(i: u32, so_far: u64) u64 {
+    var line: u64 = s.row_said(i, so_far)
+    for parent in s.row(i).implemented {
+        line = line +% s.row_said(parent, 0)
+    }
+    return image::wyhash(line, "")
+}
+
 fn (s: TypeStore).target_said(t: Target, so_far: u64) u64 {
     match t {
-        Target.Iface => return s.row_said(t.index, so_far)
+        Target.Iface => return s.interface_said(t.index, so_far)
         Target.Std => return image::wyhash(so_far ^ u64(t.tag), "std")
     }
 }
