@@ -1224,6 +1224,67 @@ fn (s: Selector).low_product(m: mut Func, pair: [2]ValueId, next: core::Inst) bo
     }
 }
 
+// Follow a single arithmetic chain back to the same block parameter. A product used for addressing
+// or another accumulator doesn't put its latency on this recurrence.
+fn (s: Selector).feeds_back(g: core::Graph, p: core::Payloads, x: ValueId, product: ValueId) bool {
+    var v: ValueId = product
+    for _ in 0..<WINDOW {
+        let user: ?u32 = s.sole(v)
+        if user == null {
+            return false
+        }
+        if (user & USER_TERM) != 0 {
+            let t: core::Term = last_term(g, usize(user & ~USER_TERM))
+            match t {
+                core::Term.Jump => {
+                    let pos: u32 = x.index -% g.basic(t.to).params.start
+                    return pos < t.args.count && p.values(t.args)[usize(pos)] == v
+                }
+                _ => return false
+            }
+        }
+        let row: core::Inst = g.inst_rows()[usize(user)]
+        match row.op {
+            core::Op.Arithmetic => v = row.result ?? NO_RESULT
+            _ => return false
+        }
+    }
+    return false
+}
+
+// On x86 an immediate multiply takes three cycles. A shift and add or subtract take two, but cost
+// extra instructions: spend them only when the next iteration waits on the result.
+fn (s: Selector).short_product(
+    m: mut Func,
+    g: core::Graph,
+    p: core::Payloads,
+    x: ValueId,
+    k: i32,
+    dst: Operand,
+) bool {
+    if k < 3 || s.rules.isa != Isa.X8664 || !s.o.matcher {
+        return false
+    }
+    var power: u64 = u64(k) - 1
+    var kind = Alu.Add
+    if !is_pow2(power) {
+        power += 2
+        kind = Alu.Sub
+    }
+    if !is_pow2(power) || !s.feeds_back(g, p, x, dst.value) {
+        return false
+    }
+    let n: u8 = ctz64(power)
+    if kind == Alu.Add && n <= s.rules.address.lea_shift {
+        s.add2(mut m, Op.Lea{ shift: n }, in_reg(x), in_reg(x), dst, 0)
+    } else {
+        let shifted: Operand = Selector.word(mut m)
+        s.add1(mut m, Op.ShiftImm{ kind: Shift.Left, count: n }, in_reg(x), shifted, 0)
+        s.add2(mut m, Op.Alu{ kind: kind }, shifted, in_reg(x), dst, 0)
+    }
+    return true
+}
+
 fn (s: mut Selector)->select_arithmetic(
     m: mut Func,
     g: core::Graph,
@@ -1384,7 +1445,9 @@ fn (s: mut Selector)->select_arithmetic(
                 imm = null
             }
             if imm != null {
-                s.add1(mut m, Op.MulImm{ value: imm }, in_reg(pair[0]), dst, 0)
+                if !s.short_product(mut m, g, p, pair[0], imm, dst) {
+                    s.add1(mut m, Op.MulImm{ value: imm }, in_reg(pair[0]), dst, 0)
+                }
             } else {
                 s.add2(mut m, Op.Mul, in_reg(pair[0]), in_reg(pair[1]), dst, 0)
             }

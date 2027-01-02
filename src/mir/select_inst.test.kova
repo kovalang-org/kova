@@ -486,3 +486,46 @@ test "a suffix and its whole moves align their vectors from the end with a field
         }
     }
 }
+
+test "only a product feeding its own next iteration trades instructions for latency" {
+    for k in [_]u64([3, 5, 7, 9, 15, 17, 19, 33, 63, 0x7fff_ffff]) {
+        for waits in [false, true] {
+            var g = core::Graph.new(NATIVE)
+            var p = core::Payloads.new()
+            let inputs: [2]Lane = [WORD, Lane.Bool]
+            g->start(inputs)
+            let head: BlockId = g->block([WORD])
+            let body: BlockId = g->block([])
+            let done: BlockId = g->block([])
+            g->end(jump(mut p, head, [value_at(0)]))
+            g->begin(head)
+            let x: ValueId = value_at(g.basic(head).params.start)
+            g->end(branch(value_at(1), body, done))
+            g->begin(body)
+            let factor: ValueId = word(mut g, k)
+            var source: ValueId = value_at(0)
+            if waits {
+                source = x
+            }
+            let mul: ValueId = lane_math(mut g, WORD, core::Arithmetic.Mul, source, factor)
+            let updated: ValueId = lane_math(mut g, WORD, core::Arithmetic.Add, mul, value_at(0))
+            g->end(jump(mut p, head, [updated]))
+            g->begin(done)
+            g->end(core::Term.Ret{ value: x })
+            let m: Func = select_graph(g, p, inputs, WORD, Isa.X8664, RELEASE)
+            m.expect_allocates()
+            let op: Op = m.defining_op(mul)
+            match op {
+                Op.MulImm => testing::expect(!waits || k == 19)
+                Op.Lea => testing::expect(waits && (k == 3 || k == 5 || k == 9))
+                Op.Alu => {
+                    testing::expect(waits && (k == 7 || (k > 9 && k != 19)))
+                    testing::expect(
+                        (op.kind == Alu.Sub) == (k == 7 || k == 15 || k == 63 || k == 0x7fff_ffff),
+                    )
+                }
+                _ => panic("unexpected product")
+            }
+        }
+    }
+}

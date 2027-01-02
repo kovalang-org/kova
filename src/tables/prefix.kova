@@ -15,9 +15,9 @@ pub const SIGNATURE_KEY: u64 = 0xd232a37f23ec0e29
 
 const TYPE_INFO: String = "checker.types.TypeInfo"
 
-// Wyhash of the writer's wire type names for the closed buckets: []const
-// hash_map.Custom(checker.types.Types.Made,u32,checker.types.Types.Made.Context,80).KV
-const MADE_BUCKET: u64 = 0x7e5941b4ca7672a2
+// row_kind("checker.types.Types.Made.FramedBucket"). An unframed bucket must fail the row check
+// even when the browser supplies the matching stamp for an older image.
+const MADE_BUCKET: u64 = 0xcd38d0f2cb886e2b
 
 // []const hash_map.Custom([]const u8,u32,hash_map.StringContext,80).KV
 pub const NAME_BUCKET: u64 = 0xeab47c2083fd35f6
@@ -70,7 +70,7 @@ pub fn row_section(data: []u8) usize!RowError {
 }
 
 // The prefix in `image`, written from `files`: refused unless every row section is whole, there are
-// two index rows, one scope row and one link row per file, one layout per type, and one stub and
+// three index rows, one scope row and one link row per file, one layout per type, and one stub and
 // one template per signature.
 pub fn Prefix.open(image: own std_assets::PrefixImage, files: own StdFiles) Prefix!RowError {
     var p = Prefix{
@@ -94,7 +94,7 @@ pub fn Prefix.open(image: own std_assets::PrefixImage, files: own StdFiles) Pref
     let n_files: usize = p.files.len()
     let signatures: usize = try p.count(std_assets::PrefixSection.Signatures)
     if (
-        try p.count(std_assets::PrefixSection.Indexes) != 2
+        try p.count(std_assets::PrefixSection.Indexes) != 3
         || try p.count(std_assets::PrefixSection.Scopes) != n_files
         || try p.count(std_assets::PrefixSection.Link) != n_files
         || try p.count(std_assets::PrefixSection.Types)
@@ -229,7 +229,8 @@ pub fn (p: Prefix).type_row(i: u32) TypeRow!RowError {
     return try decode_type_row(row, RefForm.Image)
 }
 
-// The row a key was interned at in the prefix: its bucket, decoded, compared in full.
+// Bound each key before decoding it. The row check covers the whole bucket; only a matching hash
+// needs a full comparison, including any type arguments or out-of-line C spelling.
 pub fn (p: Prefix).made(key: Made, hash: u64) ?u32!RowError {
     if p.live.len() != 0 {
         return p.live[0].made.get(key, hash)
@@ -240,16 +241,28 @@ pub fn (p: Prefix).made(key: Made, hash: u64) ?u32!RowError {
     }
     let bucket: []u8 = try p.row(std_assets::PrefixSection.Made, usize(hash % u64(n)), MADE_BUCKET)
     let objects: []u8 = p.section(std_assets::PrefixSection.Objects)
-    var c = In{ form: RefForm.Image, .. }
+    return try p.made_in(bucket, objects, key, hash)
+}
+
+fn (p: Prefix).made_in(bucket: []u8, objects: []u8, key: Made, hash: u64) ?u32!RowError {
+    var c = In{ .. }
     var found: ?u32 = null
     for _ in 0..<try c->count(bucket) {
-        let k: Made = try c->made(bucket, objects, [])
+        let candidate: u64 = try c->wide(bucket)
+        let bytes: []u8 = try c->bytes(bucket)
         let value: u32 = try c->word(bucket)
-        if value >= p.n_types {
+        if bytes.len() == 0 || value >= p.n_types {
             return RowError.Malformed
         }
-        if found == null && k == key {
-            found = value
+        if candidate == hash {
+            var input = In{ form: RefForm.Image, .. }
+            let k: Made = try input->made(bytes, objects, [])
+            if input.at != bytes.len() {
+                return RowError.Malformed
+            }
+            if found == null && k == key {
+                found = value
+            }
         }
     }
     if c.at != bucket.len() {

@@ -134,6 +134,51 @@ fn browser_program(
     return result
 }
 
+// Reconstruct the inputs independently from the scopes and module sources. A second file importing
+// the same header still owns an ordinal, but must not publish a second table.
+fn check_header_inputs(library: tables::Prefix, s: mut StdProducer, io: std::Io) !std::IoError {
+    let inputs: List<tables::HeaderInput>!tables::RowError = library.header_inputs()
+    if inputs.error != null {
+        panic("missing header inputs")
+    }
+    var ordinal: usize = 0
+    let files: tables::StdFiles = library.std_files()
+    for i, file in files.all() {
+        let scope_row: tables::BoundFile!tables::RowError = library.scope(i)
+        if scope_row.error != null {
+            panic("missing scope")
+        }
+        let at: ?u32 = scope_row.scope.header_import()
+        if at == null {
+            continue
+        }
+        let input: tables::HeaderInput = inputs[ordinal]
+        ordinal += 1
+        let src = diag::Source.init(file.name.clone(), s.texts[i].clone())
+        let lc: diag::LineCol = src.line_col(at)
+        testing::expect(input.file == i && input.line == lc.line && input.col == lc.col)
+        testing::expect(input.text == src.line_text(lc.line))
+        if s.probes.contains(file.module) {
+            testing::expect(input.probes.len() == 0)
+            continue
+        }
+        let dir: String = file.module.trim_prefix("std::").replace_all("::", "/")
+        let path = "${s.root}/${dir}/c.h"
+        let expected: c_table::Table = try s->table(file.module, path, io)
+        testing::expect(input.probes == s.probes.at(file.module))
+        let request = c_table::Request{
+            target: expected.target(),
+            path: path.clone(),
+            text: List<u8>.from(try package::read_file(path, io)),
+            names: input.probes.clone(),
+            ..
+        }
+        let actual: c_table::Table!c_table::ReadError = request.read()
+        testing::expect(actual.error == null && actual.table_bytes() == expected.table_bytes())
+    }
+    testing::expect(ordinal == inputs.len() && ordinal > s.probes.len())
+}
+
 test "the browser std and the full std compile the same program" (io: std::Io) {
     var full: StdProducer = try repo_std(target::BROWSER_WASM, io)
     full.product = StdProduct.Prefix
@@ -179,6 +224,8 @@ test "the browser std and the full std compile the same program" (io: std::Io) {
     if a == null || b == null {
         panic("cannot encode the library")
     }
+    let installed: tables::Prefix = try tables::Prefix.read(String.from(a.clone()), stamp, files)
+    try check_header_inputs(installed, mut full, io)
     for text in [
         "import std::math\n\nfn main() {\n    var xs = List<f64>.new()\n    xs->push(math::sin(1.0))\n    if xs[0] < 0.0 { panic(\"negative\") }\n}\n",
         "import std\n\nfn run(n: u32, _: Ptr<usize>, _: std::Io) u32 { return n }\nfn main() { if std::Js.start(1, run) == 0 { panic(\"null\") } }\n",
