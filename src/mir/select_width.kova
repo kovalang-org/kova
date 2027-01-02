@@ -1,0 +1,106 @@
+//! Required low bytes of signed results. Work on the final operands: a widening conversion can
+//! disappear, leaving the narrow definition with wide readers. The selector's use and definition
+//! tables are free by now.
+
+import kova_compiler::core
+
+fn (s: mut Selector)->low_results(m: mut Func) {
+    fill_list(mut s.uses, m.types.len(), 0)
+    s.user->clear()
+    s.defs->clear()
+    for k in 0..<m.insts.len() {
+        let n: usize = m.insts.len() - 1 - k
+        let i: Inst = m.insts[n]
+        var bytes: u8 = 8
+        match i.op {
+            Op.Jump => {
+                if i.src.count != 0 {
+                    s.user->push(u32(n))
+                }
+                continue
+            }
+            // The low bits depend only on the same bits of the operands.
+            Op.ScalarSelect, Op.Alu, Op.AluImm, Op.Mul, Op.MulImm => {
+                s.user->push(u32(n))
+                s.defs->push(u32(n))
+                continue
+            }
+            Op.Load, Op.AluMem => s.defs->push(u32(n))
+            Op.ExitAlu => {
+                let int: IntLane = i.op.int
+                if int.signed && int.bits < 64 {
+                    s.defs->push(u32(n))
+                    // Other arm64 checks compare the full result with its sign extension.
+                    if m.isa == Isa.X8664 || (int.bits == 32 && i.op.kind != core::Arithmetic.Mul) {
+                        bytes = int.bits / 8
+                    }
+                }
+            }
+            Op.Compare => bytes = i.op.cmp.bytes
+            Op.Branch => {
+                let cmp: ?BranchCompare = i.op.cmp
+                match cmp {
+                    BranchCompare.Int => bytes = cmp.cmp.bytes
+                    null, _ => {}
+                }
+            }
+            Op.Store => {
+                if i.src.count > i.op.mem.address_count() {
+                    bytes = lane_bytes(i.op.mem.ty)
+                }
+            }
+            _ => {}
+        }
+        for u in m.uses(i) {
+            let v = usize(u.value.index)
+            if bytes > s.uses[v] {
+                s.uses[v] = bytes
+            }
+            match i.op {
+                Op.Store => bytes = 8
+                _ => {}
+            }
+        }
+    }
+    // Follow backedges to a fixed point. Keep all extensions if the chains run too deep.
+    for _ in 0..<8 {
+        var changed = false
+        for row in s.user {
+            let i: Inst = m.insts[usize(row)]
+            for j, u in m.uses(i) {
+                var bytes: u8 = 8
+                let d: ?Operand = i.dst
+                if d != null {
+                    bytes = s.uses[usize(d.value.index)]
+                }
+                match i.op {
+                    Op.Jump => bytes = s.uses[usize(m.params[usize(i.op.to.index)].start) + j]
+                    Op.ScalarSelect => {
+                        if i.op.select.cond == null && j + 1 == usize(i.src.count) {
+                            bytes = 8
+                        }
+                    }
+                    _ => {}
+                }
+                let v = usize(u.value.index)
+                if bytes > s.uses[v] {
+                    s.uses[v] = bytes
+                    changed = true
+                }
+            }
+        }
+        if !changed {
+            for row in s.defs {
+                let d: ?Operand = m.insts[usize(row)].dst
+                if d != null {
+                    let v = usize(d.value.index)
+                    let ty: Lane = m.types[v]
+                    if signed_lane(ty) && lane_bytes(ty) < 8 && s.uses[v] <= lane_bytes(ty) {
+                        m.insts[usize(row)].low = true
+                    }
+                }
+            }
+            return
+        }
+    }
+}

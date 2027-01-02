@@ -1270,7 +1270,7 @@ fn (mem: Memory).mem_width() abi::X86Width {
 
 fn (w: mut Emitter)->compare(m: Func, cmp: Compare, src: []u8) {
     if cmp.mem != null {
-        // At the operands' own width: both sides are canonical, so it orders as theirs.
+        // Compare at the operands' own width.
         let mem: Memory = m.memories[usize(cmp.mem)]
         if cmp.imm != null {
             w.e->alu_memory_imm(
@@ -1290,19 +1290,20 @@ fn (w: mut Emitter)->compare(m: Func, cmp: Compare, src: []u8) {
         return
     }
     let lhs: abi::X86Reg = x86_reg(src[0])
+    let width: abi::X86Width = width_of(u32(cmp.bytes) * 8)
     if cmp.imm != null {
         let rhs: i32 = cmp.imm
         if cmp.bits {
             w.e->test_imm(lhs, u32(rhs))
         } else if rhs == 0 && (cmp.cond == Cond.Equal || cmp.cond == Cond.NotEqual) {
-            w.e->alu(abi::X86Alu.Test, lhs, lhs, abi::X86Width.Qword)
+            w.e->alu(abi::X86Alu.Test, lhs, lhs, width)
         } else {
-            w.e->alu_imm(abi::X86Alu.Compare, lhs, rhs, abi::X86Width.Qword)
+            w.e->alu_imm(abi::X86Alu.Compare, lhs, rhs, width)
         }
     } else if cmp.bits {
         w.e->alu(abi::X86Alu.Test, lhs, x86_reg(src[1]), abi::X86Width.Qword)
     } else {
-        w.e->alu(abi::X86Alu.Compare, lhs, x86_reg(src[1]), abi::X86Width.Qword)
+        w.e->alu(abi::X86Alu.Compare, lhs, x86_reg(src[1]), width)
     }
 }
 
@@ -1868,11 +1869,11 @@ fn (w: mut Emitter)->dispatch(m: Func, sw: Switch, src: []u8, next: u32) {
     }
 }
 
-// The width an integer operation writes: a `u32` result in the 32-bit form, which clears the upper
-// half as its canonical form needs; any other in 64 bits.
+// The width an integer operation writes: 32 bits for a `u32` (which clears the upper half) or when
+// only the low bytes matter.
 fn (m: Func).lane_bits(i: Inst) abi::X86Width {
     let ty: Lane = m.dst_lane(i)
-    if lane_bytes(ty) == 4 && !signed_lane(ty) {
+    if i.low || (lane_bytes(ty) == 4 && !signed_lane(ty)) {
         return abi::X86Width.Dword
     }
     return abi::X86Width.Qword
@@ -1886,10 +1887,9 @@ fn (m: Func).dst_lane(i: Inst) Lane {
     return m.types[usize(d.value.index)]
 }
 
-// Whether instruction `i` leaves its result canonical already (known extension), so that no
-// extension follows it.
+// Whether the result is already canonical or no use needs the extension.
 fn (m: Func).canonical_result(i: Inst) bool {
-    if i.exact {
+    if i.exact || i.low {
         return true
     }
     // The operation first: most say without the type.
@@ -1980,14 +1980,7 @@ fn (kind: Shift).shift_canonical(unsigned: bool, u32_form: bool) bool {
 // The stored value's register and the address's registers of a load or a store: a store's value
 // comes first unless it stores a constant.
 fn (mem: Memory).address_regs(src: []u8) []u8 in src {
-    var address: usize = 0
-    if mem.slot == null {
-        address += 1
-    }
-    if mem.index_shift != null {
-        address += 1
-    }
-    return src[(src.len() - address)..<src.len()]
+    return src[(src.len() - usize(mem.address_count()))..<src.len()]
 }
 
 // Lock incq [disp32]. No register, and no flags live across a block entry or the end of a check
@@ -2392,7 +2385,7 @@ fn (w: mut Emitter)->insts(
                         x86_reg(dst),
                         address,
                         mem.mem_width(),
-                        signed_lane(mem.ty),
+                        signed_lane(mem.ty) && !inst.low,
                     )
                 }
             }
@@ -2588,7 +2581,7 @@ fn (w: mut Emitter)->insts(
                 w.e->bit_scan(target_reg, x86_reg(src[0]), inst.op.leading, inst.op.bits == 64)
                 // Only bsr takes a fallback here: it sets ZF on zero.
                 if src.len() == 2 {
-                    w.e->cmov(abi::X86Condition.Equal, target_reg, x86_reg(src[1]))
+                    w.e->cmov(abi::X86Condition.Equal, target_reg, x86_reg(src[1]), true)
                 }
                 if inst.op.leading {
                     w.e->alu_imm(
@@ -2843,7 +2836,13 @@ fn (w: mut Emitter)->insts(
             Op.ScalarSelect => {
                 let cond: ?Cond = inst.op.select.cond
                 w.compare_flags >>= 1
-                w.e->mov(x86_reg(dst), x86_reg(src[0]))
+                // For a low select MOVSXD copies enough bits in the same space as MOV. It schedules
+                // better in a tight clamp loop on Zen 4.
+                if inst.low && dst != src[0] {
+                    w.e->movsxd(x86_reg(dst), x86_reg(src[0]))
+                } else {
+                    w.e->mov(x86_reg(dst), x86_reg(src[0]))
+                }
                 if cond == null {
                     w.e->alu(
                         abi::X86Alu.Test,
@@ -2851,9 +2850,9 @@ fn (w: mut Emitter)->insts(
                         x86_reg(src[2]),
                         abi::X86Width.Qword,
                     )
-                    w.e->cmov(abi::X86Condition.NotEqual, x86_reg(dst), x86_reg(src[1]))
+                    w.e->cmov(abi::X86Condition.NotEqual, x86_reg(dst), x86_reg(src[1]), !inst.low)
                 } else {
-                    w.e->cmov(cond.x86_cond(), x86_reg(dst), x86_reg(src[1]))
+                    w.e->cmov(cond.x86_cond(), x86_reg(dst), x86_reg(src[1]), !inst.low)
                 }
             }
             Op.Jump => {
@@ -3002,10 +3001,9 @@ fn (w: mut Emitter)->insts(
                 } else {
                     w->jump(inst.op.failure, abi::X86Condition.Below)
                 }
-                // ADD and SUB start with a canonical operand, even when copied. A byte or word
-                // write preserves its zero high bits; a dword write clears them. Neither preserves
-                // a sign extension if the sign changes. Only signed MUL gets here.
-                if int.signed {
+                // Unsigned ADD and SUB preserve the high zeros or clear them on a dword write. A
+                // sign change can invalidate a sign extension. Only signed MUL gets here.
+                if int.signed && !inst.low {
                     w.e->canonical(x86_reg(dst), width_of(u32(int.bits)), int.signed)
                 }
             }

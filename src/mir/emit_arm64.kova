@@ -1434,7 +1434,13 @@ fn (w: mut ArmEmitter)->keep(how: abi::ArmAccess, regs: []u8) {
     }
 }
 
-fn (w: mut ArmEmitter)->access(load: bool, mem: Memory, src: []u8, dst: abi::ArmReg) !EmitError {
+fn (w: mut ArmEmitter)->access(
+    load: bool,
+    low: bool,
+    mem: Memory,
+    src: []u8,
+    dst: abi::ArmReg,
+) !EmitError {
     let size: ?abi::ArmSize = scalar_size(u32(lane_bytes(mem.ty)))
     if size == null {
         w.gap = "a load of this width"
@@ -1445,7 +1451,7 @@ fn (w: mut ArmEmitter)->access(load: bool, mem: Memory, src: []u8, dst: abi::Arm
     if !load {
         how = abi::ArmAccess.Store
         reg = mem.stored_reg(src)
-    } else if signed_lane(mem.ty) {
+    } else if !low && signed_lane(mem.ty) {
         how = abi::ArmAccess.LoadSigned
         reg = dst
     } else {
@@ -1760,7 +1766,7 @@ fn (w: mut ArmEmitter)->cond(c: Cond) abi::ArmCondition!EmitError {
 fn (w: mut ArmEmitter)->compare(cmp: Compare, src: []u8) {
     let lhs: abi::ArmReg = general(src[0])
     let imm: ?i32 = cmp.imm
-    if cmp.word32 {
+    if cmp.bytes == 4 && imm != null {
         // The carry of x + 1 is x >= UINT32_MAX; Z means equality.
         w.e->arith_imm(abi::ArmArith.Adds, abi::ArmWidth.W, abi::ARM_ZR, lhs, 1, false)
         return
@@ -1777,7 +1783,7 @@ fn (w: mut ArmEmitter)->compare(cmp: Compare, src: []u8) {
     }
     w.e->arith(
         abi::ArmArith.Subs,
-        abi::ArmWidth.X,
+        arm_width(cmp.bytes == 8),
         abi::ARM_ZR,
         lhs,
         general(src[1]),
@@ -2286,7 +2292,7 @@ fn (w: mut ArmEmitter)->checked_arithmetic(
                 op = abi::ArmArith.Subs
             }
             w.e->arith_imm(op, width, dst, lhs, k, false)
-            w->checked_lane(kind, int, failure, dst)
+            w->checked_lane(kind, int, failure)
             return
         }
         let op: abi::ArmArith
@@ -2314,7 +2320,7 @@ fn (w: mut ArmEmitter)->checked_arithmetic(
             op = abi::ArmArith.Subs
         }
         w.e->arith(op, width, dst, lhs, rhs, abi::ArmShift.Lsl, 0)
-        w->checked_lane(kind, int, failure, dst)
+        w->checked_lane(kind, int, failure)
         return
     }
     if bits == 64 {
@@ -2363,23 +2369,14 @@ fn (w: mut ArmEmitter)->checked_arithmetic(
 
 // The branch of a checked add or subtract written in its lane's own width (64 or 32 bits), whose
 // flags hold its overflow: on overflow when signed, else on a carry out of an add or a borrow of a
-// subtract (carry clear). A signed 32-bit result is then sign-extended, as its 32-bit write cleared
-// the upper half.
-fn (w: mut ArmEmitter)->checked_lane(
-    kind: core::Arithmetic,
-    int: IntLane,
-    failure: BlockId,
-    dst: abi::ArmReg,
-) {
+// subtract (carry clear). The caller extends a signed 32-bit result if needed.
+fn (w: mut ArmEmitter)->checked_lane(kind: core::Arithmetic, int: IntLane, failure: BlockId) {
     if int.signed {
         w->jump(failure, abi::ArmCondition.Vs)
     } else if kind == core::Arithmetic.Add {
         w->jump(failure, abi::ArmCondition.Hs)
     } else {
         w->jump(failure, abi::ArmCondition.Lo)
-    }
-    if int.bits == 32 && int.signed {
-        w.e->extend(dst, dst, 32, true)
     }
 }
 
@@ -2637,13 +2634,13 @@ fn (w: mut ArmEmitter)->binding_address(
 }
 
 // One selected instruction's code, then the extension of a narrow result it leaves unextended.
-// Every integer register value is canonical: its type's low bits, sign- or zero-extended to 64.
-// Where the result is canonical already, nothing follows: a bitwise result of canonical inputs, a
-// right shift's in the type's own signedness, a conversion extended as it moves, a select of
-// canonical arms, a private body's parameters and a private call's result, which the other side
-// made canonical, and an add, subtract, multiply or left shift of a u32 in the 32-bit form, whose
-// write clears the upper half. Returns whether it wrote the next instruction too, as a pair with
-// this one (`pairs`: no edit after this one).
+// Integer results with wide readers must be canonical: sign- or zero-extended to 64 bits. Where the
+// result is canonical already, nothing follows: a bitwise result of canonical inputs, a right
+// shift's in the type's own signedness, a conversion extended as it moves, a select of canonical
+// arms, a private body's parameters and a private call's result, which the other side made
+// canonical, and an add, subtract, multiply or left shift of a u32 in the 32-bit form, whose write
+// clears the upper half. Returns whether it wrote the next instruction too, as a pair with this one
+// (`pairs`: no edit after this one).
 fn (w: mut ArmEmitter)->inst(
     p: core::Payloads,
     m: Func,
@@ -2678,7 +2675,7 @@ fn (w: mut ArmEmitter)->inst(
     } else {
         ty = core::WIDE
     }
-    let w32: bool = !def_vec && d != null && u32_lane(ty)
+    let w32: bool = i.low || (!def_vec && d != null && u32_lane(ty))
     let lane: abi::ArmWidth = arm_width(!w32)
     var extended = false
     var after = true
@@ -2930,7 +2927,7 @@ fn (w: mut ArmEmitter)->inst(
             if lane_float(mem.ty) {
                 w->float_access(true, mem, src, vdst)
             } else {
-                try w->access(true, mem, src, dst)
+                try w->access(true, i.low, mem, src, dst)
             }
             after = false
         }
@@ -2941,7 +2938,7 @@ fn (w: mut ArmEmitter)->inst(
             } else if pairs && w->pair(m, x, n) {
                 return true
             } else {
-                try w->access(false, mem, src, dst)
+                try w->access(false, false, mem, src, dst)
             }
         }
         Op.Compare => {
@@ -2984,9 +2981,9 @@ fn (w: mut ArmEmitter)->inst(
             if def_vec {
                 w.e->float_select(float_width(ty).arm_float(), vdst, vreg(src[1]), vreg(src[0]), on)
             } else {
-                w.e->select(dst, arms[1], arms[0], on)
+                w.e->select(arm_width(!i.low), dst, arms[1], arms[0], on)
             }
-            // Canonical arms, a canonical result.
+            // Wide readers require canonical arms.
             extended = true
         }
         Op.SetSite => {
@@ -3230,7 +3227,8 @@ fn (w: mut ArmEmitter)->inst(
         }
         Op.ExitAlu => {
             try w->checked_arithmetic(op.kind, op.int, op.imm, op.failure, src, dst)
-            after = false
+            // Only the W-form signed add and subtract can leave a noncanonical result.
+            after = op.int.bits == 32 && op.int.signed && op.kind != core::Arithmetic.Mul
         }
         Op.ExitOverflow => {
             try w->overflow(op.kind, op.int, op.failure, src, dst)
@@ -3500,7 +3498,7 @@ fn (w: mut ArmEmitter)->inst(
         // The core guard before it proves the value fits.
         Op.FloatToInt => w.e->float_to_int(op.width.arm_float(), !op.wide, dst, vreg(src[0]))
     }
-    if d != null && !def_vec && !extended && after && !i.exact {
+    if d != null && !def_vec && !extended && after && !i.exact && !i.low {
         w.e->extend(dst, dst, u32(lane_bytes(ty)) * 8, signed_lane(ty))
     }
     return false
