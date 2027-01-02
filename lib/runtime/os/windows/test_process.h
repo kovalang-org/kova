@@ -92,10 +92,8 @@ static int process_child(int argc, char **argv) {
         pthread_t id[4];
         for (uintptr_t i = 0; i < 4; i++) CHECK(pthread_create(&id[i], NULL, many_lines, (void *)i) == 0);
         for (int i = 0; i < 4; i++) CHECK(pthread_join(id[i], NULL) == 0);
-    } else if (strcmp(role, "has") == 0) {
-        DWORD flags;
-        snprintf(said, sizeof said, "%d", GetHandleInformation((HANDLE)(intptr_t)plain_int(first), &flags) != 0);
-        plain_write(out, said, strlen(said));
+    } else if (strcmp(role, "signal") == 0) {
+        SetEvent((HANDLE)(intptr_t)plain_int(first));
     } else if (strcmp(role, "env") == 0) {
         size_t units = 0;
         wchar_t *const all = GetEnvironmentStringsW();
@@ -640,15 +638,11 @@ static void test_process_handles(void) {
     // One that this program's C marked for children: not on the list, so not in the child.
     SECURITY_ATTRIBUTES all = {sizeof all, NULL, TRUE};
     const HANDLE marked = CreateEventW(&all, TRUE, FALSE, NULL);
-    // A number the child has no other handle at.
-    HANDLE high = NULL;
-    HANDLE spent[400];
-    for (int i = 0; i < 400; i++) CHECK(DuplicateHandle(GetCurrentProcess(), marked, GetCurrentProcess(), &spent[i], 0, TRUE, DUPLICATE_SAME_ACCESS));
-    high = spent[399];
+    // An inherited handle keeps its number, but the child can have one of its own there: signal it and look at ours.
     char number[24];
-    snprintf(number, sizeof number, "%d", (int)as_fd(high));
-    CHECK(prints((struct launch){.role = "has", .args = REF(text(number)), .arg_count = 1}, "0"));
-    for (int i = 0; i < 400; i++) CloseHandle(spent[i]);
+    snprintf(number, sizeof number, "%d", (int)as_fd(marked));
+    CHECK(prints((struct launch){.role = "signal", .args = REF(text(number)), .arg_count = 1}, ""));
+    CHECK(WaitForSingleObject(marked, 0) == WAIT_TIMEOUT);
     CloseHandle(marked);
     // Starts that work and that fail leave nothing open.
     CHECK(fails((struct launch){.program = text("C:/no/such.exe"), .in_kind = 1, .bytes = "x"}) == 5);
