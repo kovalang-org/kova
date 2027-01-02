@@ -1,0 +1,96 @@
+import std
+import std::testing
+
+// Two short lines fill the first read, splitting CRLF. Stop once on the larger refill.
+struct Joined implements std::Reader {
+    step: usize = 0,
+}
+
+fn (j: mut Joined)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    j.step += 1
+    if j.step == 1 {
+        testing::expect(buf.len() == 128)
+        buf[..<60] = "a".repeat(60)
+        buf[60] = '\n'
+        buf[61..<127] = "b".repeat(66)
+        buf[127] = '\r'
+        return buf
+    }
+    if j.step > 3 {
+        return null
+    }
+    if j.step == 2 {
+        testing::expect(buf.len() == 4096 - 128)
+        return std::IoError.TimedOut
+    }
+    buf[..<10] = "\nxy\n12tail"
+    return buf[..<10]
+}
+
+test "short lines grow on a full read and keep the split CRLF across a stop" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var input = std::BufferedReader<Joined>.new(Joined{ .. })
+    let first: ?String = try input->read_line(69, io)
+    testing::expect(first == "a".repeat(60))
+    testing::expect(input->read_line(69, io).error == std::IoError.TimedOut)
+    let next: ?String = try input->read_line(67, io)
+    testing::expect(next == "b".repeat(66))
+    testing::expect(try input->read_line(2, io) == "xy")
+    var buf = [2]u8.filled(0)
+    let got: ?[]u8 = try input->read(mut buf, io)
+    testing::expect(got != null && got == "12".bytes())
+    testing::expect(try input->read_all(4, io) == "tail")
+    testing::expect(try input->read_line(1, io) == null)
+}
+
+test "a shorter retry counts the buffered CR even after growth" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var input = std::BufferedReader<Joined>.new(Joined{ .. })
+    testing::expect(try input->read_line(69, io) != null)
+    testing::expect(input->read_line(69, io).error == std::IoError.TimedOut)
+    testing::expect(input->read_line(66, io).error == std::IoError.LineTooLong)
+    testing::expect(input->read_all(1000, io).error == std::IoError.LineTooLong)
+}
+
+test "a stopped whole read can supply the first line buffer" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var input = std::BufferedReader<Stalls>.new(Stalls{ fails: std::IoError.Cancelled, step: 0 })
+    testing::expect(input->read_all(16, io).error == std::IoError.Cancelled)
+    testing::expect(try input->read_line(7, io) == "partial")
+    testing::expect(try input->read_all(5, io) == "next\n")
+}
+
+struct Spaced implements std::Reader {
+    sent: bool = false,
+}
+
+fn (s: mut Spaced)->read(buf: mut []u8, _: std::Io) ?[]u8!std::IoError in buf {
+    testing::expect(buf.len() == 513)
+    if s.sent {
+        return null
+    }
+    s.sent = true
+    buf[..<4] = "a\nb\n"
+    return buf[..<4]
+}
+
+test "a short read keeps the original line room even when the limit rises" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var input = std::BufferedReader<Spaced>.new(Spaced{ .. })
+    testing::expect(try input->read_line(512, io) == "a")
+    testing::expect(try input->read_line(1, io) == "b")
+    testing::expect(try input->read_line(usize.MAX, io) == null)
+}
+
+test "a full line keeps NUL and leaves the tail for another reader" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let line: String = "${"a".repeat(126)}\x00"
+    for size in 1..<131 {
+        let pieces = Pieces{ text: "${line}\nx\x00\r\ntail", at: 0, size: size }
+        var input = std::BufferedReader<Pieces>.new(own pieces)
+        testing::expect(try input->read_line(127, io) == line)
+        var outer = std::BufferedReader<std::BufferedReader<Pieces>>.new(own input)
+        testing::expect(try outer->read_line(3, io) == "x\x00")
+        testing::expect(try outer->read_all(4, io) == "tail")
+    }
+}

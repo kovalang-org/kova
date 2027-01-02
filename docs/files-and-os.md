@@ -37,7 +37,7 @@ For scattered reads of a stable regular file, `import std::ptr` and write `let i
 ## Reading Lines
 
 - `std::BufferedReader<fs::FileReader>.new(own file)`; `input->read_line(longest, io) ?String!std::IoError in input`: the next line without `\n` (or `\r\n`), the last one even with no `\n`, then null. A line longer than `longest` bytes gives `LineTooLong`. The limit counts `\r` but not `\n`. A zero limit panics.
-- The reader starts with 4 KiB and keeps the space it allocates. Full reads can grow the buffer to 64 KiB for read-ahead. A long line or an interrupted `read_all` can grow it further.
+- The first line refill asks for `longest` bytes plus a newline, with a minimum of 128 bytes and a maximum of 4 KiB. If a smaller buffer fills, the next refill uses the rest of the first 4 KiB block for lines arriving together. Full reads can grow read-ahead to 64 KiB. The reader keeps the space it allocates. A long line or an interrupted `read_all` can grow it further.
 - The line is a view into the buffer, valid until the next read: keep it with `.clone()`; reading again while it is in use is `borrowed`. `??` on it gives a view of the buffer or of the default.
 - A read error, `LineTooLong` or `TooLarge` repeats on every later read. `Cancelled` and `TimedOut` don't stick.
 - `input->read` and `input->read_all` also work. For a small file, `read_all` then `text.lines()` is simpler.

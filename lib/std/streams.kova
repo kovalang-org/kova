@@ -2,6 +2,7 @@
 // writes bytes through `io`, as a file does, and a buffered type owns one. The buffered types are
 // generic, so a program that names neither carries none of their code.
 import std
+import std::math
 import std::os
 import std::ptr
 
@@ -18,18 +19,19 @@ pub interface Writer {
     fn (to: mut Self)->write(bytes: []u8, io: std::Io) !std::IoError
 }
 
-// Both buffers double as they fill. Only the reader can need more room for a single line or bytes
-// saved from an interrupted read.
+// A short first line limit can start below the usual 4 KiB. Only the reader can need more than 64
+// KiB for a single line or bytes saved from an interrupted read.
 const BUFFER_START: usize = 4096
 const BUFFER_GROWTH_LIMIT: usize = 65536
 
 // Lines and bytes read from the stream it owns, `R`, through a buffer: a line with
 // `input->read_line(longest, io)`, bytes with `input->read(mut buf, io)`, which gives those the
-// buffer holds first. The buffer starts at 4096 bytes. Full reads can grow it to 64 KiB. A long
-// line or an interrupted `read_all` can grow it further. A failure sticks, a line too long or a
-// whole read too large included: every later read returns it. `std::IoError.Cancelled` and
-// `TimedOut` don't: they say the `io` the call went through stopped, not that the stream failed, so
-// bytes not yet given to the caller stay in the reader.
+// buffer holds first. The first line read asks for room for the line and its newline, at least 128
+// bytes and at most 4 KiB. Full reads can grow the buffer to 64 KiB. A long line or an interrupted
+// `read_all` can grow it further. A failure sticks, a line too long or a whole read too large
+// included: every later read returns it. `std::IoError.Cancelled` and `TimedOut` don't: they say
+// the `io` the call went through stopped, not that the stream failed, so bytes not yet given to the
+// caller stay in the reader.
 pub struct BufferedReader<R: Reader> implements Reader {
     from: R,
     // The bytes read from the stream: those from `start` to `end`, `end` left out, are part of no
@@ -48,7 +50,7 @@ pub struct BufferedReader<R: Reader> implements Reader {
 pub fn BufferedReader<R>.new(stream: own R) BufferedReader<R> {
     return BufferedReader<R>{
         from: own stream,
-        data: List<u8>.filled(BUFFER_START, 0),
+        data: List<u8>.new(),
         start: 0,
         end: 0,
         ended: false,
@@ -77,7 +79,7 @@ fn (input: BufferedReader<R>).has_buffered() bool {
 // full read of the last upload says nothing about the size of the next request.
 fn (input: mut BufferedReader<R>)->has_input(io: std::Io) bool {
     if input.drained() {
-        let room: usize = input.data.len()
+        let room: usize = math::max(BUFFER_START, input.data.len())
         if input->fill(room, io).error != null {
             return false
         }
@@ -280,13 +282,24 @@ fn (input: mut BufferedReader<R>)->fail(e: std::IoError) std::IoError {
     return e
 }
 
-// Move the unfinished line to the front on every refill. Then a full buffer means the last read
-// filled its space, not that short reads added up across lines. Only a single line can force growth
-// past 64 KiB. Leave room for its newline without adding one to usize.MAX.
-fn (input: mut BufferedReader<R>)->fill(longest: usize, io: std::Io) !std::IoError {
+// Make room for the next read. A full small read can mean many lines together. Fill the rest of the
+// first 4 KiB block in place so later file reads still start on a page boundary.
+fn (input: mut BufferedReader<R>)->make_room(longest: usize) {
     let held: usize = input.end - input.start
     let size: usize = input.data.len()
     let full: bool = input.end == size
+    if size == 0 {
+        // Leave room for a newline and read ahead a little even on very short lines.
+        let first: usize = math::min(longest, BUFFER_START - 1) + 1
+        input.data = List<u8>.filled(math::max(first, 128), 0)
+        return
+    }
+    if full && size < BUFFER_START {
+        input.data->append_filled(BUFFER_START - size, 0)
+        return
+    }
+    // Move the unfinished line to the front. Only a single line can force growth past 64 KiB. Leave
+    // room for its newline without adding one to usize.MAX.
     if held == size || (full && size < BUFFER_GROWTH_LIMIT && size < longest) {
         var next: usize = size * 2
         if held < size && next > BUFFER_GROWTH_LIMIT {
@@ -303,6 +316,10 @@ fn (input: mut BufferedReader<R>)->fill(longest: usize, io: std::Io) !std::IoErr
     }
     input.start = 0
     input.end = held
+}
+
+fn (input: mut BufferedReader<R>)->fill(longest: usize, io: std::Io) !std::IoError {
+    input->make_room(longest)
     let got: ?[]u8!IoError = input.from->read(mut input.data[input.end..], io)
     if got.error != null {
         return input->fail(got.error)
