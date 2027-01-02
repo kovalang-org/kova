@@ -2,13 +2,14 @@
 // Granlund, Improved division by invariant integers, algorithms 2 and 4.
 import std
 
-// floor((B^2 - 1) / d) - B, for d >= B/2. Refine a nine-bit seed twice, then use the high product
-// to reach word precision. The last subtraction corrects the possible one-unit error.
+// floor((B^2 - 1) / d) - B, for d >= B/2. Refine an eleven-bit seed twice, then use the high
+// product to reach word precision. The last subtraction corrects the possible one-unit error.
 fn reciprocal(d: u64) u64 {
     let odd: u64 = d & 1
     let rounded: u64 = (d >> 24) + 1
-    let seed: u64 = 523520 / (d >> 55)
-    let first: u64 = (seed << 11) - ((seed * seed * rounded) >> 40) - 1
+    // The leading bit is always set; the next eight choose the seed.
+    let seed: u64 = RECIPROCAL_SEEDS[usize((d >> 55) & 255)]
+    let first: u64 = (seed >> 32) - (((seed & 0xFFFFFFFF) * rounded) >> 40)
     let residual: u64 = (1 << 60) - first * rounded
     let second: u64 = (first << 13) + ((first * residual) >> 47)
     let error_word: u64 = ((second >> 1) * odd) -% (second *% ((d >> 1) + odd))
@@ -21,12 +22,18 @@ fn pair(hi: u64, lo: u64) u128 {
     return (u128(hi) << 64) | u128(lo)
 }
 
-fn step_one(hi: u64, lo: u64, d: u64, v: u64, rest: mut u64) u64 {
+fn step_one(hi: u64, lo: u64, d: u64, v: u64, mask: bool, rest: mut u64) u64 {
     let p: Product = widening_mul(v, hi)
     let low: u64 = p.low +% lo
     var q: u64 = p.high +% hi +% u64(low < lo) +% 1
     var r: u64 = lo -% (q *% d)
-    if r > low {
+    // Short quotients can have a hard-to-predict first correction. Keep the rare second correction
+    // off the dependency chain, and the fast predicted path for longer divides.
+    if mask {
+        let correction = u64(r > low)
+        q = q -% correction
+        r = r +% (d & (0 -% correction))
+    } else if r > low {
         q = q -% 1
         r = r +% d
     }
@@ -183,7 +190,7 @@ fn divide_pair(hi: u64, lo: u64, d: u64) Division {
     let shift: u64 = u64(leading_zeros(d))
     let top: u64 = d << shift
     var r: u64 = 0
-    let q: u64 = step_one(cross(hi, lo, shift), lo << shift, top, reciprocal(top), mut r)
+    let q: u64 = step_one(cross(hi, lo, shift), lo << shift, top, reciprocal(top), false, mut r)
     return Division{ quotient: q, rest: r >> shift }
 }
 
@@ -208,7 +215,7 @@ fn estimate(hi: u64, lo: u64, top: u64, v: u64) Division {
         return Division{ quotient: u64.MAX, rest: lo }
     }
     var r: u64 = 0
-    let q: u64 = step_one(hi, lo, top, v, mut r)
+    let q: u64 = step_one(hi, lo, top, v, false, mut r)
     return Division{ quotient: q, rest: r }
 }
 
@@ -247,33 +254,72 @@ fn trial(prefix: u128, lo: u64, d: u128, v: u64, rest: mut u128) u64 {
     return q
 }
 
+// For a short quotient with native pair division, subtract into an extra word. Saturation means q =
+// B-1 and digit.rest = mid, so restore top*B before reading the borrow mask. The true difference is
+// in (-B^2, B^2), making its extension either zero or all ones.
+fn masked_trial(prefix: u128, lo: u64, d: u128, rest: mut u128) u64 {
+    let hi: u64 = u64.wrap(prefix >> 64)
+    let mid: u64 = u64.wrap(prefix)
+    let top: u64 = u64.wrap(d >> 64)
+    let digit: Division = divide_pair(hi, mid, top)
+    var q: u64 = digit.quotient
+    let tail: u128 = u128(q) * u128(u64.wrap(d))
+    var delta: u256 = u256(pair(digit.rest, lo)) -% u256(tail)
+    if hi == top {
+        delta = delta +% (u256(top) << 64)
+    }
+    let borrow = u64.wrap(delta >> 128)
+    q = q +% borrow
+    var difference: u128 = u128.wrap(delta) +% (d & pair(borrow, borrow))
+    if difference >= d {
+        q = q -% 1
+        difference = difference +% d
+    }
+    rest.* = difference
+    return q
+}
+
 // Divide extra:x by a two-word d. extra < d is exactly the condition that the quotient fits.
 // Normalize directly into the next digit, without an array or a shift by a full word.
 fn by_pair(extra: u128, x: u256, d: u128, remainder: bool) u256 {
-    let shift: u64 = u64(leading_zeros(u64.wrap(d >> 64)))
+    let shift: u64 = u64(leading_zeros(u64.wrap(d >> 64))) & 63
     let divisor: u128 = d << u128(shift)
     let v: u64 = digit_inverse(u64.wrap(divisor >> 64))
     let a: u64 = u64.wrap(x >> 192)
     let b: u64 = u64.wrap(x >> 128)
     let c: u64 = u64.wrap(x >> 64)
     let e: u64 = u64.wrap(x)
-    var r: u128 = pair(
-        cross(u64.wrap(extra >> 64), u64.wrap(extra), shift),
-        cross(u64.wrap(extra), a, shift),
-    )
     var first: u64 = 0
     var second: u64 = 0
-    if extra != 0 {
-        let start: u128 = r
-        first = trial(start, cross(a, b, shift), divisor, v, mut r)
+    var r: u128 = 0
+    // A reduced high half is the remainder before the last two digits.
+    if extra == 0 && pair(a, b) < d {
+        r = pair(cross(a, b, shift), cross(b, c, shift))
+        if has_native_pair_division() {
+            var high: u64 = 0
+            if (a | b) != 0 {
+                let start: u128 = r
+                high = masked_trial(start, cross(c, e, shift), divisor, mut r)
+            } else {
+                r = pair(u64.wrap(r), cross(c, e, shift))
+            }
+            let middle: u128 = r
+            let low: u64 = masked_trial(middle, e << shift, divisor, mut r)
+            if remainder {
+                return u256(r >> u128(shift))
+            }
+            return u256(pair(high, low))
+        }
     } else {
-        r = pair(u64.wrap(r), cross(a, b, shift))
-    }
-    if a != 0 || extra != 0 {
-        let start: u128 = r
-        second = trial(start, cross(b, c, shift), divisor, v, mut r)
-    } else {
-        r = pair(u64.wrap(r), cross(b, c, shift))
+        if extra != 0 {
+            let high: u64 = cross(u64.wrap(extra), a, shift)
+            let start: u128 = pair(cross(u64.wrap(extra >> 64), u64.wrap(extra), shift), high)
+            first = trial(start, cross(a, b, shift), divisor, v, mut r)
+        } else {
+            r = pair(cross(0, a, shift), cross(a, b, shift))
+        }
+        let prefix: u128 = r
+        second = trial(prefix, cross(b, c, shift), divisor, v, mut r)
     }
     let middle: u128 = r
     let third: u64 = trial(middle, cross(c, e, shift), divisor, v, mut r)
@@ -289,35 +335,53 @@ fn by_word(extra: u64, x: u256, d: u64, remainder: bool) u256 {
     if d == 0 {
         panic("division by zero")
     }
+    // A reduced upper half is the remainder before the last two digits.
+    let a: u64 = u64.wrap(x >> 192)
+    let b: u64 = u64.wrap(x >> 128)
+    let c: u64 = u64.wrap(x >> 64)
+    let e: u64 = u64.wrap(x)
+    var first: u64 = 0
+    var second: u64 = 0
     if !has_native_pair_division() {
         let shift: u64 = u64(leading_zeros(d))
         let top: u64 = d << shift
         let v: u64 = reciprocal(top)
-        let a: u64 = u64.wrap(x >> 192)
-        let b: u64 = u64.wrap(x >> 128)
-        let c: u64 = u64.wrap(x >> 64)
-        let e: u64 = u64.wrap(x)
-        var r: u64 = 0
-        let q3: u64 = step_one(cross(extra, a, shift), cross(a, b, shift), top, v, mut r)
-        let r3: u64 = r
-        let q2: u64 = step_one(r3, cross(b, c, shift), top, v, mut r)
+        var r: u64 = cross(b, c, shift)
+        let reduced: bool = (extra | a) == 0 && b < d
+        if !reduced {
+            // The leading quotient can run independently of the reciprocal.
+            if extra == 0 {
+                first = a / d
+                r = cross(a -% (first *% d), b, shift)
+            } else {
+                first = step_one(cross(extra, a, shift), cross(a, b, shift), top, v, false, mut r)
+            }
+            let r3: u64 = r
+            second = step_one(r3, cross(b, c, shift), top, v, false, mut r)
+        }
         let r2: u64 = r
-        let q1: u64 = step_one(r2, cross(c, e, shift), top, v, mut r)
+        let q1: u64 = step_one(r2, cross(c, e, shift), top, v, reduced, mut r)
         let r1: u64 = r
-        let q0: u64 = step_one(r1, e << shift, top, v, mut r)
+        let q0: u64 = step_one(r1, e << shift, top, v, reduced, mut r)
         if remainder {
             return u256(r >> shift)
         }
-        return halves(pair(q3, q2), pair(q1, q0))
+        return halves(pair(first, second), pair(q1, q0))
     }
-    let first: Division = divide_pair(extra, u64.wrap(x >> 192), d)
-    let second: Division = divide_pair(first.rest, u64.wrap(x >> 128), d)
-    let third: Division = divide_pair(second.rest, u64.wrap(x >> 64), d)
-    let last: Division = divide_pair(third.rest, u64.wrap(x), d)
+    var r: u64 = b
+    if (extra | a) != 0 || b >= d {
+        let high: Division = divide_pair(extra, a, d)
+        let low: Division = divide_pair(high.rest, b, d)
+        first = high.quotient
+        second = low.quotient
+        r = low.rest
+    }
+    let third: Division = divide_pair(r, c, d)
+    let last: Division = divide_pair(third.rest, e, d)
     if remainder {
         return u256(last.rest)
     }
-    return halves(pair(first.quotient, second.quotient), pair(third.quotient, last.quotient))
+    return halves(pair(first, second), pair(third.quotient, last.quotient))
 }
 
 fn short_division(a: u128, d: u64, remainder: bool) u128 {

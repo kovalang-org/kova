@@ -59,6 +59,13 @@ def triples(rng, bits):
         c = a * b // limit + 1
         yield a, b, rng.randrange(c, limit) if i % 3 else c
 
+    # Both ends of every reciprocal seed interval, with the upper half already reduced.
+    if bits == 256:
+        for top in range(256, 512):
+            for d in (top << 55, ((top + 1) << 55) - 1):
+                yield d * BASE**2 - 1, d, d
+                yield (d * BASE**2 - 1) * BASE, d * BASE, d * BASE
+
     # For (hi * B) * B, the leading-word estimate is 2*hi, capped at B-1.
     # Include the saturated estimate (the hardware divide would overflow).
     divisor = BASE**2 // 2 + BASE - 1
