@@ -332,9 +332,11 @@ class Matrix(unittest.TestCase):
                   patch.object(workflow, 'as_main'), patch.object(workflow, 'host_target', return_value='linux-x86_64'),
                   patch.object(workflow, 'output'), patch('subprocess.run'), patch.object(workflow, 'zig') as zig,
                   patch.object(workflow, 'install_go') as go, patch.object(workflow, 'install_seed') as seed,
-                  patch.object(workflow, 'select_ndk') as ndk, patch.object(workflow, 'install_emscripten') as emscripten):
+                  patch.object(workflow, 'install_node') as node, patch.object(workflow, 'select_ndk') as ndk,
+                  patch.object(workflow, 'install_emscripten') as emscripten):
                 workflow.setup('/tools')
                 self.assertEqual(emscripten.called, shard == 'probes')
+                self.assertEqual(node.called, shard == 'probes')
                 self.assertEqual(ndk.called, shard == 'probes')
                 seed.assert_not_called()
                 zig.assert_not_called()

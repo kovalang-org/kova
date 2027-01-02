@@ -1,0 +1,56 @@
+# `fast` on a pull request: the checks its change routes to (tools/gate/README.md, "On a pull request").
+# A fork's code runs here. Keep the `pull_request` trigger, whose token can only read and which gets no secrets;
+# never `pull_request_target`, which runs with this repository's own.
+name: pull request
+
+on: pull_request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  fast:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86-64 Linux, runner: ubuntu-24.04 }
+          - { name: arm64 Linux, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Host tools
+        run: python3 tools/gate/workflow.py setup "$RUNNER_TEMP/toolchains"
+      - name: Reuse probe C header packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25  # v5
+        with:
+          path: ~/.cache/kova/probe-c
+          key: probe-c-${{ hashFiles('tests/probes/compile_c.py') }}
+      - name: Provision and verify probe C header packages
+        run: python3 tests/probes/compile_c.py --provision
+      # The checkout is the pull request merged into its base, which is the merge's first parent.
+      - name: Run
+        run: python3 tools/test.py fast --base HEAD^1
+      - name: Collect a failed run's logs
+        if: failure()
+        working-directory: /var/tmp
+        run: |
+          mkdir "$RUNNER_TEMP/logs"
+          find . -maxdepth 2 -path './kova-fast.*/*' \( -name '*.log' -o -name receipt.txt \) -exec cp -t "$RUNNER_TEMP/logs" {} +
+      - name: Keep a failed run's logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: logs-${{ matrix.runner }}
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: ignore
+          retention-days: 7

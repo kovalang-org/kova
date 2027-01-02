@@ -2,6 +2,8 @@
 
 Issues and pull requests are welcome. For anything big, such as a change to the language or a new std API, open an issue first.
 
+Every pull request runs the checks its change needs, on Linux. To run them yourself: `python3 tools/test.py fast --base origin/main` ([what it needs](tools/gate/README.md#development-compiler)).
+
 ## A good report
 
 - The `kova` version: the release you downloaded, or the commit you built.
