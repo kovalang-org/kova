@@ -1003,3 +1003,95 @@ test "only a search can share the loaded ordering test, without speculating memo
         }
     }
 }
+
+enum WordChoice implements std::Equality {
+    Available,
+    Common,
+    Independent,
+    Read,
+}
+
+test "choose available words or shared inputs, not separate updates or loads" {
+    for shape in [
+        WordChoice.Available,
+        WordChoice.Common,
+        WordChoice.Independent,
+        WordChoice.Read,
+    ] {
+        var g = Graph.new(NATIVE)
+        var p = Payloads.new()
+        g->start([Lane.Ptr, WORD, WORD])
+        let yes: BlockId = g->block([])
+        let no: BlockId = g->block([])
+        let join: BlockId = g->block([WORD, WORD])
+        let cond: ValueId = g->emit(
+            Lane.Bool,
+            Op.Compare{ kind: Comparison.Lt, pair: [TEST_X, TEST_Y] },
+        )
+        g->end(Term.Branch{ cond: cond, yes: yes, no: no })
+        for arm in [yes, no] {
+            g->begin(arm)
+            var x: ValueId = TEST_X
+            if arm == no {
+                x = TEST_Y
+            } else if shape == WordChoice.Read {
+                x = g->emit(WORD, Op.Load{ disp: 0, pointer: TEST_COND })
+            }
+            if shape == WordChoice.Available {
+                var y: ValueId = TEST_Y
+                if arm == no {
+                    y = TEST_X
+                }
+                g->end(Term.Jump{ to: join, args: p->add_values([x, y]) })
+                continue
+            }
+            if shape == WordChoice.Independent {
+                let next: ValueId = lane_binary(mut g, WORD, Arithmetic.Add, x, TEST_Y)
+                g->end(Term.Jump{ to: join, args: p->add_values([x, next]) })
+                continue
+            }
+            let high: ValueId = lane_binary(mut g, WORD, Arithmetic.MulHigh, x, x)
+            let low: ValueId = lane_binary(mut g, WORD, Arithmetic.Mul, x, x)
+            g->end(Term.Jump{ to: join, args: p->add_values([low, high]) })
+        }
+        g->begin(join)
+        let lo = ValueId{ index: g.basic(join).params.start }
+        let hi = ValueId{ index: lo.index + 1 }
+        let total: ValueId = lane_binary(mut g, WORD, Arithmetic.BitXor, lo, hi)
+        g->end(Term.Ret{ value: total })
+        let sig = core::Signature{ inputs: 3, result: WORD }
+        if shape == WordChoice.Read || shape == WordChoice.Independent {
+            testing::expect((try test_select(g, mut p, sig, 0)) == null)
+            continue
+        }
+        let out: ?Graph = try test_select(g, mut p, sig, 2)
+        if out == null {
+            panic("missing select")
+        }
+        let rows: []Inst = out.inst_rows()
+        if shape == WordChoice.Available {
+            testing::expect(rows.len() == 4)
+            testing::expect(
+                rows[2].op
+                == Op.Select{ cond: rows[0].result ?? TEST_COND, yes: TEST_Y, no: TEST_X },
+            )
+            continue
+        }
+        testing::expect(rows.len() == 5)
+        let pick: ValueId = rows[1].result ?? TEST_COND
+        testing::expect(
+            rows[1].op == Op.Select{ cond: rows[0].result ?? TEST_COND, yes: TEST_X, no: TEST_Y },
+        )
+        for i, kind in [Arithmetic.MulHigh, Arithmetic.Mul] {
+            testing::expect(
+                rows[2 + i].op
+                == Op.Arithmetic{
+                    kind: kind,
+                    pair: [pick, pick],
+                    checked_at: null,
+                    overflow_at: null,
+                },
+            )
+        }
+    }
+}
