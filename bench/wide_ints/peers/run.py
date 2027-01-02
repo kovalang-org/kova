@@ -75,9 +75,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path)
     parser.add_argument('--v3', action='store_true')
+    parser.add_argument('--signed', action='store_true', help='use the signed rows and ledger')
     parser.add_argument('--full', action='store_true', help='check full inputs instead of three passes')
     args = parser.parse_args()
-    rows = [row if args.full else (*row[:3], 3) for row in cases.rows()]
+    inputs = cases.signed_rows() if args.signed else cases.rows()
+    rows = [row if args.full else (*row[:3], 3) for row in inputs]
     expected_rows = {row: cases.oracle(*row) for row in rows}
     for row, expected in expected_rows.items():
         if expected == cases.oracle(*row[:3], 1):

@@ -57,6 +57,12 @@ func (x pair) div(b pair) pair {
 	}
 	return pair{q, 0}
 }
+func (x pair) magnitude() pair {
+	if int64(x.Hi) < 0 {
+		return pair{}.sub(x, false)
+	}
+	return x
+}
 func (x pair) signedDiv(b pair) pair {
 	if int64(x.Hi) < 0 {
 		return pair{}.sub(pair{}.sub(x, false).div(b), false)
@@ -127,17 +133,53 @@ func small(op string, count, chains int) []uint64 {
 	switch op {
 	case "ledger":
 		state[0] = ledger(&bank, count)
-	case "add":
+	case "add", "sadd":
 		for x, r := range inputs {
 			*x = x.add(r[1], false)
 		}
-	case "sub":
+	case "sub", "ssub":
 		for x, r := range inputs {
 			*x = x.sub(r[1], false)
 		}
-	case "mul":
+	case "mul", "smul":
 		for x, r := range inputs {
 			*x = x.mul(r[1])
+		}
+	case "sshift":
+		for x, r := range inputs {
+			n := r[1].Lo & 127
+			hi := int64(x.Hi)
+			if n >= 64 {
+				*x = pair{uint64(hi >> (n - 64)), uint64(hi >> 63)}
+			} else {
+				*x = pair{x.Lo>>n | x.Hi<<(64-n), uint64(hi >> n)}
+			}
+		}
+	case "sless":
+		for x, r := range inputs {
+			b := r[1]
+			if int64(x.Hi) < int64(b.Hi) || x.Hi == b.Hi && x.Lo < b.Lo {
+				*x = pair{^uint64(0), ^uint64(0)}
+			} else {
+				*x = pair{}
+			}
+		}
+	case "sdiv":
+		for x, r := range inputs {
+			q := x.magnitude().div(r[1].magnitude())
+			if int64(x.Hi^r[1].Hi) < 0 {
+				q = pair{}.sub(q, false)
+			}
+			*x = q
+		}
+	case "smuldiv":
+		for x, r := range inputs {
+			a, b, d := x.magnitude().wide(), r[1].magnitude().wide(), r[2].magnitude().wide()
+			a.Mul(&a, &b).Div(&a, &d)
+			if int64(x.Hi^r[1].Hi^r[2].Hi) < 0 {
+				a.Neg(&a)
+			}
+			*x = narrow(a)
 		}
 	case "shift":
 		for x, r := range inputs {
@@ -300,17 +342,42 @@ func large(op string, count, chains int) []uint64 {
 		state[0] = swaps(&bank, count)
 	case "evm":
 		state[0] = evm(&bank, count)
-	case "add":
+	case "add", "sadd":
 		for x, r := range inputs {
 			x.Add(x, &r[1])
 		}
-	case "sub":
+	case "sub", "ssub":
 		for x, r := range inputs {
 			x.Sub(x, &r[1])
 		}
-	case "mul":
+	case "mul", "smul":
 		for x, r := range inputs {
 			x.Mul(x, &r[1])
+		}
+	case "sshift":
+		for x, r := range inputs {
+			x.SRsh(x, uint(r[1][0]&255))
+		}
+	case "sless":
+		for x, r := range inputs {
+			if x.Slt(&r[1]) {
+				x.SetAllOne()
+			} else {
+				x.Clear()
+			}
+		}
+	case "sdiv":
+		for x, r := range inputs {
+			x.SDiv(x, &r[1])
+		}
+	case "smuldiv":
+		for x, r := range inputs {
+			negative := int64(x[3]^r[1][3]^r[2][3]) < 0
+			var b, d U
+			x.MulDivOverflow(x.Abs(x), b.Abs(&r[1]), d.Abs(&r[2]))
+			if negative {
+				x.Neg(x)
+			}
 		}
 	case "shift":
 		for x, r := range inputs {

@@ -72,3 +72,9 @@ Each arithmetic row starts with uniform random full-width triples from the same 
 | `mulmod` | 121–128 | 246–256 |
 
 Equal-width division gives zero on 134 of 256 records at 128 bits and 136 at 256 bits in each pass, with small quotients otherwise. Shorter divisors leave one or more high words zero and produce long quotients. The product rows multiply by a full-width field before reducing by another. `muldiv` uses the smaller field as multiplier and the larger as divisor; `mulmod` leaves them independent. Neither fixes the divisor across records.
+
+### Signed fixed-width comparison
+
+Use `python3 bench/wide_ints/peers/run.py OUT --signed` for the five peer lanes (add `--full` for full counts). Build and check the matching Kova executables with `python3 bench/wide_ints/fixed.py --signed KOVA bench/wide_ints/peers/cases.py OUT_KOVA`. For each `(op, bits, chains, passes)` from `cases.signed_rows()`, pass `passes` to `OUT_KOVA/{op}{bits}x{chains}` and `cases.fixture(op, bits)` on stdin. Compare its decimal output with `cases.oracle(op, bits, chains, passes)`.
+
+The signed rows use one dependency chain, the same binary layout, trace and digest as the unsigned rows, and two’s-complement inputs. `sadd`, `ssub` and `smul` wrap, so peers without signed wrapping operators can use unsigned operations on the same bits. `sshift` shifts right with sign extension. `sless` returns all ones or zero. `sdiv` and `smuldiv` truncate toward zero. For `smuldiv`, the multiplier has the smaller magnitude and the divisor the larger, keeping the quotient of the exact product in range on this fixture. The existing `ledger` input completes the comparison.

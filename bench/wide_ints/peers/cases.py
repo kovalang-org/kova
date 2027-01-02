@@ -21,6 +21,22 @@ def rows():
     yield 'evm', 256, 1, 1024
 
 
+def signed_rows():
+    for bits in (128, 256):
+        for op in ('sadd', 'ssub', 'smul', 'sshift', 'sless', 'sdiv', 'smuldiv'):
+            count = {'sdiv': 4096, 'smuldiv': 1024}.get(op, 32768)
+            yield op, bits, 1, count
+    yield 'ledger', 128, 1, 32768
+
+
+def signed(x, bits):
+    return x - (1 << bits) if x >> (bits - 1) else x
+
+
+def trunc_div(x, y):
+    return abs(x) // abs(y) * (-1 if (x < 0) != (y < 0) else 1)
+
+
 def records(op, bits):
     rng = random.Random(88172645463325252)
     for _ in range(256):
@@ -29,6 +45,8 @@ def records(op, bits):
             b %= 1 << int(op[3:])
         if op == 'muldiv':
             b, d = sorted((b, d))  # quotient fits
+        if op == 'smuldiv' and abs(signed(b, bits)) > abs(signed(d, bits)):
+            b, d = d, b  # Keep both signs and bound the quotient by |x|.
         if op.startswith('checked'):
             b >>= bits // 2 if op == 'checked_mul' else 1
         if op == 'ledger':
@@ -57,9 +75,13 @@ def oracle(op, bits, chains, count):
             j = i % chains
             x = state[j] ^ a
             match op:
-                case 'add': y = x + b
-                case 'sub': y = x - b
-                case 'mul': y = x * b
+                case 'add' | 'sadd': y = x + b
+                case 'sub' | 'ssub': y = x - b
+                case 'mul' | 'smul': y = x * b
+                case 'sshift': y = signed(x, bits) >> (b % bits)
+                case 'sless': y = -(signed(x, bits) < signed(b, bits))
+                case 'sdiv': y = trunc_div(signed(x, bits), signed(b, bits))
+                case 'smuldiv': y = trunc_div(signed(x, bits) * signed(b, bits), signed(d, bits))
                 case 'shift': y = x << (b % bits)
                 case 'less': y = -(x < b)
                 case 'div64' | 'div128' | 'div256': y = x // b

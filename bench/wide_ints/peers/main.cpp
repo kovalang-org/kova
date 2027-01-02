@@ -227,11 +227,34 @@ template <class T, int Chains> void run(string_view op, int count) {
     for (int i = 0; i < Chains; ++i)
       state[i] ^= h[i];
   };
-  if (op == "add")
+#ifdef INTX
+  using S = intx::sint<bits>;
+#else
+  using S = _BitInt(bits);
+#endif
+  // Two's-complement wrapping arithmetic uses unsigned operations, avoiding C++ signed overflow.
+  if (op == "sshift")
+    loop([](T x, T b, T) { return T(S(x) >> (uint64_t(b) & (bits - 1))); });
+  else if (op == "sless")
+    loop([](T x, T b, T) { return T(0) - T(S(x) < S(b)); });
+  else if (op == "sdiv")
+    loop([](T x, T b, T) { return T(S(x) / S(b)); });
+  else if (op == "smuldiv")
+    loop([](T x, T b, T d) {
+#ifdef INTX
+      auto magnitude = [](T v) { return S(v) < 0 ? -v : v; };
+      auto q = product<false>(magnitude(x), magnitude(b), magnitude(d));
+      return S(x ^ b ^ d) < 0 ? -q : q;
+#else
+      using W = _BitInt(2 * bits);
+      return T(W(S(x)) * S(b) / S(d));
+#endif
+    });
+  else if (op == "add" || op == "sadd")
     loop([](T x, T b, T) { return x + b; });
-  else if (op == "sub")
+  else if (op == "sub" || op == "ssub")
     loop([](T x, T b, T) { return x - b; });
-  else if (op == "mul")
+  else if (op == "mul" || op == "smul")
     loop([](T x, T b, T) { return x * b; });
   else if (op == "shift")
     loop([](T x, T b, T) { return x << (uint64_t(b) & (bits - 1)); });

@@ -96,11 +96,28 @@ fn evm(bank: *const [256][3]u256, count: usize) u256 {
     }
     return s[0] ^ h;
 }
-const Op = enum { add, sub, mul, shift, less, div64, div128, div256, muldiv, mulmod, checked_add, checked_sub, checked_mul, decimal, hex, ledger, evm, swap };
+const Op = enum { sadd, ssub, smul, sshift, sless, sdiv, smuldiv, add, sub, mul, shift, less, div64, div128, div256, muldiv, mulmod, checked_add, checked_sub, checked_mul, decimal, hex, ledger, evm, swap };
 fn step(comptime T: type, comptime op: Op, x: T, b: T, d: T) T {
     const W = if (T == u128) u256 else u512;
     const bits = @bitSizeOf(T);
     switch (op) {
+        .sadd, .ssub, .smul, .sshift, .sless, .sdiv, .smuldiv => {
+            const S = if (T == u128) i128 else i256;
+            const Wide = if (T == u128) i256 else i512;
+            const left: S = @bitCast(x);
+            const right: S = @bitCast(b);
+            const result: S = switch (op) {
+                .sadd => left +% right,
+                .ssub => left -% right,
+                .smul => left *% right,
+                .sshift => left >> @truncate(b),
+                .sless => if (left < right) -1 else 0,
+                .sdiv => @divTrunc(left, right),
+                .smuldiv => @intCast(@divTrunc(@as(Wide, left) * right, @as(S, @bitCast(d)))),
+                else => unreachable,
+            };
+            return @bitCast(result);
+        },
         .add => return x +% b,
         .sub => return x -% b,
         .mul => return x *% b,

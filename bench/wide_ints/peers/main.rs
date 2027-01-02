@@ -96,9 +96,38 @@ fn evm(bank: &[[U256; 3]], count: usize) -> U256 {
     s[0] ^ U256::from(h)
 }
 
+fn sdiv256(x: U256, b: U256, _: U256) -> U256 {
+    let q = magnitude(x) / magnitude(b);
+    if (x ^ b).bit(255) {
+        q.wrapping_neg()
+    } else {
+        q
+    }
+}
+fn magnitude(x: U256) -> U256 {
+    if x.bit(255) { x.wrapping_neg() } else { x }
+}
+fn smuldiv256(x: U256, b: U256, d: U256) -> U256 {
+    let q = muldiv(magnitude(x), magnitude(b), magnitude(d));
+    if (x ^ b ^ d).bit(255) {
+        q.wrapping_neg()
+    } else {
+        q
+    }
+}
+fn smuldiv128(x: u128, b: u128, d: u128) -> u128 {
+    let mag = |v: u128| (v as i128).unsigned_abs();
+    let q = muldiv128(mag(x), mag(b), mag(d));
+    if ((x ^ b ^ d) as i128) < 0 {
+        q.wrapping_neg()
+    } else {
+        q
+    }
+}
+
 // Specialise once per operation and chain count, not a dispatch per arithmetic instruction.
 macro_rules! kernels {
-    ($name:ident,$t:ty,$bits:literal,$low:expr,$trace:path,$div:path,$mod:path,$real:expr) => {
+    ($name:ident,$t:ty,$bits:literal,$low:expr,$trace:path,$div:path,$mod:path,$shr:expr,$sdiv:expr,$smuldiv:path,$real:expr) => {
         fn $name<const N: usize>(op: &str, count: usize) {
             type T = $t;
             let low = $low;
@@ -126,9 +155,20 @@ macro_rules! kernels {
                 }};
             }
             match op {
-                "add" => run!(|x, b, _| x.wrapping_add(b)),
-                "sub" => run!(|x, b, _| x.wrapping_sub(b)),
-                "mul" => run!(|x, b, _| x.wrapping_mul(b)),
+                "add" | "sadd" => run!(|x, b, _| x.wrapping_add(b)),
+                "sub" | "ssub" => run!(|x, b, _| x.wrapping_sub(b)),
+                "mul" | "smul" => run!(|x, b, _| x.wrapping_mul(b)),
+                "sshift" => run!($shr),
+                "sless" => run!(|x, b, _| {
+                    let sign = T::from(1u64) << ($bits - 1usize);
+                    if (x ^ sign) < (b ^ sign) {
+                        T::MAX
+                    } else {
+                        T::default()
+                    }
+                }),
+                "sdiv" => run!($sdiv),
+                "smuldiv" => run!($smuldiv),
                 "less" => run!(|x, b, _| if x < b { T::MAX } else { T::default() }),
                 "shift" => run!(|x, b, _| x << (($low)(b) as usize % $bits)),
                 "div64" | "div128" | "div256" => run!(|x, b, _| x / b),
@@ -171,6 +211,9 @@ kernels!(
     trace128,
     muldiv128,
     mulmod128,
+    |x, b, _| ((x as i128) >> (b % 128)) as u128,
+    |x, b, _| (x as i128 / b as i128) as u128,
+    smuldiv128,
     |_: &str, b: &[[u128; 3]; 256], n| ledger(b, n)
 );
 kernels!(
@@ -181,6 +224,9 @@ kernels!(
     trace256,
     muldiv,
     U256::mul_mod,
+    |x, b, _| x.arithmetic_shr(b.as_limbs()[0] as usize % 256),
+    sdiv256,
+    smuldiv256,
     |op: &str, b: &[[U256; 3]; 256], n| if op == "swap" { swaps(b, n) } else { evm(b, n) }
 );
 fn main() {
