@@ -750,6 +750,18 @@ def standalone_install(kova, work, env):
     (work / 'app.kova').write_text(imports + 'fn main(io: std::Io) !std::IoError {\n' + body + '\n}\n')
     (work / 'app.test.kova').write_text(imports + 'test "written" (io: std::Io) {\n' + body + '\n}\n')
     (work / 'pure.test.kova').write_text('test "pure" {}\n')
+    # A program in the C header compiles its std instances, and links the rest from both packs.
+    (work / 'entry.kova').write_text('''import std
+import std::stdout
+
+pub export c fn entry() u32 {
+    return 3
+}
+
+fn main(io: std::Io) !std::IoError {
+    try stdout::print("${entry()}\\n", io)
+}
+''')
 
     def launch(exe, *args, refused=False, options=clean):
         result = subprocess.run([exe, *args], cwd=work, env=options, capture_output=True, timeout=30)
@@ -764,6 +776,7 @@ def standalone_install(kova, work, env):
     launch(kova, 'run', 'app.kova')
     launch(kova, 'test', 'app.test.kova')
     launch(kova, 'test', 'pure.test.kova')
+    launch(kova, 'run', 'entry.kova')
 
     # Keep the original file pins. Never change the shared generation.
     stage = work / 'stage'
