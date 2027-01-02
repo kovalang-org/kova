@@ -69,42 +69,6 @@ fn full_product(a: u256, b: u256, upper: mut u256) u256 {
     return halves(u128.wrap(second), u128.wrap(low))
 }
 
-// Knuth’s Algorithm D with four normalized words. Subtract all three lower products at once instead
-// of testing the second word first. A negative residue needs at most two add-backs. In the
-// saturated case the high subtraction leaves mid + top; a carry there covers even the largest lower
-// product. After an add-back the residue is still negative exactly when the addition did not wrap
-// (result >= d).
-fn long_digit(rest: mut u256, lo: u64, d: u256, v: u64) u64 {
-    let prefix: u256 = rest
-    let hi: u64 = u64.wrap(prefix >> 192)
-    let mid: u64 = u64.wrap(prefix >> 128)
-    let top: u64 = u64.wrap(d >> 192)
-    let digit: Division = estimate(hi, mid, top, v)
-    var q: u64 = digit.quotient
-    var r: u64 = digit.rest
-    var carried: bool = false
-    if hi == top {
-        r = r +% top
-        carried = r < top
-    }
-    let a: u128 = u128(q) *% u128(u64.wrap(d))
-    let b: u128 = u128(q) *% u128(u64.wrap(d >> 64))
-    let c: u128 = u128(q) *% u128(u64.wrap(d >> 128))
-    let tail: u256 = halves(c, a) +% (u256(b) << 64)
-    let head: u256 = (u256(r) << 192) | (u256(u128.wrap(prefix)) << 64) | u256(lo)
-    var difference: u256 = head -% tail
-    if !carried && head < tail {
-        q = q -% 1
-        difference = difference +% d
-        if difference >= d {
-            q = q -% 1
-            difference = difference +% d
-        }
-    }
-    rest.* = difference
-    return q
-}
-
 // Shift a four-word window left by less than a word, bringing in bits from below.
 fn normalized(x: u256, below: u64, shift: u64) u256 {
     let a: u64 = u64.wrap(x >> 192)
@@ -137,25 +101,61 @@ fn by_long(extra: u256, x: u256, divisor: u256, remainder: bool) u256 {
         low = normalized(low, 0, shift)
     }
     let v: u64 = digit_inverse(u64.wrap(d >> 192))
-    var first: u64 = 0
-    var second: u64 = 0
-    if extra != 0 {
-        first = long_digit(mut r, u64.wrap(low >> 192), d, v)
-        second = long_digit(mut r, u64.wrap(low >> 128), d, v)
-    } else {
+
+    // Feed the remaining dividend from the top of low and collect the quotient at its bottom. Each
+    // skipped digit also shifts low, so no dividend bits survive the four shifts in total.
+    var steps: u64 = 4
+    if extra == 0 {
         r = (r << 128) | (low >> 128)
+        low <<= 128
+        steps = 2
+        if padding == 0 {
+            r = (r << 64) | (low >> 192)
+            low <<= 64
+            steps = 1
+        }
     }
-    var third: u64 = 0
-    if extra != 0 || padding != 0 {
-        third = long_digit(mut r, u64.wrap(low >> 64), d, v)
-    } else {
-        r = (r << 64) | u256(u64.wrap(low >> 64))
+
+    // Knuth’s Algorithm D with four normalized words. Subtract all three lower products at once instead
+    // of testing the second word first. A negative residue needs at most two add-backs. In the
+    // saturated case the high subtraction leaves mid + top; a carry there covers even the largest lower
+    // product. After an add-back the residue is still negative exactly when the addition did not wrap
+    // (result >= d).
+    for _ in 0..<steps {
+        let prefix: u256 = r
+        let lo: u64 = u64.wrap(low >> 192)
+        let hi: u64 = u64.wrap(prefix >> 192)
+        let mid: u64 = u64.wrap(prefix >> 128)
+        let top: u64 = u64.wrap(d >> 192)
+        let digit: Division = estimate(hi, mid, top, v)
+        var q: u64 = digit.quotient
+        var residue: u64 = digit.rest
+        var carried: bool = false
+        if hi == top {
+            residue = residue +% top
+            carried = residue < top
+        }
+        let a: u128 = u128(q) *% u128(u64.wrap(d))
+        let b: u128 = u128(q) *% u128(u64.wrap(d >> 64))
+        let c: u128 = u128(q) *% u128(u64.wrap(d >> 128))
+        let tail: u256 = halves(c, a) +% (u256(b) << 64)
+        let head: u256 = (u256(residue) << 192) | (u256(u128.wrap(prefix)) << 64) | u256(lo)
+        var difference: u256 = head -% tail
+        if !carried && head < tail {
+            q = q -% 1
+            difference = difference +% d
+            if difference >= d {
+                q = q -% 1
+                difference = difference +% d
+            }
+        }
+        r = difference
+        low = (low << 64) | u256(q)
     }
-    let last: u64 = long_digit(mut r, u64.wrap(low), d, v)
     if remainder {
         return r >> u256(shift + padding)
     }
-    return halves(pair(first, second), pair(third, last))
+    return low
 }
 
 // Let x = a*R + s, y = b*R + t, where s and t are below R. Then q = a/b
