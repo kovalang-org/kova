@@ -317,9 +317,18 @@ int32_t kovac_host_open_read(const uint8_t *path, size_t path_len) {
 }
 
 int32_t kovac_host_output_mode(int32_t file, int32_t dir) {
-    (void)file;
-    (void)dir;
-    return -ENOSYS;
+    const HANDLE h = kova_handle(file);
+    struct kova_facts facts;
+    if (kova_facts(h, &facts) != 0 || facts.kind != 1 ||
+        (facts.all.FileAttributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_REPARSE_POINT))) return -EACCES;
+    // Publication creates a stage in the destination and replaces the program. Reopen the
+    // pinned objects to check access and sharing without changing either of them.
+    HANDLE probe;
+    if (kova_open_again(&probe, kova_handle(dir), FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD) != 0) return -EACCES;
+    CloseHandle(probe);
+    if (kova_open_again(&probe, h, FILE_WRITE_DATA | DELETE) != 0) return -EACCES;
+    CloseHandle(probe);
+    return (int32_t)facts.mode;
 }
 
 // Windows has no number for a boot, and needs none: the wall clock less the time since is another after each. That

@@ -237,6 +237,9 @@ def main():
     # folder of a program that is still ending, which mustn't cost the verdict.
     with tempfile.TemporaryDirectory(prefix='kova-cases-', ignore_cleanup_errors=True) as scratch, ThreadPoolExecutor(os.cpu_count()) as pool:
         scratch = Path(os.path.realpath(scratch))
+        if os.name == "nt" and not names and not record:
+            import windows_receipts
+            windows_receipts.check(Path(kova).resolve(), scratch, environment(mingw, scratch), native().name)
         jobs = {name: pool.submit(run, str(Path(kova).resolve()), cases, scratch, mingw, name, commands)
                 for name, commands in plan.items()}
         answers = {name: job.result() for name, job in jobs.items()}

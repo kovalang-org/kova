@@ -44,7 +44,7 @@ kova test
 ## Features
 
 - **Lightweight native builds**: custom compiler backend and linker, without relying on LLVM.
-- **Cached builds and tests**: large development builds reuse unchanged code. Eligible Linux builds reuse the whole executable. Development tests can reuse a pass when their inputs are unchanged; tests with live I/O always run.
+- **Cached builds and tests**: large development builds reuse unchanged code. On Linux, macOS and Windows, an unchanged native build can reuse the whole executable, even in release mode. Development tests can reuse a pass when their inputs are unchanged; tests with live I/O always run.
 - **Tight dev loop, strict release gate**: dev builds format your code and treat errors in unreached code as warnings, so tests still run mid-refactor; `--release` turns the warnings into errors.
 - **Native speed with checks on**: release builds match C across 9 small workloads, even with integer overflow and bounds checks on. Real programs do well too: `kjq` runs 14x faster than `jq` on 38 public benchmarks, and `kmark` 2x faster than `md4c`.
 - **Memory safety without GC or lifetime annotations**: simplified single-owner value semantics with borrow checking; anything unchecked is marked with `c::` or `ptr::`.

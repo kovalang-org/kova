@@ -166,7 +166,7 @@ def pack(out, scratch, target, sampled=False):
     sample = [key for key in plan if key.removeprefix('run ') in names]
     (out / 'sample.json').write_text(json.dumps(sample), encoding='utf-8')
     (out / 'commands.json').write_text(json.dumps(plan, indent=1), encoding='utf-8')
-    for tool in ('compiler_run.py', 'windows_target.py', 'llvm_mingw.py', 'pinned.py'):
+    for tool in ('compiler_run.py', 'windows_receipts.py', 'windows_target.py', 'llvm_mingw.py', 'pinned.py'):
         shutil.copy(TOOLS / tool, out)
     known = dict(line.split(': ', 1) for line in lines(KNOWN))
     if not sampled and (gone := {name for name in known if not name.startswith('test ')} - plan.keys()):
