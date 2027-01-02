@@ -1698,10 +1698,11 @@ fn (w: mut ArmEmitter)->rounds_to_infinity(failure: BlockId, value: abi::ArmVect
     w->jump(failure, abi::ArmCondition.Lo)
 }
 
-// Fails where a float truncated toward zero is outside the integer type, or is NaN, compared in
-// double precision against the type's exact bounds.
+// Fails where the rounded float is outside the integer type, or is NaN, compared in double
+// precision against the type's exact bounds.
 fn (w: mut ArmEmitter)->float_outside(
     from: Lane,
+    mode: abi::Rounding,
     to: Lane,
     failure: BlockId,
     value: abi::ArmVector,
@@ -1712,28 +1713,24 @@ fn (w: mut ArmEmitter)->float_outside(
         w.e->float_convert(abi::ArmFloat.Single, v, value)
     }
     let int: IntLane = int_of(to)
-    let inclusive: bool = int.signed && int.bits == 64
-    let upper: f64 = f64.from_bits(power_of_two(int.int_max_exponent()))
-    var lower: f64 = -1.0
-    if int.signed {
-        lower = -f64.from_bits(power_of_two(u32(int.bits) - 1))
-        if !inclusive {
-            lower -= 1.0
-        }
-    }
-    w.e->imm(xr(16), f64.to_bits(lower))
+    let b: RoundBounds = int.round_bounds(mode)
+    w.e->imm(xr(16), f64.to_bits(b.lower))
     w.e->float_from_bits(abi::ArmFloat.Double, vec_bound(), xr(16))
     w.e->float_compare(abi::ArmFloat.Double, v, vec_bound())
     // Unordered holds `lt` and `le`: NaN fails here.
-    if inclusive {
+    if b.include_lower {
         w->jump(failure, abi::ArmCondition.Lt)
     } else {
         w->jump(failure, abi::ArmCondition.Le)
     }
-    w.e->imm(xr(16), f64.to_bits(upper))
+    w.e->imm(xr(16), f64.to_bits(b.upper))
     w.e->float_from_bits(abi::ArmFloat.Double, vec_bound(), xr(16))
     w.e->float_compare(abi::ArmFloat.Double, v, vec_bound())
-    w->jump(failure, abi::ArmCondition.Ge)
+    if b.include_upper {
+        w->jump(failure, abi::ArmCondition.Gt)
+    } else {
+        w->jump(failure, abi::ArmCondition.Ge)
+    }
 }
 
 fn (w: mut ArmEmitter)->cond(c: Cond) abi::ArmCondition!EmitError {
@@ -3243,7 +3240,7 @@ fn (w: mut ArmEmitter)->inst(
             if op.to == core::Lane.F32 {
                 w->rounds_to_infinity(op.failure, vreg(src[0]))
             } else if op.from == core::Lane.F32 || op.from == core::Lane.F64 {
-                w->float_outside(op.from, op.to, op.failure, vreg(src[0]))
+                w->float_outside(op.from, abi::Rounding.Trunc, op.to, op.failure, vreg(src[0]))
             } else {
                 w->conversion(op.from, op.to, op.failure, general(src[0]))
             }
@@ -3436,6 +3433,24 @@ fn (w: mut ArmEmitter)->inst(
             after = false
         }
         Op.VectorLiteral => panic("a vector literal on arm64")
+        Op.FloatRound => {
+            // FRINT quiets a signalling NaN. Keep the input bits on unordered.
+            let width: abi::ArmFloat = op.width.arm_float()
+            let input: abi::ArmVector = vreg(src[0])
+            w.e->float_compare(width, input, input)
+            w.e->float_round(width, op.mode, vec_scratch(), input)
+            w.e->float_select(width, vdst, input, vec_scratch(), abi::ArmCondition.Vs)
+        }
+        Op.ExitRounded => {
+            w->float_outside(op.from, op.mode, op.to, op.failure, vreg(src[0]))
+            w.e->rounded_int(
+                float_width(op.from).arm_float(),
+                int_of(op.to).signed,
+                op.mode,
+                dst,
+                vreg(src[0]),
+            )
+        }
         Op.FloatSqrt => w.e->float_sqrt(op.width.arm_float(), vdst, vreg(src[0]))
         Op.Popcnt, Op.BitScan => panic("x86-64 bit scan on arm64")
         Op.ByteSwap => {

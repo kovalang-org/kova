@@ -3,6 +3,7 @@
 //! functions and channels, and checked integer math. Each body reads only its entry's inputs.
 
 import std
+import kova_compiler::abi
 import kova_compiler::checked
 import kova_compiler::target
 
@@ -80,18 +81,48 @@ fn (op: MathOp).arity() u32 {
     }
 }
 
-// The C library function a float operation calls, by its runtime name without the `libm_` prefix
-// and the `f` of single precision.
-fn (op: MathOp).libm() ?String {
-    match op {
-        MathOp.Floor => return "floor"
-        MathOp.Ceil => return "ceil"
-        MathOp.Round => return "round"
-        MathOp.RoundEven => return "rint"
-        MathOp.Trunc => return "trunc"
-        MathOp.Fma => return "fma"
-        _ => return null
+fn math_op(name: []u8) ?MathOp {
+    for i, spelled in MATH_NAMES {
+        if spelled.bytes() == name {
+            return MATH_OPS[i]
+        }
     }
+    return null
+}
+
+// In runtime order, one pair of entries (double, single) per row. Lowering and both backends use
+// this table in opposite directions.
+struct RoundRecipe {
+    op: MathOp,
+    mode: abi::Rounding,
+}
+
+const ROUNDING: [5]RoundRecipe = [
+    RoundRecipe{ op: MathOp.Floor, mode: abi::Rounding.Floor },
+    RoundRecipe{ op: MathOp.Ceil, mode: abi::Rounding.Ceil },
+    RoundRecipe{ op: MathOp.Round, mode: abi::Rounding.Away },
+    RoundRecipe{ op: MathOp.RoundEven, mode: abi::Rounding.Even },
+    RoundRecipe{ op: MathOp.Trunc, mode: abi::Rounding.Trunc },
+]
+
+pub fn rounding(callee: u32) ?abi::Rounding {
+    let index = usize((callee -% RUNTIME_FLOOR) / 2)
+    if index < ROUNDING.len() {
+        return ROUNDING[index].mode
+    }
+    return null
+}
+
+fn (op: MathOp).libm() ?u32 {
+    if op == MathOp.Fma {
+        return RUNTIME_FMA
+    }
+    for i, row in ROUNDING {
+        if row.op == op {
+            return RUNTIME_FLOOR + 2 * u32(i)
+        }
+    }
+    return null
 }
 
 // What a recipe entry's body does.
@@ -312,20 +343,11 @@ fn leaf_recipe(
             }
             return EntryRecipe.Rotate{ left: left, lane: lane }
         }
-        for i, spelled in MATH_NAMES {
-            if spelled.bytes() == name {
-                let op: MathOp = MATH_OPS[i]
-                if f.params != op.arity() {
-                    return null
-                }
-                let lane: ?Lane = scalar_lane(locals[0].type, width)
-                if lane == null {
-                    return null
-                }
-                if lane.is_float() || (op == MathOp.Abs && lane.is_signed_int()) {
-                    return EntryRecipe.Math{ op: op, lane: lane }
-                }
-                return null
+        let op: ?MathOp = math_op(name)
+        if op != null && f.params == op.arity() {
+            let lane: ?Lane = scalar_lane(locals[0].type, width)
+            if lane != null && (lane.is_float() || (op == MathOp.Abs && lane.is_signed_int())) {
+                return EntryRecipe.Math{ op: op, lane: lane }
             }
         }
     }
@@ -807,13 +829,10 @@ fn (w: mut BodyLowering)->scalar_math(op: MathOp, lane: Lane, args: [3]ValueId) 
     if op == MathOp.Sqrt {
         return w.graph->emit(lane, Op.FloatSqrt{ value: x })
     }
-    let libm: ?String = op.libm()
+    let libm: ?u32 = op.libm()
     if libm != null {
-        var name: String = "libm_${libm}"
-        if lane == Lane.F32 {
-            name->append("f")
-        }
-        let called: ?ValueId = w->runtime_value(lane, runtime(name), args[0..<usize(op.arity())])
+        let callee: u32 = libm + u32(lane == Lane.F32)
+        let called: ?ValueId = w->runtime_value(lane, callee, args[0..<usize(op.arity())])
         if called == null {
             panic("a C math call without its value")
         }

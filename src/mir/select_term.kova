@@ -186,11 +186,64 @@ fn (s: Selector).checked_scale(
     return false
 }
 
+// If the only readers are this check and its conversion, test the original input against the
+// rounding interval and produce the integer on the success edge.
+fn (s: mut Selector)->rounded_conversion(
+    m: mut Func,
+    g: core::Graph,
+    p: core::Payloads,
+    value: ValueId,
+    to: Lane,
+    next: usize,
+    at: BlockId,
+    failure: BlockId,
+) bool {
+    if m.insts.len() == 0 {
+        return false
+    }
+    let last: usize = m.insts.len() - 1
+    let row: Inst = m.insts[last]
+    let dst: ?Operand = row.dst
+    let b: core::Basic = g.block_rows()[next]
+    if dst == null || dst.value != value || row.block != s.block || b.insts.count == 0 {
+        return false
+    }
+    let mode: abi::Rounding
+    match row.op {
+        Op.FloatRound => mode = row.op.mode
+        _ => return false
+    }
+    let first: core::Inst = g.inst_rows()[usize(b.insts.start)]
+    match first.op {
+        core::Op.NumericConvert => {
+            if first.op.checked_at != at || first.op.value != value {
+                return false
+            }
+        }
+        _ => return false
+    }
+    if !s.facts {
+        s->scan(g, p, false)
+    }
+    if s.uses[usize(value.index)] != 2 {
+        return false
+    }
+    let form = Form.FloatToIntWide
+    m.insts[last].op = Op.ExitRounded{ from: g.lane(value), to: to, mode: mode, failure: failure }
+    m.insts[last].dst = s.def_of(form, first.result ?? NO_RESULT)
+    m.insts[last].clobbers = s.clobbers_of(form)
+    if mode == abi::Rounding.Away && s.rules.isa == Isa.X8664 {
+        m.insts[last].clobbers |= xmm(2).bit()
+    }
+    return true
+}
+
 // A check's exit: the rows of its success block the exit already selected (its first instruction,
 // fused with an overflow test).
 fn (s: mut Selector)->select_check(
     m: mut Func,
     g: core::Graph,
+    p: core::Payloads,
     pred: core::Predicate,
     core_block: BlockId,
     next: usize,
@@ -293,6 +346,21 @@ fn (s: mut Selector)->select_check(
                 }
                 s.limit_exit(mut m, op, pred.value, bound)
                 return 0
+            }
+            if (
+                pred.to != Lane.F32
+                && s->rounded_conversion(
+                    mut m,
+                    g,
+                    p,
+                    pred.value,
+                    pred.to,
+                    next,
+                    core_block,
+                    failure,
+                )
+            ) {
+                return 1
             }
             let form: Form
             if pred.to == Lane.F32 {

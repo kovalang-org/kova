@@ -50,6 +50,38 @@ fn (i: Inst).defines(v: ValueId) bool {
     return i.dst != null && i.dst.value == v
 }
 
+test "floor and the checked conversion select one integer result" {
+    var g = core::Graph.new(NATIVE)
+    var p = core::Payloads.new()
+    g->start([Lane.F64, Lane.Ptr])
+    let call: core::CallId = p->add_call(
+        core::CallRow{ callee: core::RUNTIME_FLOOR, args: p->add_values([value_at(0)]), .. },
+    )
+    let rounded: ValueId = g->emit(Lane.F64, core::Op.RuntimeCall{ call: call })
+    let pred = core::Predicate.Conversion{ value: rounded, to: WORD }
+    let at: BlockId = guard(mut g, mut p, core::ENTRY, pred)
+    let integer: ValueId = g->emit(WORD, core::Op.NumericConvert{ value: rounded, checked_at: at })
+    g->end(core::Term.Ret{ value: integer })
+    for isa in [Isa.X8664, Isa.Arm64] {
+        for release in [false, true] {
+            let options = Options{ matcher: release, .. }
+            let m: Func = select_graph(g, p, [Lane.F64], WORD, isa, options)
+            m.expect_allocates()
+            var found = false
+            for i in m.insts {
+                match i.op {
+                    Op.ExitRounded => {
+                        testing::expect(i.defines(integer) && i.op.mode == abi::Rounding.Floor)
+                        found = true
+                    }
+                    _ => testing::expect(!i.defines(rounded))
+                }
+            }
+            testing::expect(found)
+        }
+    }
+}
+
 test "literal unsigned division and remainder select without an exit" {
     var g = core::Graph.new(NATIVE)
     var p = core::Payloads.new()

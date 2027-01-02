@@ -22,6 +22,7 @@ pub enum EmitError implements std::Error, std::Equality {
 
 const X86_XMM0: u8 = 16
 const X86_XMM1: u8 = 17
+const X86_XMM2: u8 = 18
 
 const CODE_ALIGNMENT: u64 = 16
 const MAX_LARGER_LOOP_PADDING: usize = 7
@@ -1446,14 +1447,81 @@ fn (w: mut Emitter)->int_to_float(width: abi::X86Float, wide: bool, dst: abi::Xm
     patch(mut w.e, end, w.e.code.len())
 }
 
-fn (w: mut Emitter)->float_to_int(width: abi::X86Float, wide: bool) {
+// XMM0 holds the input, in signed conversion range. For ties away, XMM2 holds its sign bit alone.
+fn (w: mut Emitter)->rounded_int(width: abi::X86Float, mode: abi::Rounding) {
+    let x: abi::Xmm = xmm_of(X86_XMM0)
+    let t: abi::Xmm = xmm_of(X86_XMM1)
+    let result: abi::X86Reg = x86_reg(X86_RAX)
+    if mode == abi::Rounding.Even {
+        w.e->nearest_int(width, result, x)
+        return
+    }
+    if mode == abi::Rounding.Away {
+        // Use the predecessor p of 0.5 with the input's sign: p + p is just below 1, but 0.5 + p
+        // rounds to 1 (a tie to even). At larger halves the gap to the previous input only grows.
+        var bias: u64 = 0x3fdf_ffff_ffff_ffff
+        if width == abi::X86Float.Single {
+            bias = 0x3eff_ffff
+        }
+        w->double(bias)
+        w.e->float_or(t, xmm_of(X86_XMM2))
+        w.e->float_alu(width, abi::X86FloatAlu.Add, x, t)
+    }
+    w.e->float_to_int(width, result, x)
+    if mode == abi::Rounding.Floor || mode == abi::Rounding.Ceil {
+        w.e->float_xor(t, t)
+        w.e->int_to_float(width, t, result)
+        if mode == abi::Rounding.Floor {
+            w.e->float_compare(width, x, t)
+            w.e->alu_imm(abi::X86Alu.Sbb, result, 0, abi::X86Width.Qword)
+        } else {
+            w.e->float_compare(width, t, x)
+            w.e->alu_imm(abi::X86Alu.Adc, result, 0, abi::X86Width.Qword)
+        }
+    }
+}
+
+fn (w: mut Emitter)->float_round(width: abi::X86Float, mode: abi::Rounding, features: u16) {
+    let x: abi::Xmm = xmm_of(X86_XMM0)
+    if (features & target::SSE42) != 0 && mode != abi::Rounding.Away {
+        // ROUNDSS and ROUNDSD quiet a signalling NaN. Pass it through unchanged.
+        w.e->float_compare(width, x, x)
+        let nan: usize = w.e->jcc(abi::X86Condition.Parity)
+        w.e->float_round(width, mode, x)
+        patch(mut w.e, nan, w.e.code.len())
+        return
+    }
+    let bound: abi::Xmm = xmm_of(X86_XMM1)
+    let magnitude: abi::Xmm = xmm_of(X86_XMM2)
+    var sign: u64 = 1 << 63
+    var integral: u64 = 0x4330_0000_0000_0000
+    if width == abi::X86Float.Single {
+        sign = 1 << 31
+        integral = 0x4b00_0000
+    }
+    w.e->imm(x86_reg(X86_RCX), sign)
+    w.e->float_move(width, magnitude, x86_reg(X86_RCX), abi::XmmDirection.IntoXmm)
+    w.e->float_and_not(magnitude, x)
+    w->double(integral)
+    w.e->float_compare(width, bound, magnitude)
+    // |x| >= 2^fraction_bits, infinity or unordered: keep the original bits.
+    let done: usize = w.e->jcc(abi::X86Condition.BelowEqual)
+    w.e->float_xor(magnitude, x)
+    w->rounded_int(width, mode)
+    w.e->int_to_float(width, x, x86_reg(X86_RAX))
+    // The saved sign matters when the integer was zero.
+    w.e->float_or(x, magnitude)
+    patch(mut w.e, done, w.e.code.len())
+}
+
+fn (w: mut Emitter)->float_to_int(width: abi::X86Float, wide: bool, mode: abi::Rounding) {
     let x0: abi::Xmm = xmm_of(X86_XMM0)
     let x1: abi::Xmm = xmm_of(X86_XMM1)
     if !wide {
-        w.e->float_to_int(width, x86_reg(X86_RAX), x0)
+        w->rounded_int(width, mode)
         return
     }
-    // The core guard proves the truncated value is in [0, 2^64).
+    // Above 2^63 every representable input is already integral.
     if width == abi::X86Float.Double {
         w->double(0x43e0_0000_0000_0000)
     } else {
@@ -1468,7 +1536,7 @@ fn (w: mut Emitter)->float_to_int(width: abi::X86Float, wide: bool) {
     w.e->alu(abi::X86Alu.Or, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
     let end: usize = w.e->relative()
     patch(mut w.e, low, w.e.code.len())
-    w.e->float_to_int(width, x86_reg(X86_RAX), x0)
+    w->rounded_int(width, mode)
     patch(mut w.e, end, w.e.code.len())
 }
 
@@ -1503,6 +1571,69 @@ fn (int: IntLane).int_max_exponent() u32 {
     return u32(int.bits)
 }
 
+struct RoundBounds {
+    lower: f64,
+    upper: f64,
+    include_lower: bool,
+    include_upper: bool,
+}
+
+// Inputs rounding into [min, end). Both endpoints are even. At a 64-bit endpoint other than zero,
+// no fractional neighbour is representable.
+fn (int: IntLane).round_bounds(mode: abi::Rounding) RoundBounds {
+    let end: f64 = f64.from_bits(power_of_two(int.int_max_exponent()))
+    var min: f64 = 0.0
+    if int.signed {
+        min = -end
+    }
+    var b = RoundBounds{ lower: min, upper: end, include_lower: true, include_upper: false }
+    if mode == abi::Rounding.Floor {
+        return b
+    }
+    let nearest: bool = mode == abi::Rounding.Even || mode == abi::Rounding.Away
+    if int.bits < 64 || !int.signed {
+        b.include_lower = mode == abi::Rounding.Even
+        if nearest {
+            b.lower -= 0.5
+        } else {
+            b.lower -= 1.0
+        }
+    }
+    if int.bits < 64 {
+        if nearest {
+            b.upper -= 0.5
+        } else if mode == abi::Rounding.Ceil {
+            b.upper -= 1.0
+            b.include_upper = true
+        }
+    }
+    return b
+}
+
+fn (w: mut Emitter)->float_guard(from: Lane, int: IntLane, mode: abi::Rounding, failure: BlockId) {
+    let x0: abi::Xmm = xmm_of(X86_XMM0)
+    let x1: abi::Xmm = xmm_of(X86_XMM1)
+    if from == Lane.F32 {
+        w.e->float_convert(abi::X86Float.Single, x0, x0)
+    }
+    let b: RoundBounds = int.round_bounds(mode)
+    w->double(f64.to_bits(b.lower))
+    w.e->float_compare(abi::X86Float.Double, x0, x1)
+    // Below also takes NaN.
+    if b.include_lower {
+        w->jump(failure, abi::X86Condition.Below)
+    } else {
+        w->jump(failure, abi::X86Condition.BelowEqual)
+    }
+    w->double(f64.to_bits(b.upper))
+    w.e->float_compare(abi::X86Float.Double, x0, x1)
+    if b.include_upper {
+        w->jump(failure, abi::X86Condition.Above)
+    } else {
+        w->jump(failure, abi::X86Condition.AboveEqual)
+    }
+}
+
 fn (w: mut Emitter)->conversion_exit(from: Lane, to: Lane, failure: BlockId, src: []u8) {
     if to == core::Lane.F32 {
         // Fail where rounds_to_infinity <= |bits| < infinity, unsigned: doubling drops the sign,
@@ -1520,40 +1651,13 @@ fn (w: mut Emitter)->conversion_exit(from: Lane, to: Lane, failure: BlockId, src
     }
     let int: IntLane = int_of(to)
     if from == core::Lane.F32 || from == core::Lane.F64 {
-        let x0: abi::Xmm = xmm_of(X86_XMM0)
-        let x1: abi::Xmm = xmm_of(X86_XMM1)
-        let width: abi::X86Float
-        if from == core::Lane.F32 {
-            width = abi::X86Float.Single
-        } else {
-            width = abi::X86Float.Double
-        }
-        w.e->float_move(width, x0, x86_reg(X86_RAX), abi::XmmDirection.IntoXmm)
-        if width == abi::X86Float.Single {
-            w.e->float_convert(abi::X86Float.Single, x0, x0)
-        }
-        // The truncated integer must fit, not the fractional input. At i64.MIN no representable
-        // fraction is immediately below the least.
-        let inclusive: bool = int.signed && int.bits == 64
-        let upper: f64 = f64.from_bits(power_of_two(int.int_max_exponent()))
-        var lower: f64 = -1.0
-        if int.signed {
-            lower = -f64.from_bits(power_of_two(u32(int.bits) - 1))
-            if !inclusive {
-                lower -= 1.0
-            }
-        }
-        w->double(f64.to_bits(lower))
-        w.e->float_compare(abi::X86Float.Double, x0, x1)
-        // Below also takes NaN.
-        if inclusive {
-            w->jump(failure, abi::X86Condition.Below)
-        } else {
-            w->jump(failure, abi::X86Condition.BelowEqual)
-        }
-        w->double(f64.to_bits(upper))
-        w.e->float_compare(abi::X86Float.Double, x0, x1)
-        w->jump(failure, abi::X86Condition.AboveEqual)
+        w.e->float_move(
+            lane_float_width(from),
+            xmm_of(X86_XMM0),
+            x86_reg(X86_RAX),
+            abi::XmmDirection.IntoXmm,
+        )
+        w->float_guard(from, int, abi::Rounding.Trunc, failure)
         return
     }
     let source: IntLane = int_of(from)
@@ -2410,6 +2514,26 @@ fn (w: mut Emitter)->insts(
                     )
                 }
             }
+            Op.FloatRound => w->float_round(inst.op.width.float_of(), inst.op.mode, m.features)
+            Op.ExitRounded => {
+                let int: IntLane = int_of(inst.op.to)
+                w->float_guard(inst.op.from, int, inst.op.mode, inst.op.failure)
+                var mode: abi::Rounding = inst.op.mode
+                if mode == abi::Rounding.Away {
+                    let sign: abi::Xmm = xmm_of(X86_XMM2)
+                    w.e->imm(x86_reg(X86_RCX), 0x7fff_ffff_ffff_ffff)
+                    w.e->float_move(
+                        abi::X86Float.Double,
+                        sign,
+                        x86_reg(X86_RCX),
+                        abi::XmmDirection.IntoXmm,
+                    )
+                    w.e->float_and_not(sign, xmm_of(X86_XMM0))
+                } else if !int.signed && mode == abi::Rounding.Floor {
+                    mode = abi::Rounding.Trunc
+                }
+                w->float_to_int(abi::X86Float.Double, !int.signed && int.bits == 64, mode)
+            }
             Op.FloatSqrt => {
                 w.e->float_alu(
                     inst.op.width.float_of(),
@@ -2516,7 +2640,9 @@ fn (w: mut Emitter)->insts(
                 w.e->float_convert(inst.op.from.float_of(), xmm_of(dst), xmm_of(src[0]))
             }
             Op.IntToFloat => w->int_to_float(inst.op.width.float_of(), inst.op.wide, xmm_of(dst))
-            Op.FloatToInt => w->float_to_int(inst.op.width.float_of(), inst.op.wide)
+            Op.FloatToInt => {
+                w->float_to_int(inst.op.width.float_of(), inst.op.wide, abi::Rounding.Trunc)
+            }
             Op.Compare => {
                 w.compare_flags = 1
                 // Allocation keeps live-through values out of dst, but may reuse a dying input,
