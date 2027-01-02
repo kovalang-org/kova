@@ -2980,9 +2980,32 @@ def package_sources(kova, root):
     failed = build()
     assert failed == build('--no-cache') and failed[0][0] == 1, failed[0]
     assert 'first_failed' in failed[0][2] and 'second_failed' not in failed[0][2], failed[0]
+    # Even a C rejection that finishes first must yield to a late frame-layout error.
+    frame = (ROOT / 'tools/core_cases/wide_frame/src/main.kova').read_text().split('fn main(')[0]
+    main = files['src/main.kova'].replace('step400(c::answer())', 'step400(big(c::answer()))')
+    (root / 'src/main.kova').write_text(main + '\n' + frame.rstrip() + '\n')
+    scratch = root / 'tmp'
+    scratch.mkdir()
+    env['TMPDIR'] = str(scratch)
+    for command in ('build', 'run'):
+        failed = bounded([kova, command, '--release', '.'], cwd=root, env=env)
+        assert failed == bounded([kova, command, '--release', '--no-cache', '.'], cwd=root, env=env), failed
+        assert failed[0] == 1 and 'error[target-limit]' in failed[2] and 'first_failed' not in failed[2], failed
+        assert not list(scratch.glob('kova-objects-*')), list(scratch.iterdir())
+
     put(root, files | {'first.c': 'unsigned char answer(void) { return 12; }\n', 'second.c': 'int other;\n'})
     cold = build()
     assert not cold[0][0] and cold[1] and cold == build() == build('--no-cache'), cold[0]
+
+    # Prime the development cache with the same source. Release must not reuse its object.
+    (root / 'first.c').write_text('#ifdef __OPTIMIZE__\n#define VALUE 12\n#else\n#define VALUE 13\n#endif\n'
+                                 'unsigned char answer(void) { return VALUE; }\n')
+    assert not build()[0][0]
+    env['KOVA_INTERNAL_CODE_WORKERS'] = '8'
+    parallel, products = build('--release')
+    env['KOVA_INTERNAL_CODE_WORKERS'] = '1'
+    serial, clean = build('--release', '--no-cache')
+    assert not parallel[0] and not serial[0] and products == clean, (parallel, serial)
 
 
 def library_receipt(kova, root):
