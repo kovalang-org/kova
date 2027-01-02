@@ -92,6 +92,12 @@
 #error "the runtime has no os/ files for this system"
 #endif
 
+// Only the Linux and macOS private heaps report fresh zero blocks.
+#if defined(KOVA_SYS_OWN_HEAP) && ((defined(__linux__) && !defined(__ANDROID__)) || \
+    (defined(__APPLE__) && !defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)))
+#define kova_heap_fresh_zero(p) kova__mi_fresh_zero(p)
+#endif
+
 // ── The runtime on every system ─────────────────────────────────────────────────────────────
 // Native fibers must not keep TLS addresses across calls. The static Linux
 // runtime can inline the lookup; other builds leave the TLS model to C.
