@@ -23,3 +23,26 @@ For seed `88172645463325252`:
 | bitmap | 16384 | 89983420184444713129137746048746885847873978530313075989997198454260972100036 |
 | vesting | 16384 | 1433108802679437408023040 |
 | evm | 8192 | 106479182680774669051913670425583386401439360166881530249495230415032679365188 |
+
+## As-of joins and signed marks
+
+The separate `queries` drivers also accept `NAME SEED ROUNDS`. They need no third-party libraries:
+
+```sh
+kova build --release --out-dir=out queries.kova
+clang++ -std=c++20 -O3 queries.cpp -o cpp-queries
+rustc --edition 2024 -O -C overflow-checks=yes queries.rs -o rust-queries
+zig build-exe -lc -O ReleaseSafe -mcpu=baseline -femit-bin=zig-queries queries.zig
+```
+
+- `asof` finds the last revision no later than each pseudorandom event timestamp. Sum each timestamp times its matched revision time in `u128`.
+- `ordered` runs the **same search** on successive timestamps, cycling through the table. Report both: Kova's branchless search speeds up random lookups but slowed down ordered lookups on both x86-64 and arm64. With predictable branches the processor can start the next lookup step before the comparison finishes.
+- `mark` accumulates signed changes in portfolio value. Each tick supplies a new 32-bit unsigned price and a signed 32-bit position. Widen before subtracting prices; the difference can be negative.
+
+For seed `964`:
+
+| Name | Rounds | Result |
+|---|---:|---:|
+| asof | 460000 | 459434727464208 |
+| ordered | 460000 | 439046922397548 |
+| mark | 6000000 | 397158750660552311014 |
