@@ -622,7 +622,7 @@ bool _mi_prim_env_has_options(void) {
 }
 
 // Kova: Windows makes no large page of its own accord, and has no request for one that may fail unseen.
-void _mi_prim_thp_when_free(void* start, size_t size, bool reused) { MI_UNUSED(start); MI_UNUSED(size); MI_UNUSED(reused); }
+void _mi_prim_thp_when_free(void* start, size_t size, bool reused, bool sparse) { MI_UNUSED(start); MI_UNUSED(size); MI_UNUSED(reused); MI_UNUSED(sparse); }
 
 
 //----------------------------------------------------------------

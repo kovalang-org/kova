@@ -62,6 +62,8 @@ if grep -q '^RssAnon:' /proc/self/status; then
     "$scratch/shipped" purge
     "$scratch/debug" purge small
 fi
+MIMALLOC_PURGE_DELAY=0 "$scratch/shipped" sparse
+MIMALLOC_PURGE_DELAY=0 "$scratch/debug" sparse small
 for mode in fresh churn remote exit trees; do
     "$scratch/shipped" "$mode"
     "$scratch/debug" "$mode" small

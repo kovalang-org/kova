@@ -16,6 +16,9 @@ cat > look <<'E2'
 # Not `[heap]`, glibc's: on arm64 it asks for that where it is big enough by chance.
 awk '/^[0-9a-f]+-/ {libc = /\[heap\]/} /^VmFlags:/ && !libc && / hg( |$)/ {asks = 1} END {print asks ? "asks" : "never-asks"}' \
     "${SMAPS:-/proc/$PPID/smaps}" >> "$PROBE_OUT/heap"
+if [[ ${CHECK_SPARSE_RSS:-} == 1 ]]; then
+    awk '/^Anonymous:/ {kb += $2} END {print kb + 0}' "/proc/$PPID/smaps" > "$PROBE_OUT/anon"
+fi
 grep '^THP_enabled:' /proc/self/status >> "$PROBE_OUT/policy"
 env | grep '^MIMALLOC_' >> "$PROBE_OUT/environment" || :
 E2
@@ -58,7 +61,24 @@ fn main(io: std::Io) !std::IoError {
     }
 }
 E2
-for size in small large; do
+# Eight size classes reserve 4 MiB; what is in use stays far under 2.
+cat > sparse.kova <<'E2'
+import std
+import std::process
+
+fn main(io: std::Io) !std::IoError {
+    var all = List<List<u8>>.new()
+    for size in [_]usize([10_000, 12_000, 14_000, 20_000, 24_000, 28_000, 40_000, 48_000]) {
+        all->push(List<u8>.filled(size, 1))
+    }
+    let looks = process::Command.new("bash", ["-c", ". ./look"])
+    let out: process::Output = try looks.run(process::Stdin.Empty, io)
+    if "${out.exit}" != "exit code 0" || all.len() != 8 {
+        panic("could not look")
+    }
+}
+E2
+for size in small sparse large; do
     "$kova" build --release --out-dir=. $size.kova
 done
 export PROBE_OUT=$PWD
@@ -97,6 +117,11 @@ check 'the compiler' MIMALLOC_ALLOW_THP=1 \
     env MIMALLOC_ALLOW_THP=1 CC="$PWD/cc" KOVA_CACHE=0 "$kova" build --out-dir=. src
 check "a test's large heap" '' "$kova" test --no-cache large.test.kova
 check "a program's small heap" '' ./small
+check "a program's small heap of many sizes" '' env CHECK_SPARSE_RSS=1 ./sparse
+# With THP always on, even memory that never asked can get a huge page.
+if [[ $(getconf PAGESIZE) == 4096 ]] && grep -q '\[madvise\]' /sys/kernel/mm/transparent_hugepage/enabled; then
+    (( $(cat anon) < 1024 )) || { echo "FAIL: sparse heap: $(cat anon) KiB anonymous"; exit 1; }
+fi
 check "a program's large heap" '' ./large
 check "a program's large heap, told never to" MIMALLOC_ALLOW_THP=0 env MIMALLOC_ALLOW_THP=0 ./large
 check "a program's heap, told to" MIMALLOC_ALLOW_THP=1 env MIMALLOC_ALLOW_THP=1 ./small

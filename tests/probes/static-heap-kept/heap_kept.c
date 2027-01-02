@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <unistd.h>
 
@@ -126,6 +127,39 @@ static void churn(void) {
             free(p);
         }
     expect(status_kib("VmHWM") < 32 * 1024, "churn peak RSS over 32 MiB");
+}
+
+// Purging discards the physical pages, not the request for huge pages. Give the block a
+// request even on a host with none free, then reuse it for a few blocks of each size.
+static void sparse_reuse(void) {
+    if (getpagesize() != 4096) return;
+    enum { huge = 2 << 20 };
+    void *pin = alloc(64);  // keep this segment
+    void *large = alloc(3 * huge);
+    uintptr_t block = ((uintptr_t)large + huge - 1) & ~(uintptr_t)(huge - 1);
+    int supported = madvise((void *)block, huge, MADV_HUGEPAGE) == 0;
+    free(large);  // immediate purge
+    void *p[6];
+    for (int i = 0; i < 6; i++) p[i] = alloc(10000 + 4000 * i);
+    expect((uintptr_t)p[5] >= block && (uintptr_t)p[5] < block + huge, "did not reuse the block");
+    if (supported) {
+        FILE *f = fopen("/proc/self/smaps", "r");
+        expect(f != NULL, "open /proc/self/smaps");
+        char line[512];
+        unsigned long lo, hi;
+        int here = 0, cleared = 0;
+        while (fgets(line, sizeof line, f)) {
+            if (sscanf(line, "%lx-%lx", &lo, &hi) == 2) here = lo <= block && block < hi;
+            if (here && !strncmp(line, "VmFlags:", 8)) {
+                cleared = !strstr(line, " hg ");
+                break;
+            }
+        }
+        fclose(f);
+        expect(cleared, "sparse reuse kept an old huge-page request");
+    }
+    for (int i = 0; i < 6; i++) free(p[i]);
+    free(pin);
 }
 
 // Exceed the per-thread reserve, then reuse it. The later allocations must notice
@@ -327,6 +361,7 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "churn")) churn();
     else if (!strcmp(m, "fresh")) fresh();
     else if (!strcmp(m, "purge")) purge();
+    else if (!strcmp(m, "sparse")) sparse_reuse();
     else if (!strcmp(m, "remote")) remote();
     else if (!strcmp(m, "exit")) thread_exit();
     else if (!strcmp(m, "trees")) trees();

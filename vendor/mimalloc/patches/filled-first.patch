@@ -1,0 +1,127 @@
+diff --git a/vendor/mimalloc/include/mimalloc/prim.h b/vendor/mimalloc/include/mimalloc/prim.h
+index f46cd790155..a7ce536025f 100644
+--- a/vendor/mimalloc/include/mimalloc/prim.h
++++ b/vendor/mimalloc/include/mimalloc/prim.h
+@@ -61,8 +61,8 @@ int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit);
+ 
+ // Kova: memory at `start` is about to be touched: ask for 2 MiB pages for as many of its 2 MiB blocks as the
+ // system has free now, less a reserve. `reused`: an earlier use may have asked for it, which is taken back
+-// where there are none.
+-void _mi_prim_thp_when_free(void* start, size_t size, bool reused);
++// where there are none. A sparse range only takes back an earlier request.
++void _mi_prim_thp_when_free(void* start, size_t size, bool reused, bool sparse);
+ 
+ // Reset memory. The range keeps being accessible but the content might be reset to zero at any moment.
+ // Returns error code or 0 on success.
+diff --git a/vendor/mimalloc/src/prim/unix/prim.c b/vendor/mimalloc/src/prim/unix/prim.c
+index 62c35ef7ea4..b6844038526 100644
+--- a/vendor/mimalloc/src/prim/unix/prim.c
++++ b/vendor/mimalloc/src/prim/unix/prim.c
+@@ -360,14 +360,14 @@ static size_t mi_kova_free_huge_pages(void) {
+   return count;
+ }
+ 
+-void _mi_prim_thp_when_free(void* start, size_t size, bool reused) {
++void _mi_prim_thp_when_free(void* start, size_t size, bool reused, bool sparse) {
+   if (mi_option_get(mi_option_allow_thp) != 2 || !mi_kova_thp_fits()) return;
+   uint8_t* const p = (uint8_t*)_mi_align_up((uintptr_t)start, MI_KOVA_THP_SIZE);
+   uint8_t* const end = (uint8_t*)_mi_align_down((uintptr_t)start + size, MI_KOVA_THP_SIZE);
+   if (p >= end) return;
+   const int err = errno;
+   const size_t blocks = (size_t)(end - p) / MI_KOVA_THP_SIZE;
+-  const size_t free = mi_kova_free_huge_pages();
++  const size_t free = (sparse ? 0 : mi_kova_free_huge_pages());
+   size_t ask = (free > MI_KOVA_THP_RESERVE ? free - MI_KOVA_THP_RESERVE : 0);
+   if (ask > blocks) { ask = blocks; }
+   if (ask > 0) { unix_madvise(p, ask*MI_KOVA_THP_SIZE, MADV_HUGEPAGE); }
+@@ -375,7 +375,7 @@ void _mi_prim_thp_when_free(void* start, size_t size, bool reused) {
+   errno = err;
+ }
+ #else
+-void _mi_prim_thp_when_free(void* start, size_t size, bool reused) { MI_UNUSED(start); MI_UNUSED(size); MI_UNUSED(reused); }
++void _mi_prim_thp_when_free(void* start, size_t size, bool reused, bool sparse) { MI_UNUSED(start); MI_UNUSED(size); MI_UNUSED(reused); MI_UNUSED(sparse); }
+ #endif
+ 
+ static void* unix_mmap(void* addr, size_t size, size_t try_alignment, int protect_flags, bool large_only, bool allow_large, bool* is_large) {
+diff --git a/vendor/mimalloc/src/prim/windows/prim.c b/vendor/mimalloc/src/prim/windows/prim.c
+index e870a7ca0d5..d332a260034 100644
+--- a/vendor/mimalloc/src/prim/windows/prim.c
++++ b/vendor/mimalloc/src/prim/windows/prim.c
+@@ -622,7 +622,7 @@ bool _mi_prim_env_has_options(void) {
+ }
+ 
+ // Kova: Windows makes no large page of its own accord, and has no request for one that may fail unseen.
+-void _mi_prim_thp_when_free(void* start, size_t size, bool reused) { MI_UNUSED(start); MI_UNUSED(size); MI_UNUSED(reused); }
++void _mi_prim_thp_when_free(void* start, size_t size, bool reused, bool sparse) { MI_UNUSED(start); MI_UNUSED(size); MI_UNUSED(reused); MI_UNUSED(sparse); }
+ 
+ 
+ //----------------------------------------------------------------
+diff --git a/vendor/mimalloc/src/segment.c b/vendor/mimalloc/src/segment.c
+index c4246129790..39ce10cfdd1 100644
+--- a/vendor/mimalloc/src/segment.c
++++ b/vendor/mimalloc/src/segment.c
+@@ -22,11 +22,31 @@ static void mi_segment_unkeep(mi_segment_t* segment, mi_segments_tld_t* tld);
+ 
+ 
+ // Kova: the heap asks for huge pages (`_mi_prim_thp_when_free`) as it grows, a few 2 MiB blocks at a time.
+-// Never for a segment's first block: its header is touched by then. So a small heap asks for nothing.
++// Never for a segment's first block: its header is touched by then.
+ #define MI_KOVA_THP_BLOCK  (2*MI_MiB)
+ #define MI_KOVA_THP_STEP   (4)
+ #define MI_KOVA_THP_COUNT  (MI_SEGMENT_SIZE / MI_KOVA_THP_BLOCK)
+ 
++#if defined(__linux__) && !defined(__ANDROID__) && !defined(MI_NO_THP)
++static bool mi_slice_is_used(const mi_slice_t* slice);
++
++// Estimate bytes in use from the free lists initialized so far, not the space reserved for each size class.
++// Only this thread extends them. The incoming span has been split off but has no page yet; count it only
++// when it is too big for a page of small or medium blocks.
++static bool mi_segment_thp_filled(mi_segment_t* segment, size_t slice_index, size_t slice_count, size_t least) {
++  size_t used = (slice_count*MI_SEGMENT_SLICE_SIZE > MI_MEDIUM_PAGE_SIZE ? slice_count*MI_SEGMENT_SLICE_SIZE : 0);
++  for (size_t i = segment->segment_info_slices; i < segment->slice_entries && used < least; ) {
++    mi_slice_t* const slice = &segment->slices[i];
++    mi_assert_internal(slice->slice_count > 0 && slice->slice_offset == 0);
++    if (i != slice_index && mi_slice_is_used(slice)) {
++      used += (size_t)mi_slice_to_page(slice)->capacity * slice->block_size;
++    }
++    i += slice->slice_count;
++  }
++  return used >= least;
++}
++#endif
++
+ // These slices are about to be a page.
+ static void mi_segment_thp_span(mi_segment_t* segment, size_t slice_index, size_t slice_count) {
+   const size_t last = ((slice_index + slice_count)*MI_SEGMENT_SLICE_SIZE - 1) / MI_KOVA_THP_BLOCK;
+@@ -34,11 +54,20 @@ static void mi_segment_thp_span(mi_segment_t* segment, size_t slice_index, size_
+   if (from == 0) { from = 1; }
+   while (from <= last && ((segment->thp_settled >> from) & 1) != 0) { from++; }
+   if (from > last) return;
+-  size_t to = (last - from < MI_KOVA_THP_STEP ? from + MI_KOVA_THP_STEP : last + 1);
++  // For the next three blocks, require half the distance to the block in initialized bytes.
++  // Settle sparse blocks too, but only those touched now: once faulted in, don't ask again until purge.
++  bool sparse = false;
++  #if defined(__linux__) && !defined(__ANDROID__) && !defined(MI_NO_THP)
++  sparse = (from < MI_KOVA_THP_STEP && mi_option_get(mi_option_allow_thp) == 2 &&
++            !mi_segment_thp_filled(segment, slice_index, slice_count, from*MI_KOVA_THP_BLOCK/2));
++  #endif
++  size_t to = (!sparse && last - from < MI_KOVA_THP_STEP ? from + MI_KOVA_THP_STEP : last + 1);
+   if (to > MI_KOVA_THP_COUNT) { to = MI_KOVA_THP_COUNT; }
+   size_t end = from;
+   for (; end < to && ((segment->thp_settled >> end) & 1) == 0; end++) { segment->thp_settled |= ((uint32_t)1 << end); }
+-  _mi_prim_thp_when_free((uint8_t*)segment + from*MI_KOVA_THP_BLOCK, (end - from)*MI_KOVA_THP_BLOCK, segment->thp_reused);
++  if (!sparse || segment->thp_reused) {
++    _mi_prim_thp_when_free((uint8_t*)segment + from*MI_KOVA_THP_BLOCK, (end - from)*MI_KOVA_THP_BLOCK, segment->thp_reused, sparse);
++  }
+ }
+ 
+ // This memory was given back: its blocks may ask again.
+@@ -934,7 +963,7 @@ static mi_segment_t* mi_segment_os_alloc( size_t required, size_t page_alignment
+   if (segment == NULL) {
+     return NULL;  // failed to allocate
+   }
+-  if (required > 0) { _mi_prim_thp_when_free(segment, segment_size, !memid.initially_zero); }  // Kova
++  if (required > 0) { _mi_prim_thp_when_free(segment, segment_size, !memid.initially_zero, false); }  // Kova
+ 
+   // ensure metadata part of the segment is committed
+   mi_commit_mask_t commit_mask;

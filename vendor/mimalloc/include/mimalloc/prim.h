@@ -61,8 +61,8 @@ int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit);
 
 // Kova: memory at `start` is about to be touched: ask for 2 MiB pages for as many of its 2 MiB blocks as the
 // system has free now, less a reserve. `reused`: an earlier use may have asked for it, which is taken back
-// where there are none.
-void _mi_prim_thp_when_free(void* start, size_t size, bool reused);
+// where there are none. A sparse range only takes back an earlier request.
+void _mi_prim_thp_when_free(void* start, size_t size, bool reused, bool sparse);
 
 // Reset memory. The range keeps being accessible but the content might be reset to zero at any moment.
 // Returns error code or 0 on success.

@@ -360,14 +360,14 @@ static size_t mi_kova_free_huge_pages(void) {
   return count;
 }
 
-void _mi_prim_thp_when_free(void* start, size_t size, bool reused) {
+void _mi_prim_thp_when_free(void* start, size_t size, bool reused, bool sparse) {
   if (mi_option_get(mi_option_allow_thp) != 2 || !mi_kova_thp_fits()) return;
   uint8_t* const p = (uint8_t*)_mi_align_up((uintptr_t)start, MI_KOVA_THP_SIZE);
   uint8_t* const end = (uint8_t*)_mi_align_down((uintptr_t)start + size, MI_KOVA_THP_SIZE);
   if (p >= end) return;
   const int err = errno;
   const size_t blocks = (size_t)(end - p) / MI_KOVA_THP_SIZE;
-  const size_t free = mi_kova_free_huge_pages();
+  const size_t free = (sparse ? 0 : mi_kova_free_huge_pages());
   size_t ask = (free > MI_KOVA_THP_RESERVE ? free - MI_KOVA_THP_RESERVE : 0);
   if (ask > blocks) { ask = blocks; }
   if (ask > 0) { unix_madvise(p, ask*MI_KOVA_THP_SIZE, MADV_HUGEPAGE); }
@@ -375,7 +375,7 @@ void _mi_prim_thp_when_free(void* start, size_t size, bool reused) {
   errno = err;
 }
 #else
-void _mi_prim_thp_when_free(void* start, size_t size, bool reused) { MI_UNUSED(start); MI_UNUSED(size); MI_UNUSED(reused); }
+void _mi_prim_thp_when_free(void* start, size_t size, bool reused, bool sparse) { MI_UNUSED(start); MI_UNUSED(size); MI_UNUSED(reused); MI_UNUSED(sparse); }
 #endif
 
 static void* unix_mmap(void* addr, size_t size, size_t try_alignment, int protect_flags, bool large_only, bool allow_large, bool* is_large) {
