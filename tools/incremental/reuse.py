@@ -640,6 +640,9 @@ class Lanes:
                         changed += [line for want, run in zip(alone, runs) for line in differences(want, run.result())]
                 else:
                     changed += differences(clean, runner.run(base, way=way, fill=True))
+                # With no bodies to check, the build still has to emit the same C checks and wrappers.
+                if FILLED_BY.get(command, command) == 'build' and any(path.endswith(('.c', '.h')) for path in base.files):
+                    changed += differences(clean, runner.run(base, way=way, fill=True), other='unchanged build')
             runner.left = tree(runner.first)  # it may have written types
             if wrong or changed:
                 self.fail(program, base, command, ['while filling', *wrong, *changed], stale=bool(changed))
@@ -1644,6 +1647,52 @@ def callback():
     yield Program('thread-bound callback', bound, [Edit('beside the call', replaced(bound, ('src/result.kova', '+ 1', '+ 2')))], must_build=True)
 
 
+def constant_defaults():
+    # A deleted declaration can leave only a head to check. Dropping its default
+    # would hide the error, even in a package without C or any function bodies.
+    remaining = {'kova.toml': 'name = "items"\nversion = "0.1.0"\n',
+                 'src/item.kova': 'pub struct Item {\n    pub mid: u32 = BASE,\n}\n'}
+    before = remaining | {'src/base.kova': 'pub const BASE: u32 = 2\n'}
+    yield Program('constant in a default', before, [
+        Edit('remove the constant', remaining, says=('constant-value',)),
+        Edit('restore the constant', before),
+    ], chained=True)
+
+    # A C name keeps this initializer in the slice even when no body needs checking.
+    path = 'src/item.kova'
+    files = {'kova.toml': 'name = "items"\nversion = "0.1.0"\n',
+             'c.h': '#define LOW 1\n#define HIGH 3\n',
+             path: 'import c\n\nconst BASE: u32 = 2\n\n'
+                   'struct Options {\n    low: u32,\n    mid: u32 = BASE,\n    high: u32,\n}\n\n'
+                   'struct Bundle {\n    item: Options,\n}\n\n'
+                   'const NESTED: Bundle = Bundle{ item: Options{ low: c::LOW, high: c::HIGH, .. } }\n\n'
+                   'fn value() u32 {\n    return NESTED.item.mid\n}\n',
+             'src/main.kova': 'fn main() {\n    debug_print(value())\n}\n',
+             'src/item.test.kova': 'test "value" {\n    debug_print(value())\n}\n'}
+    changed = replaced(files, (path, 'BASE: u32 = 2', 'BASE: u32 = 4'))
+    wrapped = replaced(changed, (path, 'import c', 'import c\nimport std'),
+                       (path, 'struct Bundle {', 'struct Bundle implements std::Equality {'),
+                       (path, 'struct Options {', 'struct Options implements std::Equality {'),
+                       (path, 'item: Options,', 'item: Options = Options{ low: c::LOW, high: c::HIGH, .. },'),
+                       (path, 'Bundle{ item: Options{ low: c::LOW, high: c::HIGH, .. } }', 'Bundle{ .. }'))
+    yield Program('constant defaults', files, [
+        Edit('unchanged nested literal', files, sliced=True),
+        Edit('change the default through a constant', changed),
+        Edit('remove the default', replaced(changed, (path, ' = BASE', '')), says=('missing-field',)),
+        Edit('take the nested literal from an implementing type', wrapped),
+        Edit('unchanged nested default', wrapped, sliced=True),
+    ], chained=True, must_build=True)
+
+    # Losing the assertion for DEF moves the wrapper that expands line(). The linked
+    # program then gives a different answer even though none of its Kova bodies changed.
+    files = files | {
+        'c.h': 'typedef unsigned int Count;\n#define DEF 1\nstatic inline int line(void) { return 0; }\n#define line() __LINE__\n',
+        path: 'import c\n\nstruct Item {\n    n: c::Count = c::DEF,\n}\n\n'
+              '#c(never_blocks)\nfn value() u32 {\n    return Item{ .. }.n + u32(c::line())\n}\n',
+    }
+    yield Program('C name in a default', files, [Edit('unchanged wrapper', files, sliced=True)], must_build=True)
+
+
 def changed_side():
     # The reader sees enumerators, so removing A doesn't change the declarations. The C compiler
     # expands each checked name twice. Without A's assertion it reads B as zero, not one: neither
@@ -1655,10 +1704,18 @@ def changed_side():
              call: 'import c\n\n#c(never_blocks)\nfn value() i32 {\n    return c::first() + i32(c::A)\n}\n',
              'src/other.kova': 'import c\n\nfn other() i32 {\n    return i32(c::B)\n}\n',
              'src/main.kova': 'import std\nimport std::stdout\n\nfn main(io: std::Io) !std::IoError {\n    try stdout::print("${value() + other()}\\n", io)\n}\n'}
-    return Program('changed C checks', files, [
+    yield Program('changed C checks', files, [
         Edit('add a wrapper', replaced(files, (call, 'c::first()', 'c::first() + c::next()')), sliced=True, looks=1),
         Edit('an omitted check now fails', replaced(files, (call, ' + i32(c::A)', ''))),
     ], must_build=True)
+
+    # Delete a whole declaration: no body needs rechecking, but B's assertion still
+    # has to be generated from the field default or the build succeeds incorrectly.
+    remaining = {'kova.toml': files['kova.toml'], 'c.h': files['c.h'],
+                 'src/main.kova': 'import c\n\nstruct Item {\n    n: i32 = i32(c::B),\n}\n\n'
+                                  '#c(never_blocks)\nfn main() {\n    debug_print(Item{ .. }.n + c::first())\n}\n'}
+    before = remaining | {call: 'import c\n\npub fn extra() i32 {\n    return i32(c::A)\n}\n'}
+    yield Program('C check in a default', before, [Edit('remove the earlier check', remaining)], must_build=True)
 
 
 def threaded_sites():
@@ -1890,7 +1947,8 @@ def directed(kova, **_):
     edits = [Edit(key, wire_programs.sources({key})) for key in ('import4', 'read5', 'write0', 'alias', 'module', 'field', 'key2')]
     edits.append(Edit('a default', replaced(files, ('src/leaf/leaf.kova', 'a: u32 = 1', 'a: u32 = 9'))))
     yield Program('wire', files, edits, must_build=True)
-    yield changed_side()
+    yield from constant_defaults()
+    yield from changed_side()
     yield threaded_sites()
     yield marked_for_code()
     yield dropped_hash()
@@ -1915,7 +1973,8 @@ def written(kova, commands=('check',), **_):
     yield named_by_edited()
     yield from unused_twin()
     yield from callback()
-    yield changed_side()
+    yield from constant_defaults()
+    yield from changed_side()
     yield threaded_sites()
     yield marked_for_code()
     yield passes()
