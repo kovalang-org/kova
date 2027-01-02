@@ -598,6 +598,68 @@ fn (fixture: CheckedFixture).released(
     return out
 }
 
+test "a tiny fallback is inlined only on a target without the instruction" (io: std::Io) {
+    let source = "fn main() u8 {return tiny(3)}\nfn tiny(x: u8) u8 {return x}\n"
+    let cpu = io.cpu()
+    for t in [target::LINUX_X86_64, target::LINUX_ARM64, target::BROWSER_WASM] {
+        let fixture: CheckedFixture = try checked_fixture(source, null, t, io)
+        let m: checked::Module = fixture.module
+        var w = NativePipeline.new(t.width())
+        var settings = NativeSettings.development(t)
+        settings.plan = core::PlanSettings{ release: true, .. }
+        settings.optimise = core::Config.release()
+        try w->plan_image(m, settings.plan, [])
+        w.native->begin_image(settings)
+        w.native->bind_cleanups(w.plan)
+        let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m, null)
+        // Substitute the smallest possible body for the library routine. Stop before selection.
+        testing::expect(w.plan.entry_count() == 2)
+        w.native.inputs.divide_pair = 1
+        var out: ImageBuild = settings.image_build()
+        out->begin_release(w.plan, m, w.native, null)
+        var holes = List<NativeHole>.new()
+        try w->probe_entries(
+            m,
+            settings,
+            null,
+            targets,
+            Map<u32, core::PlanGap>.new(),
+            mut holes,
+            mut out,
+            cpu,
+        )
+        testing::expect(holes.len() == 0)
+        var store = opt::Store.new()
+        var budget = host::Budget.fixed(1)
+        try out.demand->build_all(w.plan, mut store, mut budget, PacketOrder.Auto, cpu)
+        var calls: u32 = 0
+        for body in out.demand.built {
+            for inst in body.job.graph.inst_rows() {
+                match inst.op {
+                    core::Op.Call => calls += 1
+                    _ => {}
+                }
+            }
+        }
+        testing::expect(calls == u32(t == target::LINUX_X86_64))
+    }
+}
+
+test "the development pack does not offer an instruction's fallback to loops" {
+    for t in [target::LINUX_X86_64, target::LINUX_ARM64] {
+        var b = NativeBackend.new(NATIVE)
+        b.inputs = callback_inputs()
+        b.inputs.shapes.rows[0].result = core::Lane.Ptr
+        b.inputs.divide_pair = 1
+        var job: ReleaseJob = small_job(1, false)
+        job.graph.trace = core::Trace.Linked{ name: null }
+        var out: ImageBuild = NativeSettings.development(t).image_build()
+        out.packed_fragments = List<?u32>.filled(2, null)
+        try b->packed_effort(job, mut out)
+        testing::expect((out.packed_leaves.get(1) != null) == (t == target::LINUX_ARM64))
+    }
+}
+
 // A body that returns its argument, or whose graph has no end.
 fn small_job(row: u32, broken: bool) ReleaseJob {
     var g = core::Graph.new(NATIVE)
@@ -826,7 +888,7 @@ test "private verification failures are reported in entry order even when lowere
             w.native->begin_image(settings)
             let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m, null)
             var out: ImageBuild = settings.image_build()
-            out->begin_release(w.plan, m, w.native.bindings, null)
+            out->begin_release(w.plan, m, w.native, null)
             // Give the verifier a void result for every body returning a byte.
             for shape in mut w.native.inputs.shapes.rows {
                 shape.result = null
